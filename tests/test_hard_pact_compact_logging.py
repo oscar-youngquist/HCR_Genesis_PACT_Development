@@ -18,6 +18,7 @@ def runner(hard=True, active=False):
     obj.tot_time = 0.
     obj.num_steps_per_env = 2
     obj.current_learning_iteration = 0
+    obj.policy_cfg = {}
     for key in ('console_reward_terms', 'console_detailed_losses', 'console_pinn_timing',
                 'console_qp_timing', 'console_iteration'):
         setattr(obj, key, False)
@@ -44,14 +45,27 @@ def runner(hard=True, active=False):
     return obj
 
 
-def emit(obj):
+def emit(obj, **overrides):
     locs = dict(it=1, num_learning_iterations=2, collection_time=.1, learn_time=.2,
                 ep_infos=[{'rew_tracking_lin_vel': torch.tensor(.6), 'success': torch.tensor(1.)}],
                 rewbuffer=[1.], lenbuffer=[2.])
     for name in ('autoenc','vel','recon','kld','decoder','value','surrogate','pinn'):
         locs[f'mean_{name}_loss'] = 0.
+    locs.update(overrides)
     obj.log(locs)
     return [call.args[0] for call in obj.writer.add_scalar.call_args_list]
+
+
+def test_resumed_eta_uses_absolute_end_iteration(capsys):
+    obj=runner();obj.console_iteration=True
+    obj.current_learning_iteration=16000
+    obj.tot_time=222626.
+    emit(obj,it=16048,tot_iter=24000,num_learning_iterations=8000)
+    line=next(line for line in capsys.readouterr().out.splitlines() if 'ETA:' in line)
+    assert float(line.split('ETA:')[1].strip().removesuffix('s'))>0
+    emit(obj,it=23999,tot_iter=24000,num_learning_iterations=8000)
+    line=next(line for line in capsys.readouterr().out.splitlines() if 'ETA:' in line)
+    assert float(line.split('ETA:')[1].strip().removesuffix('s'))==0
 
 
 @pytest.mark.parametrize('active', [False, True])

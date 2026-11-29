@@ -5,6 +5,60 @@ import torch
 from . import training_checkpoint as tc
 
 
+def restart_disturbance(runner, state, progress):
+    """Prepare an explicit curriculum-only restart without touching learning tensors.
+
+    All non-allowlisted contract fields still undergo the ordinary strict preflight.
+    The returned envelope shares networks/optimizers/RNG with the original.
+    """
+    import math
+    from legged_gym.envs.go2.go2_hard_pact.domain_rand_curriculum import PostInterventionDisturbanceGate
+    if not math.isfinite(progress) or not 0 <= progress < 1:
+        raise ValueError('Restart disturbance progress must be finite in [0,1)')
+    if (state.get('qp_curriculum') or {}).get('intervention', {}).get('progress') != 1.:
+        raise ValueError('Curriculum restart requires completed full-substep intervention')
+    cfg = runner.env.cfg.domain_rand
+    if not cfg.disturbance_sequence_enabled:
+        raise ValueError('Curriculum restart requires disturbance sequencing')
+    current = tc.contract(runner)
+    contract = deepcopy(state['contract'])
+    changes = {}
+    paths = [('environment', 'settings', 'domain_rand', key) for key in (
+        'push_warmup', 'disturbance_settling_iterations', 'disturbance_progress_delta',
+        'disturbance_survival_ratio')]
+    paths += [('config', 'algorithm', key) for key in (
+        'lambda_projection', 'lambda_qp_velocity_xy', 'lambda_qp_velocity_yaw')]
+    for path in paths:
+        old, new = contract, current
+        for key in path[:-1]:
+            old, new = old[key], new[key]
+        key = path[-1]
+        if old[key] != new[key]:
+            changes['.'.join(path)] = {'saved': old[key], 'configured': new[key]}
+            old[key] = new[key]
+    result = dict(state, contract=contract)
+    portable = deepcopy(state['transferable_progress'])
+    domain = portable['domain']
+    if 'disturbance' not in domain['enabled_phases']:
+        raise ValueError('Disturbance curriculum must be enabled')
+    iteration = state['next_iteration']
+    before = domain['progress']['disturbance']
+    domain['progress']['disturbance'] = float(progress)
+    domain['phase_index'] = domain['enabled_phases'].index('disturbance')
+    domain.update(last_iteration=iteration-1, last_step_iteration=iteration-1,
+                  reward_ema=None, best_reward_ema=0., required_reward=0., reward_history=[])
+    gate = PostInterventionDisturbanceGate(cfg)
+    gate.completion_iteration = iteration-1
+    gate.last_iteration = iteration-1
+    domain['sequence'] = gate.state_dict()
+    result['transferable_progress'] = portable
+    report = dict(next_iteration=iteration, previous_progress=before, progress=progress,
+                  contract_overrides=changes, cleared='disturbance promotion evidence only',
+                  preserved='all networks, optimizers, RNG, QP/command/terrain/reward progress',
+                  ramp_note='performance gates may delay completion')
+    return result, report
+
+
 def save(runner, checkpoint, path, *, stage_end=False):
     checkpoint[tc.KEY] = tc.envelope(runner, stage_end=stage_end)
     checkpoint['iter'] = checkpoint[tc.KEY]['next_iteration']
@@ -12,7 +66,7 @@ def save(runner, checkpoint, path, *, stage_end=False):
 
 
 def load(runner, path, *, operation='resume', learning_rate=None, allow_legacy=False,
-         target_stage=None, stage_local_initial=0.):
+         target_stage=None, stage_local_initial=0., restart_disturbance_progress=None):
     tc.boundary(runner)
     if operation not in tc.OPERATIONS: raise ValueError('Unknown checkpoint operation')
     if operation == 'weights_only' and learning_rate is not None:
@@ -24,6 +78,12 @@ def load(runner, path, *, operation='resume', learning_rate=None, allow_legacy=F
         raise ValueError('Use a destination log directory, never the source run')
     data = torch.load(path, map_location=runner.device, weights_only=False)
     state = data.get(tc.KEY)
+    restart_report = None
+    if restart_disturbance_progress is not None:
+        if operation != 'resume' or state is None:
+            raise ValueError('Curriculum restart requires a complete resume checkpoint')
+        state, restart_report = restart_disturbance(runner, state, restart_disturbance_progress)
+        data = dict(data, **{tc.KEY: state})
     if state is None:
         if operation == 'stage_transfer' or (operation != 'weights_only' and not allow_legacy):
             raise ValueError('Legacy checkpoint lacks a complete training contract; use weights_only or --allow-legacy-checkpoint')
@@ -81,4 +141,9 @@ def load(runner, path, *, operation='resume', learning_rate=None, allow_legacy=F
         runner._set_hard_pact_qp_iteration(runner.current_learning_iteration)
     runner._checkpoint_provenance = str(Path(path).resolve())
     tc.archive_report(runner, path, state, operation, learning_rate, unavailable=missing)
+    if restart_report is not None:
+        import json
+        print('DISTURBANCE_RESTART '+json.dumps(restart_report, sort_keys=True))
+        if runner.log_dir:
+            Path(runner.log_dir, 'disturbance_restart.json').write_text(json.dumps(restart_report, indent=2)+'\n')
     return data.get('infos')

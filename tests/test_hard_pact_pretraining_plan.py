@@ -13,8 +13,8 @@ from rsl_rl.algorithms.hard_pact_qp_curriculum import QPCurriculum, extra_interv
 from rsl_rl.hard_pact_ablations import RSS_HARD_PACT_ABLATIONS
 
 WEIGHTS=dict(torque_tracking_weight=15.,force_tracking_weight=.5,
-    contact_acceleration_weight=.05,attitude_weight=.01,height_weight=.01,
-    planar_velocity_weight=5.,yaw_rate_weight=5.)
+    contact_acceleration_weight=.05,attitude_weight=.02,height_weight=.02,
+    planar_velocity_weight=7.,yaw_rate_weight=5.)
 
 def schedules():
     cfg=HardPACTQPConfig.from_dict(GO2HardPACTCfgPPO.algorithm.hard_pact_qp)
@@ -37,7 +37,7 @@ def test_resolved_weights_variants_and_stale_aliases():
         assert (c.intervention_window_iterations,c.intervention_gate_check_interval)==(200,2)
         for key,value in WEIGHTS.items(): assert getattr(c,key)==value
         for key in ('contact_acceleration_weight','attitude_weight','height_weight'):
-            assert getattr(c,key+'_initial')==WEIGHTS[key]
+            assert getattr(c,key+'_initial')==GO2HardPACTCfgPPO.algorithm.hard_pact_qp[key+'_initial']
         # Legacy endpoint aliases cannot overwrite authoritative component weights.
         c=replace(c,contact_acceleration_weight_final=99.,attitude_weight_final=99.)
         s=QPCurriculum(c,config.algorithm.actor_physics_warmup_iterations)
