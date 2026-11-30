@@ -754,10 +754,21 @@ class PPO_HardPACT:
         return int(iteration) >= warmup
         
         
+    @property
+    def compact_coupled_ppo(self):
+        return (
+            self.hard_pact_features.variant_id == "rss_coupled_ppo"
+            and not self.hard_pact_features.needs_bard
+            and not self.hard_pact_features.soft_constraint_penalty
+            and self.actor_regularizers.lambda_fk == 0
+            and self.actor_regularizers.lambda_load == 0
+        )
+
     def init_storage(self, num_envs, num_transitions_per_env, actor_obs_shape, critic_obs_shape, priv_obs_shape, obs_hist_shape, action_shape, torso_velo_shape, grf_shape, wb_shape):
         self.storage = RolloutStoragePACT(num_envs, num_transitions_per_env, actor_obs_shape, critic_obs_shape, priv_obs_shape, obs_hist_shape, \
                                               action_shape, torso_velo_shape, grf_shape, wb_shape, self.device,
                                               store_legacy_pinn_dynamics=False,
+                                              store_legacy_history=not self.compact_coupled_ppo,
                                               latent_noise_dim=(
                                                   self.actor_critic.context_encoder.ce_out_mean.out_features
                                               ))
@@ -811,11 +822,12 @@ class PPO_HardPACT:
         # PPO, a_current = mu_current + sigma_current * epsilon_stored gives a
         # differentiable stochastic replay while log probability continues to
         # use the original raw sample in `transition.actions`.
-        self.transition.action_noise = (
-            (all_actions - self.transition.action_mean)
-            / self.transition.action_sigma.clamp_min(1.0e-8)
-        ).detach()
-        
+        if not self.compact_coupled_ppo:
+            self.transition.action_noise = (
+                (all_actions - self.transition.action_mean)
+                / self.transition.action_sigma.clamp_min(1.0e-8)
+            ).detach()
+
         # need to record obs and critic_obs before env.step()
         self.transition.observations = obs
         self.transition.observation_history = obs_history
@@ -844,6 +856,20 @@ class PPO_HardPACT:
 
         self.transition.explicit_labels = explicit_labels
         self.transition.hard_pact = infos.get("hard_pact_transition")
+        if self.compact_coupled_ppo and self.transition.hard_pact is not None:
+            required = {
+                "previous_executed_torque", "total_external_wrench_label_yaw_normalized",
+                "sustained_wrench_active_mask", "push_event_mask", "reset_mask",
+                "timeout_mask", "teleport_mask", "physics_valid_mask",
+            }
+            if self.action_channel_usage_enabled:
+                required.update(("pre_q", "pre_v", "control_kp", "control_kd",
+                                 "control_motor_strength", "control_feedback_weight",
+                                 "control_feedforward_weight"))
+            self.transition.hard_pact = {
+                name: value for name, value in self.transition.hard_pact.items()
+                if name in required
+            }
         
         # Bootstrapping on time outs
         if 'time_outs' in infos:
@@ -1243,7 +1269,7 @@ class PPO_HardPACT:
             # Rebuild the same stochastic action path under the current
             # policy, then select the source chosen by the rollout's exact
             # delay. This is the only nominal torque used by HardPACT physics.
-            replay = self._replay_action_path(
+            replay = None if self.compact_coupled_ppo else self._replay_action_path(
                 current_actions, obs_batch,
                 self.storage.current_hard_pact_batch,
                 action_func, fb_func, default_pose, qvel_scale,
@@ -1476,6 +1502,13 @@ class PPO_HardPACT:
             mean_surrogate_loss += surrogate_loss.detach()
 
 
+            if self.compact_coupled_ppo:
+                del ppo_loss, surrogate_loss, value_loss, current_actions, policy_features
+                ppo_losses.clear()
+                self.actor_critic.distribution = None
+                self.actor_critic.mean_pos = None
+                self.actor_critic.mean_tau = None
+
             # Auxiliary adaptation follows Pos's two-stage routine: train the
             # encoder through frozen decoders, then train the three decoders
             # using detached copies of that same stochastic encoder output.
@@ -1554,6 +1587,8 @@ class PPO_HardPACT:
                 self.encoder_pcgrad.zero_grad()
                 self.decoder_pcgrad.zero_grad()
                 decoder_inputs = aux.pop("decoder_inputs")
+                if self.compact_coupled_ppo:
+                    aux = {name: value.detach() for name, value in aux.items()}
                 decoder_aux = self._compute_auxiliary_decoder_loss(
                     **decoder_inputs
                 )
@@ -1735,6 +1770,7 @@ class PPO_HardPACT:
         self.actor_critic.act(
             obs_batch, obs_hist_batch, latent_noise=latent_noise.detach(),
             latent_boot_mask=latent_boot_mask,
+            feature_grad_enabled=not self.compact_coupled_ppo,
         )
 
         # Pull out the current actions for use later
@@ -1962,7 +1998,14 @@ class PPO_HardPACT:
         mode = getattr(self, "pinn_projection_mode", "legacy")
         if mode not in ("legacy", "conflict_only"):
             raise ValueError("pinn_projection_mode must be legacy or conflict_only")
-        if len(losses) == 1:
+        if len(losses) == 1 and self.compact_coupled_ppo:
+            optimizer.zero_grad()
+            parameters = [p for group in optimizer.optimizer.param_groups
+                          for p in group["params"] if p.requires_grad]
+            gradients = torch.autograd.grad(losses[0], parameters, allow_unused=True)
+            for parameter, gradient in zip(parameters, gradients):
+                parameter.grad = gradient
+        elif len(losses) == 1:
             optimizer.pc_backward(losses,record_diagnostics=audit)
         elif mode == "conflict_only":
             optimizer.pc_backward_pinn_conflict_only(

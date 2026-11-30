@@ -201,7 +201,7 @@ class GO2HardPACTCfg(LeggedRobotCfg):
         disturbance_settling_iterations = 1000  # After actual substep-ramp completion (or immediately for no-QP variants).
         disturbance_gate_window_iterations = 200
         disturbance_gate_min_env_seconds = 1000.0
-        disturbance_survival_ratio = 1.20  # Relative to best completed-window failures/env-second; lower is better.
+        disturbance_survival_ratio = 2.00  # Relative to best completed-window failures/env-second; lower is better.
         disturbance_failure_allowance = 0.0
 
         persistent_disturbance = True

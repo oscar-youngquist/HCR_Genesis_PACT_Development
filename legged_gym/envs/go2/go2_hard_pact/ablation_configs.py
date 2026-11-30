@@ -87,12 +87,16 @@ def make_rss_hard_pact_configs(variant):
     class EnvCfg(BaseEnv):
         ablation_variant = features.variant_id
         action_mode = features.action_mode
+        store_legacy_history = variant != "coupled_ppo"
 
     class PPOCfg(BasePPO):
         ablation_variant = features.variant_id
 
         class algorithm(BasePPO.algorithm):
             ablation_variant = features.variant_id
+            if variant == "coupled_ppo":
+                pcgrad_diagnostics_enabled = False
+                ppo_latent_diagnostics_enabled = False
             bard_inverse_enabled = False
             bard_rollout_enabled = False
             actor_regularizers = deepcopy(BasePPO.algorithm.actor_regularizers)

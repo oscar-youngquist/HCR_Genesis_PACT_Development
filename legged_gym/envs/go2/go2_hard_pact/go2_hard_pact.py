@@ -1820,19 +1820,20 @@ class Go2HardPACT(Go2PACT):
         # Shift in lockstep with the legacy action queue. A false entry means
         # the selected action is a reset/boundary zero rather than a policy
         # sample, so PPO must replay it as an exact constant zero.
-        valid_queue = self._action_replay_valid_queue
-        if valid_queue.shape[1] > 1:
-            valid_queue[:, 1:] = valid_queue[:, :-1].clone()
-        valid_queue[:, 0] = True
         if bool(self.cfg.domain_rand.randomize_ctrl_delay):
             delay = self.action_delay.clone()
         else:
             delay = torch.zeros(
                 self.num_envs, device=self.device, dtype=torch.long
             )
-        selected_valid = valid_queue[
-            torch.arange(self.num_envs, device=self.device), delay
-        ].unsqueeze(-1)
+        if getattr(self, "_action_replay_required", True):
+            valid_queue = self._action_replay_valid_queue
+            if valid_queue.shape[1] > 1:
+                valid_queue[:, 1:] = valid_queue[:, :-1].clone()
+            valid_queue[:, 0] = True
+            selected_valid = valid_queue[
+                torch.arange(self.num_envs, device=self.device), delay
+            ].unsqueeze(-1)
 
         if hasattr(self, "_hard_pact_raw_action_queue"):
             raw_queue = self._hard_pact_raw_action_queue
@@ -1853,23 +1854,30 @@ class Go2HardPACT(Go2PACT):
             # The PACTPos alias has no feedforward half; retain its legacy
             # feedback-only torque convention without widening its actions.
             feedforward_torque = torch.zeros_like(desired_position)
-        joint_position, joint_velocity = self._canonical_joint_state()
-        if hasattr(self, "_hard_pact_control_parameters"):
-            nominal_torque = bounded_nominal_torque(
-                desired_position, feedforward_torque, joint_position, joint_velocity,
-                self._hard_pact_control_parameters,
+        if getattr(self, "_action_replay_required", True):
+            joint_position, joint_velocity = self._canonical_joint_state()
+            if hasattr(self, "_hard_pact_control_parameters"):
+                nominal_torque = bounded_nominal_torque(
+                    desired_position, feedforward_torque, joint_position, joint_velocity,
+                    self._hard_pact_control_parameters,
+                )
+            else:
+                nominal_torque = feedforward_torque + self._get_pinn_feedback(
+                    desired_position, joint_position, joint_velocity,
+                )
+            self._pending_action_replay_transition = {
+                "sampled_action_delay": delay.to(torch.int16).unsqueeze(-1),
+                "delayed_action": delayed_action.detach().clone(),
+                "delayed_action_source_valid": selected_valid.clone(),
+                "nominal_torque": nominal_torque.detach().clone(),
+            }
+            self._pending_action_replay_transition.update(
+                getattr(self, "_hard_pact_control_parameters", {})
             )
         else:
-            nominal_torque = feedforward_torque + self._get_pinn_feedback(
-                desired_position, joint_position, joint_velocity,
-            )
-        self._pending_action_replay_transition = {
-            "sampled_action_delay": delay.to(torch.int16).unsqueeze(-1),
-            "delayed_action": delayed_action.detach().clone(),
-            "delayed_action_source_valid": selected_valid.clone(),
-            "nominal_torque": nominal_torque.detach().clone(),
-            "previous_executed_torque": previous_executed_torque,
-        }
+            self._pending_action_replay_transition = {}
+        self._pending_action_replay_transition["previous_executed_torque"] = previous_executed_torque
+        # Controller gains also feed optional action-channel diagnostics.
         self._pending_action_replay_transition.update(
             getattr(self, "_hard_pact_control_parameters", {})
         )

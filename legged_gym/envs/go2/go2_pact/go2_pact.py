@@ -253,8 +253,9 @@ class Go2PACT(BaseTask):
         self.fail_buf[env_ids] = 0
 
         # clear obs history for the envs that are reset
-        self.last_obs_buf[env_ids] = 0.
-        self.llast_obs_buf[env_ids] = 0.
+        if getattr(self.cfg, "store_legacy_history", True):
+            self.last_obs_buf[env_ids] = 0.
+            self.llast_obs_buf[env_ids] = 0.
 
         # clear history
         # clear obs history for the envs that are reset
@@ -330,8 +331,9 @@ class Go2PACT(BaseTask):
         """ Computes observations
         """
         # Update previous observations
-        self.llast_obs_buf = self.last_obs_buf.clone().detach()
-        self.last_obs_buf = self.obs_buf.clone().detach()
+        if getattr(self.cfg, "store_legacy_history", True):
+            self.llast_obs_buf = self.last_obs_buf.clone().detach()
+            self.last_obs_buf = self.obs_buf.clone().detach()
 
         # Compute new observation
         self.obs_buf = torch.cat((self.commands[:, :3] * self.commands_scale,                 # velocity commands     3
@@ -367,8 +369,9 @@ class Go2PACT(BaseTask):
         ), dim=-1)
 
         # track history buffer
-        self.llast_obs_hist = self.last_obs_hist.clone().detach()
-        self.last_obs_hist = self.obs_history.clone().detach()
+        if getattr(self.cfg, "store_legacy_history", True):
+            self.llast_obs_hist = self.last_obs_hist.clone().detach()
+            self.last_obs_hist = self.obs_history.clone().detach()
         
         self.obs_history_deque.append(self.obs_buf)
         self.obs_history = torch.cat(
@@ -667,13 +670,13 @@ class Go2PACT(BaseTask):
             (self.num_envs, self.cfg.env.num_observations),
             dtype=torch.float,
             device=self.device,
-        )
+        ) if getattr(self.cfg, "store_legacy_history", True) else None
 
         self.llast_obs_buf = torch.zeros(
             (self.num_envs, self.cfg.env.num_observations),
             dtype=torch.float,
             device=self.device,
-        )
+        ) if getattr(self.cfg, "store_legacy_history", True) else None
 
         # observation history buffer
         self.obs_history_deque = deque(maxlen=self.cfg.env.num_obs_hist)
@@ -682,10 +685,10 @@ class Go2PACT(BaseTask):
             (self.num_envs, self.num_obs * self.num_obs_hist), device=self.device, dtype=torch.float)
         
         self.last_obs_hist = torch.zeros(
-            (self.num_envs, self.num_obs * self.num_obs_hist), device=self.device, dtype=torch.float)
+            (self.num_envs, self.num_obs * self.num_obs_hist), device=self.device, dtype=torch.float) if getattr(self.cfg, "store_legacy_history", True) else None
         
         self.llast_obs_hist = torch.zeros(
-            (self.num_envs, self.num_obs * self.num_obs_hist), device=self.device, dtype=torch.float)
+            (self.num_envs, self.num_obs * self.num_obs_hist), device=self.device, dtype=torch.float) if getattr(self.cfg, "store_legacy_history", True) else None
 
         for _ in range(self.cfg.env.num_obs_hist):
             self.obs_history_deque.append(
