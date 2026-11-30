@@ -175,6 +175,17 @@ defaults. Checkpoints and TensorBoard logs stay under the chosen host RUN_DIR
 as described below. Use fresh run directories when repeating trials. On Unity,
 retain scheduler GPU visibility instead of exporting a physical GPU index.
 
+BR and MULE inherit the live HardPACT reward curriculum, including its native
+vertical-velocity and roll/pitch-velocity penalties and MULE's native orientation
+penalty. Current defaults use a cosine ramp over 12,000 training iterations,
+with zero warmup: `ang_vel_xy` -0.01 to -0.1, `lin_vel_z` -0.5 to -1.0,
+`orientation` -0.2 to -1.0, `torque_limits` -0.01 to -1.0, `hip_pos` -0.2 to
+-0.4, and `dof_vel_limits` -0.1 to -1.0. MULE applies the three native penalties
+to both streams; shared additions remain nominal-only. This reward schedule
+depends on iteration, without survival gating. Disabling it restores the
+static baseline coefficients. Existing processes retain their loaded settings;
+saved reward contracts must still match when resuming checkpoints.
+
 ## Outputs and monitoring
 
 Checkpoints and TensorBoard event files are written directly to the host,

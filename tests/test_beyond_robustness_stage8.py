@@ -36,7 +36,7 @@ class StagedSynthetic(SyntheticBR):
     def end_iteration(self,iteration,tracking,count): pass
 
     def curriculum_state_dict(self):
-        return dict(version=5,stage=self.stage_state.state_dict(),progress=self.progress)
+        return dict(version=6,stage=self.stage_state.state_dict(),progress=self.progress)
 
     def validate_curriculum_state_dict(self,state): self.stage_state.validate(state['stage'])
 
@@ -48,7 +48,7 @@ class StagedSynthetic(SyntheticBR):
 def resolved(**stages):
     return resolve_beyond_robustness(environment_overrides={'env.num_envs':3,'env.num_obs_hist':3},
         training_overrides=dict(num_steps_per_env=3,num_learning_epochs=1,num_mini_batches=1,
-            auxiliary_epochs=1,max_iterations=2,save_interval=10),stage_overrides=stages)
+            auxiliary_epochs=1,max_iterations=2,save_interval=10,phase_recipe="teacher_only"),stage_overrides=stages)
 
 
 def runner(c):
@@ -112,7 +112,7 @@ def test_runtime_overrides_and_cli_rejection(tmp_path):
 
 def test_preflight_rejects_incompatibility_before_mutation(tmp_path):
     c=resolved(); source=runner(c); source.learn(1); path=tmp_path/'checkpoint.pt'; source.save(path)
-    for field,value in [('learning_rate',.002),('history_length',4)]:
+    for field,value in [('learning_rate',.0002),('history_length',4)]:
         other=deepcopy(c); other.training=replace(other.training,**{field:value})
         target=runner(other); before=deepcopy(target.alg.checkpoint_state())
         with pytest.raises(ValueError): target.load(path)
@@ -143,27 +143,30 @@ def test_stage_ranges_and_reset_only_resampling():
 
 def test_shared_disturbance_warmup_gates_survive_stage_boundary():
     from legged_gym.envs.go2.go2_beyond_robustness import IsaacLabBeyondRobustnessEnv as Env
-    from legged_gym.envs.go2.go2_hard_pact.domain_rand_curriculum import HardPACTDomainRandCurriculum
+    from rsl_rl.br_training.domain_randomization import BRDomainRandCurriculum
     env=Env.__new__(Env); env.cfg=resolved().environment; d=env.cfg.domain_rand
     d.use_joint_dynamics_curriculum=False; d.use_mass_com_curriculum=False; d.use_disturbance_curriculum=True
     d.push_warmup=2; d.step_interval=1; d.reward_ema_alpha=1.; d.min_reward_to_step=.7; d.disturbance_progress_delta=.1
     env.cfg.commands.curriculum=False
-    env.domain_rand_curriculum=HardPACTDomainRandCurriculum(env.cfg)
+    env.domain_rand_curriculum=BRDomainRandCurriculum(env.cfg)
+    env.domain_rand_curriculum.sequence.window=1
+    env.domain_rand_curriculum.sequence.min_exposure=1
     env.stage_state=BRStageState(BREnvironmentStages()); env.last_completed_iteration=-1; env.command_streak=0
     values=[]; env.simulator=NS(use_domainrand_curriculum=True,set_payload_progress=values.append)
     env._apply_domain_rand_curriculum_state=lambda:None
-    for i in range(3): env.end_iteration(i,.9,3)
+    for i in range(3): env.end_iteration(i,.9,3,failures=0,exposure=3)
     assert env.domain_rand_curriculum.progress['disturbance']==0
-    env.end_iteration(3,.9,3); assert env.domain_rand_curriculum.progress['disturbance']==.1
+    env.end_iteration(3,.9,3,failures=0,exposure=3); assert env.domain_rand_curriculum.progress['disturbance']==.1
     assert values[-1]==.1 and env.stage_state.stage==2
     saved=deepcopy(env.domain_rand_curriculum.state_dict()); env._publish_payload_stage()
     assert values[-1]==.1
     assert_equal(saved,env.domain_rand_curriculum.state_dict())
-    env.end_iteration(4,.0,3); assert values[-1]==.1
-    env.end_iteration(4,.9,3); assert values[-1]==.1
+    env.end_iteration(4,.0,3,failures=0,exposure=3); assert values[-1]==.1
+    env.end_iteration(4,.9,3,failures=0,exposure=3); assert values[-1]==.1
     env.end_iteration(5,None,0); env.end_iteration(6,float('nan'),3)
     assert values[-1]==.1
-    env.end_iteration(7,.9,3); assert values[-1]==.2
+    env.end_iteration(7,.9,3,failures=0,exposure=3); assert values[-1]==.1
+    env.end_iteration(8,.9,3,failures=0,exposure=3); assert values[-1]==.2
     assert len(env.stage_state.transitions)==1
 
 

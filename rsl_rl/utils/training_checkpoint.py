@@ -74,7 +74,7 @@ def modules(runner):
 
 def optimizers(runner):
     if adapter(runner) == 'mule': return runner.alg.optimizers
-    names = (('optimizer', 'history_optimizer', 'load_optimizer')
+    names = (('optimizer', 'critic_optimizer', 'history_optimizer', 'load_optimizer')
              if adapter(runner) == 'beyond_robustness' else
              ('act_optimizer', 'enc_optimizer', 'decoder_optimizer'))
     return {n: getattr(getattr(runner.alg, n), 'optimizer', getattr(runner.alg, n)) for n in names}
@@ -183,7 +183,7 @@ def restore_rng(runner, state, transfer=False):
 
 
 def _extra_state(runner):
-    if adapter(runner)=='mule': return {'schedulers':deepcopy(runner.alg.schedulers)}
+    if adapter(runner)=='mule': return {'schedulers':deepcopy(runner.alg.schedulers),'introduction':runner.alg.introduction.state_dict()}
     # Schedulers/scalers, if present, have their own state, not guessed scalar fields.
     return {n: deepcopy(v.state_dict()) for n, v in vars(runner.alg).items()
             if ('scheduler' in n or 'scaler' in n or n == 'recovery_loss_budget') and hasattr(v, 'state_dict')}
@@ -302,7 +302,7 @@ def validate(runner, data, operation='resume', *, learning_rate=None):
     cuda_targets=cuda_rng_targets(runner,state['rng'])
     if adapter(runner)=='mule':
         # Reuse the algorithm's stricter disposable-optimizer and schedule preflight.
-        runner.alg.validate_state_dict(dict(version=1,model=state['models']['model'],
+        runner.alg.validate_state_dict(dict(version=2,introduction=state['extra']['introduction'],model=state['models']['model'],
             learning_contract=runner.config.learning_contract(),optimizers=state['optimizers'],
             schedulers=state['extra']['schedulers'],phase=state['phase'],iteration=state['next_iteration']))
     owners = dict(runner=runner, algorithm=runner.alg, environment=runner.env,
@@ -361,7 +361,9 @@ def restore_learning(runner, state, *, learning_rate=None):
     for name, opt in optimizers(runner).items(): opt.load_state_dict(state['optimizers'][name])
     for name, value in state['adaptive'].items(): setattr(runner.alg, name, deepcopy(value))
     for name, value in state['extra'].items():
-        if adapter(runner)=='mule': setattr(runner.alg,name,deepcopy(value))
+        if adapter(runner)=='mule':
+            if name=='introduction': runner.alg.introduction.load_state_dict(value)
+            else: setattr(runner.alg,name,deepcopy(value))
         else: getattr(runner.alg, name).load_state_dict(value)
     if adapter(runner)=='mule':
         if learning_rate is not None:
@@ -374,7 +376,9 @@ def restore_learning(runner, state, *, learning_rate=None):
         runner.interactions=state['interactions']; runner.total_time=state['total_time']
         runner.control_steps=runner.interactions//runner.env.num_envs
         return
-    if learning_rate is not None:
+    if learning_rate is not None and adapter(runner)=='beyond_robustness':
+        runner.alg.set_policy_lr(learning_rate)
+    elif learning_rate is not None:
         # Apply a uniform factor, retaining per-owner/per-group LR ratios and moments.
         factor = learning_rate / runner.alg.learning_rate
         for opt in optimizers(runner).values():

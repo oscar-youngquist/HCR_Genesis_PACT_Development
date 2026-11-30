@@ -88,8 +88,9 @@ Default factory settings::
           periodic_mass_range=(0., 2.),
           mass_change_interval_s=4.))
 
-Shared domain-randomization warmup, EMA/recovery gate, phase ordering, increments
-and interval are authoritative. Raw fixed-kernel planar tracking is averaged
+Shared domain-randomization phase ordering, increments and interval are retained.
+The adaptive ramp now precedes settling and the shared tracking/survival evidence
+gate; see mule_adaptive_introduction.rst for the schedule and failure-rate units. Raw fixed-kernel planar tracking is averaged
 over all finite environment/control samples, with counts, not episodic returns
 or adaptive rewards. Missing evidence pauses advancement. Updates occur once
 after completed PPO/auxiliary updates. Command patience uses this same evidence;

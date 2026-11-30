@@ -93,6 +93,25 @@ def test_partial_initial_episode_and_report_cadence():
     assert writer.add_scalar.call_count==count
 
 
+def test_inference_allocated_recorder_can_log_and_clear_outside_rollout():
+    env=fixture();writer=Mock()
+    with torch.inference_mode():
+        r=env._episode_diagnostics=HardPACTEpisodeDiagnostics(env)
+        r.complete_episode.fill_(True)
+        r.begin_iteration(1)
+        r.record(env,torch.arange(8))
+    assert r.counts.is_inference()
+    log_hard_pact_episodes(env,writer,1)
+    values={call.args[0]:call.args[1] for call in writer.add_scalar.call_args_list}
+    assert values['EpisodeDiagnostics/all/all_count']==8
+    assert r.counts.sum()==0 and r.seconds.sum()==0 and r.reasons.sum()==0
+    assert r.reporting_iterations==0 and r.complete_episode.all()
+    with torch.inference_mode():
+        r.begin_iteration(3);r.record(env,torch.arange(8))
+    log_hard_pact_episodes(env,writer,3)
+    assert r.counts.sum()==0
+
+
 @pytest.mark.parametrize('cls',[Go2HardPACT,Go2HardPACTPos])
 def test_record_before_legacy_reset_and_disabled_parity(cls):
     env=fixture(cls);env._terrain_curriculum_iteration=0

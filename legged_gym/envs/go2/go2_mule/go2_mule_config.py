@@ -33,6 +33,11 @@ class Go2MULECfgPPO:
     init_noise_std: tuple = (1.,)*12
     min_noise_std: tuple = (.01,)*12
     max_noise_std: tuple = (2.,)*12
+    adaptive_init_noise_std: tuple = (.10,)*12
+    adaptive_min_noise_std: tuple = (.02,)*12
+    adaptive_max_noise_std: tuple = (.60,)*12
+    nominal_warmup_iterations: int = 6000
+    adaptive_ramp_iterations: int = 2000
     learning_rate: float = 3e-4
     auxiliary_learning_rate: float = 2e-4
     num_learning_epochs: int = 5
@@ -64,7 +69,7 @@ class Go2MULECfgPPO:
         if isinstance(self.schema, dict): object.__setattr__(self, 'schema', MULESchema(**self.schema))
         if self.optimization_phase not in PHASES: raise ValueError('Unknown MULE optimization phase')
         if self.latent_dim != 16: raise ValueError('MULE v1 uses the audited 16-D context')
-        for name in ('init_noise_std', 'min_noise_std', 'max_noise_std'):
+        for name in ('init_noise_std', 'min_noise_std', 'max_noise_std', 'adaptive_init_noise_std','adaptive_min_noise_std','adaptive_max_noise_std'):
             x = getattr(self, name)
             x = (float(x),)*12 if isinstance(x, (float, int)) else tuple(x)
             if len(x) != 12 or not all(math.isfinite(v) and v > 0 for v in x):
@@ -72,6 +77,10 @@ class Go2MULECfgPPO:
             object.__setattr__(self, name, x)
         if any(not lo <= init <= hi for lo, init, hi in zip(self.min_noise_std, self.init_noise_std, self.max_noise_std)):
             raise ValueError('Exploration must satisfy min <= initial <= max')
+        if any(not lo<=init<=hi for lo,init,hi in zip(self.adaptive_min_noise_std,self.adaptive_init_noise_std,self.adaptive_max_noise_std)):
+            raise ValueError('Adaptive exploration must satisfy min <= initial <= max')
+        for key in ('nominal_warmup_iterations','adaptive_ramp_iterations'):
+            if not isinstance(getattr(self,key),int) or getattr(self,key)<0: raise ValueError('Invalid '+key)
         for key in ('action_scale', 'clip_actions', 'learning_rate', 'auxiliary_learning_rate', 'control_dt'):
             if not math.isfinite(getattr(self, key)) or getattr(self, key) <= 0: raise ValueError(f'Invalid {key}')
         if not math.isfinite(self.beta) or self.beta < 0: raise ValueError('beta must be nonnegative')
@@ -123,6 +132,7 @@ class Go2MULECfgPPO:
                 if len(x) not in (12, 24): raise ValueError(f'{key}: expected 12 position or 24 coupled channels')
                 x = tuple(x[:12])
             values[key] = x
+        # MULE introduction timing is independent of the shared disturbance warmup.
         values.update(overrides)
         return cls(**values)
 
@@ -130,8 +140,9 @@ class Go2MULECfgPPO:
 
     def contract(self):
         result = {k: self.resolved()[k] for k in ('schema', 'latent_dim', 'logvar_bounds',
-            'action_scale', 'clip_actions', 'min_noise_std', 'max_noise_std')}
-        return dict(version=2, config=result, schema=self.schema.contract(),
+            'action_scale', 'clip_actions', 'min_noise_std', 'max_noise_std',
+            'adaptive_init_noise_std','adaptive_min_noise_std','adaptive_max_noise_std','adaptive_ramp_iterations','nominal_warmup_iterations')}
+        return dict(version=3, config=result, adaptive_composition="nominal_raw + alpha * adaptive_raw; clip then scale", adaptive_initial_mean="zero final layer", schema=self.schema.contract(),
                     actor_critic_widths=(512,256,128), encoder_widths=(128,64), decoder_widths=(64,128),
                     activation='ELU', decoder_input='estimated velocity_B * linear_velocity_scale, sampled z',
                     routing='auxiliary-only context; detached shared rollout context for both actors')
@@ -146,13 +157,8 @@ class Go2MULECfgPPO:
                 if k not in ('optimization_phase', 'max_iterations', 'save_interval')}
 
     def accepts_model_contract(self, contract):
-        # Stage-1 model-only checkpoints contained learning/runtime settings.
-        # Normalize that known format, never an unknown version or schema.
-        if isinstance(contract, dict) and contract.get('version') == 1:
-            contract = deepcopy(contract)
-            contract['version'] = 2
-            contract['config'] = {k: contract.get('config', {}).get(k) for k in self.contract()['config']}
         return contract == self.contract()
+
 
 
 @dataclass(frozen=True)
@@ -240,12 +246,13 @@ def resolve_go2_mule(env_cfg=None, train_cfg=None, *, environment_overrides=None
         setattr(cfg,group,SimpleNamespace(**{k:deepcopy(get(get(env_cfg,group),k)) for k in names}))
     for key in PARAMETERS:
         setattr(cfg.rewards,key,deepcopy(get(get(env_cfg,'rewards'),key)))
-    cfg.mule=SimpleNamespace(follow_disturbance_curriculum=True,auto_joint_adaptation=True,nominal_push_scale=.01)
+    cfg.mule=SimpleNamespace(follow_disturbance_curriculum=True,auto_joint_adaptation=True,nominal_push_scale=.01,adaptive_blend_severity=.20)
     for key,value in (curriculum_overrides or {}).items():
         if not hasattr(cfg.mule,key): raise ValueError('Unknown MULE curriculum setting: '+key)
         setattr(cfg.mule,key,value)
     if (not isinstance(cfg.mule.follow_disturbance_curriculum,bool) or not isinstance(cfg.mule.auto_joint_adaptation,bool)
-            or not math.isfinite(cfg.mule.nominal_push_scale) or not 0<=cfg.mule.nominal_push_scale<=1):
+            or not math.isfinite(cfg.mule.nominal_push_scale) or not 0<=cfg.mule.nominal_push_scale<=1
+            or not math.isfinite(cfg.mule.adaptive_blend_severity) or not 0<=cfg.mule.adaptive_blend_severity<=1):
         raise ValueError('Invalid MULE curriculum settings')
     cfg.seed=int((training_overrides or {}).get('seed',get(train_cfg,'seed')))
     cfg.env.num_actions=12; cfg.env.num_observations=45
@@ -260,7 +267,7 @@ def resolve_go2_mule(env_cfg=None, train_cfg=None, *, environment_overrides=None
     if overrides.get('domain_rand.persistent_disturbance',False):
         raise ValueError('MULE rolling stage uses real payloads, not persistent torso wrenches')
     cfg.domain_rand.persistent_disturbance=False
-    cfg.domain_rand.disturbance_sequence_enabled=False  # Preserve MULE's physical payload trigger.
+    cfg.domain_rand.disturbance_sequence_enabled=False  # MULE supplies adaptive-ramp completion to the shared neutral gate.
     if 'sim.physx.gpu_found_lost_pairs_capacity' not in overrides:
         cfg.sim.physx.gpu_found_lost_pairs_capacity=max(cfg.sim.physx.gpu_found_lost_pairs_capacity,
             1 << max(0,(1024*cfg.env.num_envs-1).bit_length()))
@@ -291,10 +298,21 @@ def resolve_go2_mule(env_cfg=None, train_cfg=None, *, environment_overrides=None
     payload=RollingPayloadConfig(**{'seed':cfg.seed,**(payload_overrides or {})})
     if payload.seed!=cfg.seed: raise ValueError('Payload seed must match run seed')
     cfg.mule_reward=resolve_reward_spec(get(env_cfg,'rewards'),cfg.control.dt,reward_overrides)
+    from rsl_rl.utils.curriculum_evidence import ReadinessSurvivalGate
+    gate=ReadinessSurvivalGate(cfg.domain_rand)  # Validate before simulator construction.
     return ResolvedGo2MULE(environment,training,cfg,payload,dict(version=2,
         inherited_sections=sections,inherited_fields=allow,shared=settings_dict(cfg),
         source='live Go2 HardPACT Isaac Lab physical/optimization settings only',
         overrides=dict(environment=overrides,training=training_overrides or {},payload=payload_overrides or {},
             rewards=reward_overrides or {},curriculum=curriculum_overrides or {}),
         reward=deepcopy(cfg.mule_reward),
+        adaptive_introduction=dict(version=1,warmup_iterations=training.nominal_warmup_iterations,
+            ramp_iterations=training.adaptive_ramp_iterations,schedule='0.5*(1-cos(pi*completed_ramp_updates/duration))',
+            blend_disturbance_severity=cfg.mule.adaptive_blend_severity,
+            hold='raise to blend severity at introduction (never lower); hold through ramp and settling; eligible reset sampling'),
+        performance_gate=dict(implementation='rsl_rl.utils.curriculum_evidence.ReadinessSurvivalGate',
+            readiness='adaptive ramp completion; independent of payload activation and QP',
+            settling_iterations=gate.settling,window_iterations=gate.window,min_env_seconds=gate.min_exposure,
+            tracking_floor=gate.min_tracking,tracking_recovery_ratio=gate.tracking_ratio,
+            survival_ratio=gate.failure_ratio,failure_allowance_per_env_second=gate.failure_allowance),
         method='MULE native context/dual PPO; shared disturbance clock drives reset-boundary rolling payloads'))

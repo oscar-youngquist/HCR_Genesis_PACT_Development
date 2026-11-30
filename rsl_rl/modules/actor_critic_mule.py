@@ -128,12 +128,15 @@ class MULEContextEstimator(nn.Module):
 
 
 class GaussianActor(nn.Module):
-    def __init__(self, width, config):
+    def __init__(self, width, config, *, adaptive=False):
         super().__init__()
         self.mean = mlp((width,512,256,128,12))
-        self.std = nn.Parameter(torch.tensor(config.init_noise_std))
-        self.register_buffer('std_lower', torch.tensor(config.min_noise_std))
-        self.register_buffer('std_upper', torch.tensor(config.max_noise_std))
+        prefix='adaptive_' if adaptive else ''
+        self.std = nn.Parameter(torch.tensor(getattr(config,prefix+'init_noise_std')))
+        self.register_buffer('std_lower', torch.tensor(getattr(config,prefix+'min_noise_std')))
+        self.register_buffer('std_upper', torch.tensor(getattr(config,prefix+'max_noise_std')))
+        if adaptive:
+            nn.init.zeros_(self.mean[-1].weight);nn.init.zeros_(self.mean[-1].bias)
 
     def forward(self, features):
         mean = self.mean(features)
@@ -155,6 +158,7 @@ class MULESample:
     adaptive_log_prob: torch.Tensor
     context: RolloutContext
     phase: str
+    adaptive_alpha: float = 1.
 
 
 @dataclass(frozen=True)
@@ -173,9 +177,10 @@ class ActorCriticMULE(nn.Module):
         self.config = config
         self.context_estimator = MULEContextEstimator(config)
         self.nominal_actor = GaussianActor(45+3+config.latent_dim, config)
-        self.adaptive_actor = GaussianActor(config.schema.adaptive_history_dim+3+config.latent_dim, config)
+        self.adaptive_actor = GaussianActor(config.schema.adaptive_history_dim+3+config.latent_dim, config, adaptive=True)
         self.nominal_critic = mlp((config.schema.critic_dim,512,256,128,1))
         self.adaptive_critic = mlp((config.schema.critic_dim,512,256,128,1))
+        self.adaptive_alpha=1. if config.optimization_phase=="joint_adaptation" and config.adaptive_ramp_iterations==0 else 0.
         self.set_phase(config.optimization_phase)
 
     def parameter_groups(self):
@@ -221,7 +226,7 @@ class ActorCriticMULE(nn.Module):
             adaptive = dist.adaptive.mean if deterministic else dist.adaptive.sample()
             adaptive_log_prob = dist.adaptive.log_prob(adaptive).sum(-1)
         return MULESample(nominal, adaptive, dist.nominal.log_prob(nominal).sum(-1),
-                          adaptive_log_prob, context, self.phase)
+                          adaptive_log_prob, context, self.phase, self.adaptive_alpha)
 
     def evaluate_actions(self, observations, adaptive_history, context, nominal_raw, adaptive_raw, *, phase):
         if phase != self.phase: raise ValueError('Cannot replay a rollout across an optimization-phase change')
@@ -247,10 +252,10 @@ class ActorCriticMULE(nn.Module):
         if self.phase == 'nominal_only' and torch.any(adaptive_raw != 0):
             raise ValueError('nominal_only requires exactly zero adaptive correction')
         if standing_position.shape not in ((12,), nominal_raw.shape): raise ValueError('Expected canonical standing pose')
-        combined = nominal_raw + adaptive_raw
+        combined = nominal_raw + self.adaptive_alpha * adaptive_raw
         clipped = combined.clamp(-self.config.clip_actions, self.config.clip_actions)
         target = standing_position.detach() + self.config.action_scale*clipped
-        return MULECommand(nominal_raw, adaptive_raw, combined, clipped, target)
+        return MULECommand(nominal_raw, adaptive_raw, combined, clipped, target,self.adaptive_alpha)
 
     @torch.no_grad()
     def project_action_std(self, owner):
@@ -267,11 +272,12 @@ class ActorCriticMULE(nn.Module):
         return self.sample_actions(observations, history, adaptive_history, deterministic=True)
 
     def get_extra_state(self):
-        return dict(contract=self.config.contract(), phase=self.phase)
+        return dict(contract=self.config.contract(), phase=self.phase,adaptive_alpha=self.adaptive_alpha)
 
     def set_extra_state(self, state):
         self._validate_extra(state)
         self.set_phase(state['phase'])
+        self.adaptive_alpha=state['adaptive_alpha']
 
     def _validate_extra(self, state):
         if not isinstance(state, dict) or not self.config.accepts_model_contract(state.get('contract')) or state.get('phase') not in PHASES:
@@ -280,6 +286,8 @@ class ActorCriticMULE(nn.Module):
     def validate_state_dict(self, state_dict):
         # Validate before mutating weights or phase; missing metadata never silently loads.
         self._validate_extra(state_dict.get('_extra_state'))
+        alpha=state_dict['_extra_state'].get('adaptive_alpha')
+        if not isinstance(alpha,(int,float)) or not 0<=alpha<=1: raise ValueError('Invalid saved adaptive alpha')
         expected = self.state_dict()
         if set(expected) != set(state_dict): raise ValueError('MULE checkpoint keys differ')
         for key, value in expected.items():

@@ -7,7 +7,7 @@ class RolloutStorageMULE:
         self.config, self.device = config, torch.device(device)
         self.step, self.phase, self.returns_ready = 0, None, False
         n, t, s = config.num_envs, config.num_steps_per_env, config.schema
-        widths = dict(observations=(45,), critic=(s.critic_dim,), history=(s.history_dim,),
+        widths = dict(adaptive_alpha=(), observations=(45,), critic=(s.critic_dim,), history=(s.history_dim,),
             adaptive_history=(s.adaptive_history_dim,), context_velocity=(3,), context_latent=(config.latent_dim,),
             nominal_raw=(12,), adaptive_raw=(12,), nominal_mean=(12,), adaptive_mean=(12,),
             nominal_std=(12,), adaptive_std=(12,), log_probs=(2,), values=(2,), rewards=(2,),
@@ -36,6 +36,9 @@ class RolloutStorageMULE:
             value = row[key]
             if value.shape != target[self.step].shape or value.dtype != target.dtype:
                 raise ValueError(f'Invalid rollout field {key}: {value.shape}, {value.dtype}')
+        alpha=row['adaptive_alpha']
+        if not torch.isfinite(alpha).all() or (alpha<0).any() or (alpha>1).any(): raise ValueError('Invalid rollout alpha')
+        if self.step and not alpha.eq(self.data['adaptive_alpha'][0]).all(): raise RuntimeError('Alpha is immutable within a rollout')
         self.phase = phase
         for key, target in self.data.items(): target[self.step].copy_(row[key].detach())
         self.step += 1

@@ -47,9 +47,18 @@ def parser():
     p.add_argument('--follow-disturbance-curriculum',action=argparse.BooleanOptionalAction,default=None)
     p.add_argument('--auto-joint-adaptation',action=argparse.BooleanOptionalAction,default=None)
     p.add_argument('--payload-severity',type=float,help='Fresh fixed severity; requires --no-follow-disturbance-curriculum')
+    p.add_argument('--nominal-warmup-iterations',type=int)
+    p.add_argument('--adaptive-ramp-iterations',type=int)
+    p.add_argument('--adaptive-blend-severity',type=float,help='Fresh-run disturbance progress held during introduction; default 0.20')
+    p.add_argument('--adaptive-init-noise-std',type=float)
+    p.add_argument('--adaptive-min-noise-std',type=float)
+    p.add_argument('--adaptive-max-noise-std',type=float)
+    p.add_argument('--disturbance-settling-iterations',type=int)
+    p.add_argument('--training-overrides',type=json.loads,default={})
+    p.add_argument('--environment-overrides',type=json.loads,default={})
     p.add_argument('--smoke',action='store_true',help='Fresh: 4 envs, 4 rollout steps, 1 epoch/batch, at most 2 updates')
     p.add_argument('--smoke-curriculum',action='store_true',help='Test-local accelerated gates/reset/mass cadence; requires --smoke')
-    p.add_argument('--dry-run',action='store_true',help='Validate only: no simulator or file writes')
+    p.add_argument('--dry-run','--config-dry-run',action='store_true',help='Validate only: no simulator or file writes')
     return p
 
 
@@ -70,10 +79,14 @@ def resolve_run(args):
         raise ValueError('Weights-only does not restore optimizers; LR override requires resume')
     data=None; changes={}
     if args.checkpoint:
+        if args.training_overrides or args.environment_overrides or any(getattr(args,k) is not None for k in ('nominal_warmup_iterations','adaptive_ramp_iterations','adaptive_init_noise_std','adaptive_min_noise_std','adaptive_max_noise_std','disturbance_settling_iterations')):
+            raise ValueError('Resume restores the saved introduction/std/gate settings')
         if any(getattr(args,k) is not None for k in ('optimization_phase','payload_mode','payload_severity',
-                'follow_disturbance_curriculum','auto_joint_adaptation')) or args.smoke_curriculum:
+                'follow_disturbance_curriculum','auto_joint_adaptation','adaptive_blend_severity')) or args.smoke_curriculum:
             raise ValueError('Resume constructs saved physical settings/phase; use --transition-phase for an explicit phase change')
         data=torch.load(args.checkpoint,map_location='cpu',weights_only=False)
+        if data.get('algorithm',{}).get('version')!=2:
+            raise ValueError('Legacy abrupt-action MULE checkpoint: explicit conversion required; start a fresh run')
         c=deepcopy(data.get('resolved_configuration'))
         if not isinstance(c,ResolvedGo2MULE): raise ValueError('Missing saved resolved configuration; explicit legacy migration required')
         if c.shared.mule_reward['version']!=VERSION: raise ValueError('Incompatible MULE clearance/reward contract; explicit migration required')
@@ -94,28 +107,34 @@ def resolve_run(args):
     else:
         if args.additional_iterations is not None or args.transition_phase or args.load_operation!='resume' or args.finetune_learning_rate is not None:
             raise ValueError('Load operations, additional budgets and transitions require --checkpoint')
-        env={}; train={}; payload={}; curriculum={}
+        env=dict(args.environment_overrides); train=dict(args.training_overrides); payload={}; curriculum={}
         if args.smoke:
             env['env.num_envs']=4
             # A tiny terrain bank is appropriate only for tiny scenes. Packing
             # 4096 robots into those few spawn tiles exhausts broadphase pairs.
             if args.num_envs is None or args.num_envs<=64:
                 env.update({'terrain.num_rows':2,'terrain.num_cols':2,'terrain.max_init_terrain_level':0})
-            train.update(num_steps_per_env=4,num_learning_epochs=1,auxiliary_epochs=1,num_mini_batches=1,max_iterations=2)
+            train.update(num_steps_per_env=4,num_learning_epochs=1,auxiliary_epochs=1,num_mini_batches=1,max_iterations=2,nominal_warmup_iterations=0,adaptive_ramp_iterations=1)
         if args.smoke_curriculum:
-            train['max_iterations']=3
+            train.update(max_iterations=8,nominal_warmup_iterations=1,adaptive_ramp_iterations=2)
             env.update({'domain_rand.use_domainrand_curriculum':True,
                 'domain_rand.use_joint_dynamics_curriculum':False,'domain_rand.use_mass_com_curriculum':False,
                 'domain_rand.disabled_curriculum_use_final_bounds':False,
                 'domain_rand.use_disturbance_curriculum':True,'domain_rand.push_warmup':0,
                 'domain_rand.step_interval':1,'domain_rand.disturbance_progress_delta':.25,
-                'domain_rand.min_reward_to_step':0.,'domain_rand.recovery_ratio':0.,'env.episode_length_s':.10})
+                'domain_rand.min_reward_to_step':0.,'domain_rand.recovery_ratio':.01,
+                'domain_rand.disturbance_settling_iterations':1,'domain_rand.disturbance_gate_window_iterations':1,
+                'domain_rand.disturbance_gate_min_env_seconds':.01,'domain_rand.disturbance_failure_allowance':100.,
+                'env.episode_length_s':.10})
             payload['mass_change_interval_s']=.02
+        for key in ('nominal_warmup_iterations','adaptive_ramp_iterations','adaptive_init_noise_std','adaptive_min_noise_std','adaptive_max_noise_std'):
+            if getattr(args,key) is not None: train[key]=getattr(args,key)
+        if args.disturbance_settling_iterations is not None: env['domain_rand.disturbance_settling_iterations']=args.disturbance_settling_iterations
         if args.num_envs is not None: env['env.num_envs']=args.num_envs
         if args.seed is not None: train['seed']=args.seed
         if args.optimization_phase: train['optimization_phase']=args.optimization_phase
         if args.payload_mode: payload['mode']=args.payload_mode
-        for k in ('follow_disturbance_curriculum','auto_joint_adaptation'):
+        for k in ('follow_disturbance_curriculum','auto_joint_adaptation','adaptive_blend_severity'):
             if getattr(args,k) is not None: curriculum[k]=getattr(args,k)
         if args.payload_severity is not None:
             if args.follow_disturbance_curriculum is not False: raise ValueError('Fixed severity requires disabling curriculum following explicitly')
@@ -131,8 +150,8 @@ def resolve_run(args):
     for k,v in overrides.items(): changes[k]=[getattr(c.training,k),v]
     c.training=replace(c.training,**overrides)
     if c.training.max_iterations<start: raise ValueError('Total budget precedes checkpoint')
-    if args.smoke and c.training.max_iterations-start>(3 if args.smoke_curriculum else 2):
-        raise ValueError('Smoke permits two updates (three for accelerated curriculum checks)')
+    if args.smoke and c.training.max_iterations-start>(8 if args.smoke_curriculum else 2):
+        raise ValueError('Smoke permits two updates (eight for accelerated curriculum checks)')
     c.manifest['effective_training']=c.training.resolved()
     c.manifest['approved_runtime_changes']=changes
     return c,start,changes
@@ -177,7 +196,8 @@ def main(argv=None):
     c,start,changes=resolve_run(args)
     if args.dry_run:
         print(json.dumps(dict(task=args.task,start_iteration=start,total_iterations=c.training.max_iterations,
-            training=c.training.resolved(),payload=asdict(c.payload),approved_changes=changes,simulator_initialized=False),indent=2))
+            training=c.training.resolved(),payload=asdict(c.payload),performance_gate=c.manifest['performance_gate'],
+            adaptive_introduction=c.manifest['adaptive_introduction'],approved_changes=changes,simulator_initialized=False),indent=2))
         return
     log_dir=(args.log_dir or ROOT/'logs'/'mule'/datetime.now().strftime('%b%d_%H-%M-%S_mule')).resolve()
     if args.checkpoint and log_dir==args.checkpoint.resolve().parent: raise ValueError('Source run directory is protected')
@@ -199,7 +219,7 @@ def main(argv=None):
             if c.training.save_interval and i%c.training.save_interval==0: runner.save(log_dir/f'model_{i}.pt')
         torch.cuda.synchronize(args.device); elapsed=time.perf_counter()-begun
         final=log_dir/f'model_{runner.current_learning_iteration}.pt'; runner.save(final,stage_end=True)
-        if args.smoke_curriculum and count>=3:
+        if args.smoke_curriculum and count>=8:
             if runner.alg.model.phase!='joint_adaptation' or not env.simulator.payload_active.any():
                 raise AssertionError('Accelerated curriculum did not activate at reset and transition at the update boundary')
             if not env.simulator.mass_change_count.sum(): raise AssertionError('Periodic mass resampling was not exercised')

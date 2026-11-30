@@ -1,5 +1,6 @@
 """BR collection/update/phase/checkpoint orchestration; no simulator-specific code."""
 from pathlib import Path
+from rsl_rl.br_training.network_contracts import finite
 import json
 import math
 import random
@@ -17,7 +18,7 @@ from rsl_rl.utils import training_checkpoint as tc
 
 
 class BeyondRobustnessRunner:
-    checkpoint_version = 1
+    checkpoint_version = 2
 
     def __init__(self, env: BeyondRobustnessEnv, train_cfg, log_dir=None, device="cpu", *, writer=None, console=True):
         self.env = env
@@ -79,7 +80,18 @@ class BeyondRobustnessRunner:
     def collect_rollout(self):
         if self.alg.storage.step or self.alg.pending is not None:
             raise RuntimeError("Complete update before collecting another rollout")
+        before=self.alg.training_phase
+        start=self.cfg.student_reinforcement_start_iteration
+        if before=='teacher_student' and start is not None and self.alg.iteration>=start and self.log_dir:
+            self._checkpoint_update_in_progress=False
+            self.save(self.log_dir/'teacher_stage.pt',stage_end=True)
+            self._checkpoint_update_in_progress=True
+            summary=dict(iteration=self.alg.iteration,student_start=start,
+                readiness_is_clock_based=True,performance=self.last_logged_metrics)
+            (self.log_dir/'teacher_readiness.json').write_text(json.dumps(summary,indent=2))
         self.alg.apply_phase_schedule()
+        if hasattr(self.env,'set_training_phase'):
+            self.env.set_training_phase(self.alg.training_phase,self.cfg.freeze_student_curricula)
         self.episode_diagnostics.begin_iteration()
         if hasattr(self.env, 'begin_iteration'):
             self.env.begin_iteration(self.alg.iteration)
@@ -95,6 +107,9 @@ class BeyondRobustnessRunner:
         completed_count = torch.zeros_like(completed_returns)
         reward_sum = torch.zeros_like(completed_returns)
         performance = {}
+        failures=torch.zeros((),device=self.device)
+        exposure=0.
+        tracking_complete=True
         tracking_sum = torch.zeros((), device=self.device)
         tracking_count = torch.zeros((), device=self.device, dtype=torch.long)
         for _ in range(self.cfg.num_steps_per_env):
@@ -130,6 +145,13 @@ class BeyondRobustnessRunner:
             self.alg.process_env_step(step.rewards, step.dones, timeouts=step.timeouts,
                 terminal_values=terminal_values, supervision_valid=valid)
             self.current = step.observation
+            finite(step.rewards,"reward before bookkeeping",self.alg.iteration)
+            non_failure=step.non_failure_resets
+            if non_failure is None: non_failure=torch.zeros_like(step.dones)
+            if non_failure.shape!=step.dones.shape or non_failure.dtype!=torch.bool or non_failure.device!=self.device:
+                raise ValueError('non_failure_resets must be a device-local bool [N] mask')
+            failures+=(step.dones & ~step.timeouts & ~non_failure).sum()
+            exposure+=self.env.num_envs*getattr(self.env,"dt",self.cfg.input_transform["control_dt"])
             self.episode_returns += step.rewards
             self.episode_lengths += 1
             self.episode_diagnostics.record(step.dones,step.timeouts,self.episode_lengths,
@@ -147,9 +169,12 @@ class BeyondRobustnessRunner:
                 tracking = step.curriculum_tracking.detach()
                 if tracking.shape != step.rewards.shape or tracking.device != self.device:
                     raise ValueError('curriculum_tracking must be device-local [N]')
-                finite = torch.isfinite(tracking)
-                tracking_sum += tracking[finite].sum()
-                tracking_count += finite.sum()
+                finite_mask = torch.isfinite(tracking)
+                tracking_complete &= bool(finite_mask.all())
+                tracking_sum += tracking[finite_mask].sum()
+                tracking_count += finite_mask.sum()
+            else:
+                tracking_complete=False
             if step.performance_metrics:
                 keys = ("lin_vel_tracking", "ang_vel_tracking", "terrain_level")
                 # One small set of episode summaries; same max-over-rollout convention
@@ -159,7 +184,7 @@ class BeyondRobustnessRunner:
                         performance[key] = max(performance.get(key, 0.), float(step.performance_metrics[key]))
         self.alg.compute_returns(*self.current.inputs())
         count = completed_count.item()
-        self._curriculum_evidence = (tracking_sum.item(), tracking_count.item())
+        self._curriculum_evidence = (tracking_sum.item(), tracking_count.item(),failures.item(),exposure,tracking_complete)
         return dict(reward_mean=(reward_sum / (self.env.num_envs * self.cfg.num_steps_per_env)).item(),
                     episodes=count, episode_return=completed_returns.item() / count if count else float("nan"),
                     episode_length_steps=completed_lengths.item() / count if count else float("nan")), performance
@@ -183,8 +208,11 @@ class BeyondRobustnessRunner:
             losses = self.alg.update()
             updated=time.perf_counter()
             if hasattr(self.env, 'end_iteration'):
-                total, count = self._curriculum_evidence
-                self.env.end_iteration(iteration, total/count if count else None, count)
+                total,count,failures,exposure,complete=self._curriculum_evidence
+                if hasattr(self.env,'set_training_phase'):
+                    self.env.end_iteration(iteration,total/count if count and complete else None,count,failures=failures,exposure=exposure)
+                else:
+                    self.env.end_iteration(iteration,total/count if count and complete else None,count)
             entropy_updated = self.alg.update_adaptive_entropy_coef(performance)
             error_keys = ("load_mae/", "load_rmse/")
             metrics = {f"loss/{key}": value for key, value in losses.items() if not key.startswith(error_keys)}
@@ -211,6 +239,10 @@ class BeyondRobustnessRunner:
             if self.writer is not None:
                 for name, value in published.items(): self.writer.add_scalar(name, value, iteration)
                 self.writer.add_text("Train/training_phase", phase, iteration)
+                self.writer.add_text('Train/policy_stop_reason','KL threshold exceeded; no rollback' if losses['policy_stopped_kl'] else 'completed',iteration)
+                gate=getattr(getattr(self.env,'domain_rand_curriculum',None),'sequence',None)
+                if gate is not None: self.writer.add_text('curriculum/hold_reason',
+                    'student_frozen' if getattr(self.env,'curricula_frozen',False) else gate.hold_reason,iteration)
                 self.writer.flush()
             if self.console:
                 print(format_training_summary('BR',self.alg.iteration,phase,published,self.cfg.max_iterations),flush=True)
@@ -233,7 +265,8 @@ class BeyondRobustnessRunner:
         algorithm = self.alg.checkpoint_state()  # also rejects partial iterations
         env_state = self.env.state_dict() if hasattr(self.env, "state_dict") and self.current is not None else None
         curriculum = self.env.curriculum_state_dict() if hasattr(self.env, "curriculum_state_dict") else None
-        checkpoint = dict(runner_schema_version=self.checkpoint_version, algorithm=algorithm,
+        checkpoint = dict(two_phase_complete=bool(self.alg.completed_student_updates>0 and self.alg.iteration>=self.cfg.max_iterations),
+                        runner_schema_version=self.checkpoint_version, algorithm=algorithm,
                         resolved_configuration=getattr(self.env,'resolved_config',None),
                         environment_state=env_state, curriculum_state=curriculum,
                         exact_environment=bool(getattr(self.env, "supports_exact_resume", False) and env_state is not None),
@@ -263,6 +296,8 @@ class BeyondRobustnessRunner:
         if not 0 <= stage_local_initial <= 1: raise ValueError('Invalid stage-local initial severity')
         if self.log_dir and self.log_dir.resolve() == Path(path).resolve().parent:
             raise ValueError('Use a new destination log directory')
+        if learning_rate is not None and not self.cfg.policy_lr_min<=learning_rate<=self.cfg.policy_lr_max:
+            raise ValueError('Fine-tuning policy LR outside BR bounds')
         data = torch.load(path, map_location=self.device, weights_only=False)
         state = data.get(tc.KEY)
         if state is not None:
@@ -283,6 +318,12 @@ class BeyondRobustnessRunner:
         # Contract validation precedes every live model/optimizer/environment mutation.
         if operation != 'weights_only':
             self.alg.validate_checkpoint_state(data['algorithm'])
+            if state is not None:
+                # Validate the redundant envelope too: restore_learning consumes it.
+                candidate=dict(data['algorithm'])
+                candidate.update(state['optimizers'])
+                candidate['model_state_dict']=state['models']['actor_critic']
+                self.alg.validate_checkpoint_state(candidate)
             self.episode_diagnostics.validate_state_dict(data.get('episode_diagnostics'))
         else:
             if data['algorithm']['input_contract'] != self.alg.actor_critic.input_contract():

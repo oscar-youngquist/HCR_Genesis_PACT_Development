@@ -5,7 +5,7 @@ import pytest
 import torch
 from legged_gym.envs.go2.go2_mule.go2_mule_isaaclab import IsaacLabMULEEnv
 from legged_gym.envs.go2.go2_mule.go2_mule_config import resolve_go2_mule
-from rsl_rl.beyond_robustness_sensors import BRActorObservationCache
+from legged_gym.envs.go2.go2_mule.mule_sensors import MULEActorObservationCache
 
 
 def environment():
@@ -14,7 +14,7 @@ def environment():
     e.compact_reset_min_envs=1 # Exercise compact math on a tiny CPU fixture.
     e.commands=torch.randn(8,4); e.previous_action=torch.randn(8,12)
     e.episode_id=torch.arange(8); e.clock=7; e._packet=None
-    e.actor_observation_cache=BRActorObservationCache(8,'cpu',c.shared.noise,100.,123)
+    e.actor_observation_cache=MULEActorObservationCache(8,'cpu',c.shared.noise,100.,123)
     e.actor_observation_cache.enabled=True
     q=torch.randn(8,4); q/=q.norm(dim=-1,keepdim=True)
     e.simulator=NS(_robot=NS(data=NS(root_link_quat_w=q,root_link_pos_w=torch.randn(8,3),

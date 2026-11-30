@@ -15,32 +15,33 @@ from types import SimpleNamespace
 import math
 import torch
 from rsl_rl.beyond_robustness_env import BRObservation, BRStep
+from rsl_rl.br_training.curriculum_evidence import ReadinessSurvivalGate
+from rsl_rl.br_training.network_contracts import finite
 from rsl_rl.beyond_robustness_config import BeyondRobustnessResolvedConfig
 from rsl_rl.beyond_robustness_sensors import BRActorObservationCache
 from rsl_rl.beyond_robustness_rewards import BRRewards, tracking
 from rsl_rl.beyond_robustness_stages import BRStageState
 from rsl_rl.beyond_robustness_payload import inverse_rotate_wxyz, lost_payload, termination_masks, named_indices
 from legged_gym.simulator.isaaclab_simulator_br import IsaacLabSimulatorBR
-from legged_gym.envs.go2.go2_hard_pact.domain_rand_curriculum import HardPACTDomainRandCurriculum
-from legged_gym.envs.go2.go2_hard_pact.go2_hard_pact import Go2HardPACT
-from legged_gym.envs.go2.go2_pact.go2_pact import Go2PACT
+from rsl_rl.br_training.domain_randomization import BRDomainRandCurriculum
+from rsl_rl.br_training.locomotion_services import LocomotionServices
 
 
 class IsaacLabBeyondRobustnessEnv:
     supports_exact_resume = False  # PhysX contact/solver state is not restorable.
-    _apply_domain_rand_curriculum_state = Go2HardPACT._apply_domain_rand_curriculum_state
-    _expand_command_curriculum_ranges = Go2HardPACT._expand_command_curriculum_ranges
-    _update_curriculum_heading_command = Go2HardPACT._update_curriculum_heading_command
-    _persistent_component_settings = Go2HardPACT._persistent_component_settings
-    _sample_step_range = Go2HardPACT._sample_step_range
-    _schedule_next_persistent_event = Go2HardPACT._schedule_next_persistent_event
-    _start_due_persistent_events = Go2HardPACT._start_due_persistent_events
-    _update_persistent_wrench = Go2HardPACT._update_persistent_wrench
-    _update_terrain_curriculum = Go2PACT._update_terrain_curriculum
-    _filter_terrain_move_up = Go2HardPACT._filter_terrain_move_up
-    _reset_dofs = Go2PACT._reset_dofs
-    _reset_root_states = Go2PACT._reset_root_states
-    _resample_commands = Go2PACT._resample_commands
+    _apply_domain_rand_curriculum_state = LocomotionServices._apply_domain_rand_curriculum_state
+    _expand_command_curriculum_ranges = LocomotionServices._expand_command_curriculum_ranges
+    _update_curriculum_heading_command = LocomotionServices._update_curriculum_heading_command
+    _persistent_component_settings = LocomotionServices._persistent_component_settings
+    _sample_step_range = LocomotionServices._sample_step_range
+    _schedule_next_persistent_event = LocomotionServices._schedule_next_persistent_event
+    _start_due_persistent_events = LocomotionServices._start_due_persistent_events
+    _update_persistent_wrench = LocomotionServices._update_persistent_wrench
+    _update_terrain_curriculum = LocomotionServices._update_terrain_curriculum
+    _filter_terrain_move_up = LocomotionServices._filter_terrain_move_up
+    _reset_dofs = LocomotionServices._reset_dofs
+    _reset_root_states = LocomotionServices._reset_root_states
+    _resample_commands = LocomotionServices._resample_commands
 
     def __init__(self, resolved, device='cuda:0', headless=True, *,
                  reward_mode=None, reward_fn=None):
@@ -70,7 +71,8 @@ class IsaacLabBeyondRobustnessEnv:
         # Base class initializes gains in articulation order; convert ONCE for
         # canonical controller inputs. Scalar gains remain unchanged numerically.
         s._p_gains=s._p_gains[s._dof_indices]; s._d_gains=s._d_gains[s._dof_indices]
-        self.domain_rand_curriculum=HardPACTDomainRandCurriculum(self.cfg,s.payload_cfg.seed)
+        self.domain_rand_curriculum=BRDomainRandCurriculum(self.cfg,s.payload_cfg.seed)
+        self.curricula_frozen=False
         self._apply_domain_rand_curriculum_state()
         self._publish_payload_stage()
         s._br_disturbance_scale=torch.full((self.num_envs,1),self.stage_state.disturbance_scale,device=device)
@@ -125,7 +127,7 @@ class IsaacLabBeyondRobustnessEnv:
         s=self.simulator
         self.realized_stage[ids]=self.stage_state.stage
         s._br_disturbance_scale[ids]=self.stage_state.disturbance_scale
-        if self.init_done and self.cfg.terrain.curriculum and hasattr(s,'_terrain'):
+        if self.init_done and not getattr(self,"curricula_frozen",False) and self.cfg.terrain.curriculum and hasattr(s,'_terrain'):
             self._update_terrain_curriculum(ids)
         self._reset_command_curriculum(ids)
         self._reset_dofs(ids)
@@ -154,7 +156,7 @@ class IsaacLabBeyondRobustnessEnv:
 
     def _reset_command_curriculum(self, ids):
         """Zero patience retains shared reset/global-step cadence, using raw tracking."""
-        if (self.init_done and self.cfg.commands.curriculum and
+        if (self.init_done and not getattr(self,"curricula_frozen",False) and self.cfg.commands.curriculum and
                 self.cfg.commands.curriculum_patience_iterations==0 and self.clock%self.max_episode_length==0 and
                 self.episode_tracking[ids,0].mean()/self.max_episode_length>self.cfg.commands.curriculum_threshold):
             self._expand_command_curriculum_ranges()
@@ -285,6 +287,7 @@ class IsaacLabBeyondRobustnessEnv:
                 packet.load_labels[:,3:6],done,timeout,tracking_context=self)
         else:
             reward=linear+.5*angular if self.reward_fn is None else self.reward_fn(self,packet)
+        finite(reward,"BR terminal reward",self.iteration)
         terminal=packet.clone()  # BEFORE any reset/curriculum mutation
         ids=done.nonzero().flatten()
         performance=None
@@ -304,22 +307,29 @@ class IsaacLabBeyondRobustnessEnv:
         self._terrain_curriculum_iteration=self.iteration
         if self.rewards is not None: self.rewards.begin_iteration(iteration)
 
-    def end_iteration(self, iteration, tracking, count):
+    def set_training_phase(self,phase,freeze=True):
+        self.curricula_frozen=bool(freeze and phase=='student_reinforcement')
+
+    def end_iteration(self, iteration, tracking, count, *, failures=None, exposure=None):
         if iteration<=self.last_completed_iteration: return
         consecutive=iteration==self.last_completed_iteration+1
         self.last_completed_iteration=int(iteration)
+        if getattr(self,"curricula_frozen",False): return
         valid=count>0 and tracking is not None and math.isfinite(tracking)
         c=self.cfg.commands
         if c.curriculum and c.curriculum_patience_iterations>0:
             self.command_streak=(self.command_streak if consecutive else 0)+1 if valid and tracking>c.curriculum_threshold else 0
             if self.command_streak>=max(1,c.curriculum_patience_iterations):
                 self._expand_command_curriculum_ranges(); self.command_streak=0
-        if valid and self.simulator.use_domainrand_curriculum:
-            self.domain_rand_curriculum.advance(iteration,tracking)
-            self._apply_domain_rand_curriculum_state()
-            self._publish_payload_stage()
+        if self.simulator.use_domainrand_curriculum:
+            changed=self.domain_rand_curriculum.advance(iteration,tracking if valid else float('nan'),
+                ready_event=iteration>=self.cfg.domain_rand.br_gate_ready_iteration,
+                tracking_count=count,failures=failures,exposure=exposure)
+            if changed:
+                self._apply_domain_rand_curriculum_state()
+                self._publish_payload_stage()
         self.curriculum_metrics=dict(tracking=tracking if valid else float('nan'),valid_count=count,
-            command_streak=self.command_streak,**self.domain_rand_curriculum.progress)
+            failures=failures,exposure=exposure,command_streak=self.command_streak,**self.domain_rand_curriculum.progress)
 
     def iteration_metrics(self):
         s=self.simulator
@@ -342,6 +352,11 @@ class IsaacLabBeyondRobustnessEnv:
             if src in self.curriculum_metrics: result['curriculum/commands/'+dst]=self.curriculum_metrics[src]
         for key in ('lin_vel_x','lin_vel_y','ang_vel_yaw'):
             result['curriculum/commands/'+key+'_max']=self.command_ranges[key][1]
+        result.update({'curriculum/survival/'+k:v for k,v in self.domain_rand_curriculum.sequence.metrics(self.iteration).items()})
+        result['curriculum/student_frozen']=int(self.curricula_frozen)
+        for key in ('failures','exposure'):
+            value=self.curriculum_metrics.get(key)
+            if value is not None: result['curriculum/survival/rollout_'+key]=value
         return result
 
     def _publish_payload_stage(self):
@@ -372,7 +387,7 @@ class IsaacLabBeyondRobustnessEnv:
 
     def curriculum_state_dict(self):
         s=self.simulator
-        return deepcopy(dict(version=5,stage=self.stage_state.state_dict(),reward=self.rewards.state_dict() if self.rewards else None,domain=self.domain_rand_curriculum.state_dict(),
+        return deepcopy(dict(version=6,curricula_frozen=self.curricula_frozen,stage=self.stage_state.state_dict(),reward=self.rewards.state_dict() if self.rewards else None,domain=self.domain_rand_curriculum.state_dict(),
             command_ranges=self.command_ranges,command_streak=self.command_streak,
             iteration=self.iteration,last_completed_iteration=self.last_completed_iteration,
             sampling=s.sampling_state_dict(),action_delay=self.action_delay.clone(),
@@ -381,9 +396,13 @@ class IsaacLabBeyondRobustnessEnv:
             terrain_levels=s.terrain_levels.clone(),terrain_types=s.terrain_types.clone()))
 
     def validate_curriculum_state_dict(self, state):
-        if state['version']!=5: raise ValueError('Incompatible BR physical/reward contract; explicit migration required')
+        if state['version']!=6: raise ValueError('Incompatible BR physical/reward contract; explicit migration required')
         if state['physical_config']!=self.physical_contract():
             raise ValueError('BR physical configuration differs from checkpoint')
+        candidate=deepcopy(self.domain_rand_curriculum)
+        if state['domain'].get('sequence') is None or not isinstance(state.get('curricula_frozen'),bool):
+            raise ValueError('Missing BR survival gate/freeze contract')
+        candidate.load_state_dict(state['domain'])
         self.stage_state.validate(state['stage'])
         if state['stage']['stage']!=(2 if state['domain']['progress']['disturbance']>0 else 1):
             raise ValueError('BR stage disagrees with saved disturbance progress')
@@ -399,6 +418,7 @@ class IsaacLabBeyondRobustnessEnv:
         s=self.simulator
         self.stage_state.load_state_dict(state['stage'])
         self.domain_rand_curriculum.load_state_dict(state['domain'])
+        self.curricula_frozen=state['curricula_frozen']
         self.command_ranges=deepcopy(state['command_ranges']); self.command_streak=state['command_streak']
         self.iteration=state['iteration']; self.last_completed_iteration=state['last_completed_iteration']
         self._apply_domain_rand_curriculum_state()

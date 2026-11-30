@@ -42,9 +42,13 @@ def parser():
     p.add_argument('--allow-legacy-checkpoint',action='store_true')
     p.add_argument('--training-phase',choices=('teacher_student','student_reinforcement'),help='Fresh runs only')
     p.add_argument('--student-start-iteration',type=int,help='Absolute optimization-phase switch; fresh runs only')
+    p.add_argument('--phase-recipe',choices=('two_phase','teacher_only','student_only'))
+    p.add_argument('--student-iterations',type=int)
+    p.add_argument('--training-overrides',type=json.loads,default={},help='JSON object of existing BR training config fields; fresh only')
+    p.add_argument('--environment-overrides',type=json.loads,default={},help='JSON object of existing dotted environment overrides; fresh only')
     p.add_argument('--transition-phase',choices=('teacher_student','student_reinforcement'),help='Explicit phase change on resume')
     p.add_argument('--smoke',action='store_true',help='Fresh: 4 envs, 4 steps, 1 epoch/minibatch, 2 updates; resume: 1 extra update')
-    p.add_argument('--dry-run',action='store_true',help='Resolve/validate only; no simulator or file writes')
+    p.add_argument('--dry-run','--config-dry-run',action='store_true',help='Resolve/validate only; no simulator or file writes')
     return p
 
 
@@ -65,14 +69,16 @@ def resolve_run(args):
     if args.target_stage: raise ValueError('Stage changes require stage_transfer')
     data=None; changes={}
     if args.checkpoint:
-        if any(getattr(args,k) is not None for k in ('training_phase','student_start_iteration')):
+        if args.training_overrides or args.environment_overrides or any(getattr(args,k) is not None for k in ('training_phase','student_start_iteration','phase_recipe','student_iterations')):
             raise ValueError('Resume restores phase/schedule; use --transition-phase')
         data=torch.load(args.checkpoint,map_location='cpu',weights_only=False)
         c=deepcopy(data.get('resolved_configuration'))
         if not isinstance(c,BeyondRobustnessResolvedConfig): raise ValueError('Checkpoint lacks production resolved contract; migration required')
+        if data.get('algorithm',{}).get('schema_version')!=3:
+            raise ValueError('Legacy raw-input/flat-optimizer BR checkpoint cannot resume; start fresh or use a tested explicit converter')
         from rsl_rl.beyond_robustness_rewards import VERSION
         if c.environment.br_reward['version']!=VERSION: raise ValueError('Incompatible BR reward contract; explicit migration required')
-        if data.get('curriculum_state',{}).get('version')!=5 or c.environment.domain_rand.persistent_disturbance:
+        if data.get('curriculum_state',{}).get('version')!=6 or c.environment.domain_rand.persistent_disturbance:
             raise ValueError('Incompatible BR physical curriculum contract; explicit migration required')
         for key,want in (('seed',args.seed),('num_envs',args.num_envs)):
             if want is not None and want!=getattr(c.training,key): raise ValueError(f'Resume {key} differs from checkpoint')
@@ -82,14 +88,22 @@ def resolve_run(args):
     else:
         if args.additional_iterations is not None or args.transition_phase is not None:
             raise ValueError('Additional budgets and transitions require --checkpoint')
-        env={}; train={}
+        env=dict(args.environment_overrides); train=dict(args.training_overrides)
         if args.smoke:
             env.update({'env.num_envs':4,'terrain.num_rows':2,'terrain.num_cols':2,'terrain.max_init_terrain_level':0})
-            train.update(num_steps_per_env=4,num_learning_epochs=1,num_mini_batches=1,auxiliary_epochs=1,max_iterations=2)
+            train.update(num_steps_per_env=4,num_learning_epochs=1,num_mini_batches=1,auxiliary_epochs=1,max_iterations=2,student_reinforcement_iterations=1)
         if args.num_envs is not None: env['env.num_envs']=args.num_envs
         if args.seed is not None: train['seed']=args.seed
-        if args.training_phase is not None: train['training_phase']=args.training_phase
-        if args.student_start_iteration is not None: train['student_reinforcement_start_iteration']=args.student_start_iteration
+        if args.max_iterations is not None: train['max_iterations']=args.max_iterations
+        if args.phase_recipe is not None: train['phase_recipe']=args.phase_recipe
+        if args.student_iterations is not None: train['student_reinforcement_iterations']=args.student_iterations
+        if args.training_phase is not None:
+            train['training_phase']=args.training_phase
+            train.setdefault('phase_recipe','teacher_only' if args.training_phase=='teacher_student' else 'student_only')
+        if args.student_start_iteration is not None:
+            if args.phase_recipe in ('teacher_only','student_only'): raise ValueError('A switch requires the two_phase recipe')
+            train['phase_recipe']='two_phase'
+            train['student_reinforcement_start_iteration']=args.student_start_iteration
         c=resolve_beyond_robustness(environment_overrides=env,training_overrides=train)
         start=0
     budget=args.max_iterations
@@ -108,8 +122,8 @@ def resolve_run(args):
         raise ValueError('Teacher transition conflicts with the saved student-phase schedule')
     c.manifest['effective_training']=c.training.resolved()
     c.manifest.setdefault('approved_runtime_changes',[]).append(changes)
-    from legged_gym.envs.go2.go2_hard_pact.domain_rand_curriculum import HardPACTDomainRandCurriculum
-    initial_progress=HardPACTDomainRandCurriculum(c.environment,seed=c.training.seed).progress['disturbance']
+    from rsl_rl.br_training.domain_randomization import BRDomainRandCurriculum
+    initial_progress=BRDomainRandCurriculum(c.environment,seed=c.training.seed).progress['disturbance']
     c.manifest['start_state']=dict(iteration=start,
         environment_stage=data['curriculum_state']['stage']['stage'] if data else (2 if initial_progress>0 else 1),
         optimization_phase=(args.transition_phase or data['algorithm']['training_phase']) if data else c.training.training_phase)

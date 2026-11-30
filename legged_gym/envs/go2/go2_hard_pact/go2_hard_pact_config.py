@@ -599,12 +599,12 @@ class GO2HardPACTCfgPPO(LeggedRobotCfgPPO):
 
         lambda_inverse = 0.2
         lambda_rollout = 0.8
-        lambda_projection = 0.1
+        lambda_projection = 0.01
         # Cosine 0->1 from QP activation, in absolute PPO iterations; 0 disables.
         # Scales actor projection/velocity/FK/load losses, not encoder/decoder PINNs.
         actor_physics_warmup_iterations = 1000
-        lambda_qp_velocity_xy = 0.30  # inherit lambda_projection; 0 disables
-        lambda_qp_velocity_yaw = 0.30  # independent nonnegative override
+        lambda_qp_velocity_xy = 0.01  # inherit lambda_projection; 0 disables
+        lambda_qp_velocity_yaw = 0.01  # independent nonnegative override
 
         profile_bard_timing = False
         # Optional actor-only losses; zero skips computation and FK storage.

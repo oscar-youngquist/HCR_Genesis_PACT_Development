@@ -46,6 +46,8 @@ class MULEStep:
     # Future physical adapters supply these; never manufacture unavailable data.
     failure_reasons: dict | None = None
     reward_terms: dict | None = None
+    curriculum_tracking: torch.Tensor | None = None  # raw unweighted per-transition tracking
+    non_failure_resets: torch.Tensor | None = None
 
 
 class Go2MULE(ABC):

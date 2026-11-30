@@ -10,7 +10,7 @@ from legged_gym.envs.go2.go2_mule.mule_schema import MULESchema
 from legged_gym.envs.go2.go2_mule.go2_mule_isaaclab import IsaacLabMULEEnv
 from legged_gym.simulator.isaaclab_simulator_mule import IsaacLabSimulatorMULE
 from legged_gym.envs.go2.go2_mule.rolling_payload import sample_offsets, sphere_inertia
-from rsl_rl.beyond_robustness_sensors import BRActorObservationCache
+from legged_gym.envs.go2.go2_mule.mule_sensors import MULEActorObservationCache
 from test_mule_rewards_curriculum import fixture, evaluate
 
 TERMS=('collision','dof_pos_limits','feet_air_time','feet_contact_forces')
@@ -118,7 +118,7 @@ def test_shared_clip_cached_after_noise_and_physical_labels_unchanged():
     assert c.environment.schema==c.training.schema and c.training.schema.clip_observations==.25
     from test_mule_learning import SyntheticMULE
     synthetic=SyntheticMULE(c.training); original=synthetic.observe()
-    cache=BRActorObservationCache(3,'cpu',c.shared.noise,c.training.schema.clip_observations,17)
+    cache=MULEActorObservationCache(3,'cpu',c.shared.noise,c.training.schema.clip_observations,17)
     clean=torch.full((3,45),10.); clean[:,::2]=-10
     cache.refresh(clean)
     assert torch.isfinite(cache.values).all() and cache.values.abs().max()==.25

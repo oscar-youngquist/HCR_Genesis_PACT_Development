@@ -22,7 +22,7 @@ def deterministic_threads():
 
 
 def config(phase='nominal_only', **kw):
-    defaults = dict(schema=MULESchema(history_length=3), optimization_phase=phase,
+    defaults = dict(schema=MULESchema(history_length=3), optimization_phase=phase, adaptive_ramp_iterations=0,
         num_envs=3, num_steps_per_env=4, num_learning_epochs=2, auxiliary_epochs=2,
         num_mini_batches=2, max_iterations=3, save_interval=2, schedule='fixed', seed=17)
     defaults.update(kw)
@@ -248,6 +248,9 @@ def test_inactive_optimizer_moments_schedule_and_empty_auxiliary_preserved():
     r = runner('joint_adaptation'); r.learn(1)
     # Seed nonempty adaptive Adam moments, then exercise inactive-owner preservation.
     r.alg.model.set_phase('nominal_only')
+    # Diagnostic-only reset of the phase clock; production transitions are forward-only.
+    from rsl_rl.modules.mule_introduction import AdaptiveIntroduction
+    r.alg.introduction=AdaptiveIntroduction(r.config)
     before_adaptive = deepcopy(r.alg.optimizers['adaptive'].state_dict())
     before_aux = deepcopy(r.alg.optimizers['auxiliary'].state_dict())
     before_schedule = deepcopy(r.alg.schedulers['adaptive'])

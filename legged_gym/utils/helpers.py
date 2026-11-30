@@ -383,6 +383,8 @@ def get_args():
     parser.add_argument('--finetune-learning-rate', type=float, help='After restore, scale optimizer LRs preserving ratios/moments')
     parser.add_argument('--allow-legacy-checkpoint', action='store_true', help='Explicit incomplete legacy initialization, NOT full continuation')
     parser.add_argument('--additional-iterations', type=int, help='Additional updates after the checkpoint; HardPACT only')
+    parser.add_argument('--restart-disturbance-progress', type=float, default=None,
+                        help='Explicit HardPACT resume curriculum restart in [0,1); requires saved full QP intervention. Preserves optimizers; adopts configured hold/ramp and actor loss coefficients.')
     parser.add_argument('--checkpoint-log-root', help='Destination parent directory, never the source run')
     parser.add_argument('--sync_wandb',     action='store_true', default=False, help="synchronize training log with wandb")
     parser.add_argument('--export_onnx',    action='store_true', default=False, help="export policy as onnx (besides jit)")

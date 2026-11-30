@@ -67,7 +67,7 @@ def test_runner_iteration_evidence_is_not_entropy_summary():
     env.end_iteration=lambda iteration,score,count:calls.append(('end',iteration,score,count))
     runner.learn(2)
     assert [c[:2] for c in calls]==[('begin',0),('end',0),('begin',1),('end',1)]
-    assert calls[1][2]==pytest.approx(.3) and calls[1][3]==6
+    assert calls[1][2] is None and calls[1][3]==6  # partial/nonfinite evidence holds progression
     env.step=original
     runner.learn(1)
     assert calls[-1]==('end',2,None,0)
@@ -76,25 +76,29 @@ def test_runner_iteration_evidence_is_not_entropy_summary():
 def test_physical_curriculum_missing_evidence_resume_and_reset_cadence():
     from legged_gym.envs.go2.go2_beyond_robustness import IsaacLabBeyondRobustnessEnv as Env
     from legged_gym.envs.go2.go2_hard_pact.ablation_configs import make_hard_pact_backend_configs
-    from legged_gym.envs.go2.go2_hard_pact.domain_rand_curriculum import HardPACTDomainRandCurriculum
+    from rsl_rl.br_training.domain_randomization import BRDomainRandCurriculum
     from legged_gym.simulator.reset_randomization_cadence import ResetRandomizationCadence
-    cfg=make_hard_pact_backend_configs('isaaclab')[0]()
+    from rsl_rl.beyond_robustness_config import resolve_beyond_robustness
+    cfg=resolve_beyond_robustness().environment
+    cfg.domain_rand.disturbance_gate_window_iterations=1
+    cfg.domain_rand.disturbance_gate_min_env_seconds=1
     cfg.domain_rand.use_joint_dynamics_curriculum=False; cfg.domain_rand.use_mass_com_curriculum=False
     cfg.domain_rand.use_disturbance_curriculum=True; cfg.domain_rand.push_warmup=0; cfg.domain_rand.step_interval=1
     cfg.domain_rand.min_reward_to_step=0.; cfg.commands.curriculum=False
     env=Env.__new__(Env); env.cfg=cfg; env.last_completed_iteration=-1; env.command_streak=0
     from rsl_rl.beyond_robustness_stages import BRStageState,BREnvironmentStages
     env.stage_state=BRStageState(BREnvironmentStages())
-    env.domain_rand_curriculum=HardPACTDomainRandCurriculum(cfg)
+    env.domain_rand_curriculum=BRDomainRandCurriculum(cfg)
     updates=[]
     env.simulator=SimpleNamespace(use_domainrand_curriculum=True,set_payload_progress=updates.append)
     env._apply_domain_rand_curriculum_state=lambda:None
     env.end_iteration(1,None,0); assert not updates
-    env.end_iteration(2,.9,10); p=updates[-1]
-    env.end_iteration(2,.9,10); assert updates==[p]
+    env.end_iteration(2,.9,10,failures=0,exposure=10); assert not updates
+    env.end_iteration(3,.9,10,failures=0,exposure=10); p=updates[-1]
+    env.end_iteration(3,.9,10,failures=0,exposure=10); assert updates==[p]
     saved=deepcopy(env.domain_rand_curriculum.state_dict())
-    other=HardPACTDomainRandCurriculum(cfg); other.load_state_dict(saved)
-    assert other.advance(3,.9)==env.domain_rand_curriculum.advance(3,.9)
+    other=BRDomainRandCurriculum(cfg); other.load_state_dict(saved)
+    assert other.advance(4,.9,ready_event=True,tracking_count=10,failures=0,exposure=10)==env.domain_rand_curriculum.advance(4,.9,ready_event=True,tracking_count=10,failures=0,exposure=10)
     assert other.state_dict()['progress']==env.domain_rand_curriculum.state_dict()['progress']
     cadence=ResetRandomizationCadence(3,'cpu',100)
     cadence.update_ranges({'mass':(.1,.2)})

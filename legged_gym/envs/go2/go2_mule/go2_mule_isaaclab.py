@@ -16,11 +16,13 @@ from .mule_schema import MULEExecution, estimate_foot_forces
 from .go2_mule_config import ResolvedGo2MULE
 from .rolling_payload import lost_balls
 from .mule_rewards import MULERewards
-from rsl_rl.beyond_robustness_sensors import BRActorObservationCache
+from legged_gym.envs.go2.go2_mule.mule_sensors import MULEActorObservationCache
 from rsl_rl.beyond_robustness_payload import inverse_rotate_wxyz
 from legged_gym.simulator.isaaclab_simulator_mule import IsaacLabSimulatorMULE
 from legged_gym.envs.go2.go2_pact.go2_pact import Go2PACT
 from legged_gym.envs.go2.go2_hard_pact.domain_rand_curriculum import HardPACTDomainRandCurriculum
+from rsl_rl.utils.curriculum_evidence import ReadinessSurvivalGate
+from rsl_rl.modules.mule_introduction import AdaptiveIntroduction
 from legged_gym.envs.go2.go2_hard_pact.go2_hard_pact import Go2HardPACT
 
 
@@ -52,6 +54,8 @@ class IsaacLabMULEEnv(Go2MULE):
         self.simulator=IsaacLabSimulatorMULE(self.shared,resolved.sim_params,self.device,headless,resolved.payload)
         s=self.simulator; n=self.num_envs
         self.domain_rand_curriculum=HardPACTDomainRandCurriculum(self.shared,resolved.training.seed)
+        self.domain_rand_curriculum.sequence=ReadinessSurvivalGate(self.shared.domain_rand)
+        self.adaptive_introduction=AdaptiveIntroduction(resolved.training).state_dict()
         self._apply_domain_rand_curriculum_state()
         self._publish_payload_progress()
         self.command_ranges={k:list(getattr(self.shared.commands.ranges,k)) for k in ('lin_vel_x','lin_vel_y','ang_vel_yaw','heading')}
@@ -66,7 +70,7 @@ class IsaacLabMULEEnv(Go2MULE):
         self.action_delay=torch.zeros_like(self.episode_id)
         self.target_queue=torch.tensor(self.cfg.standing_position,device=device).expand(n,delay+1,12).clone()
         self.source_queue=torch.full((n,delay+1),-1,dtype=torch.long,device=device)
-        self.actor_observation_cache=BRActorObservationCache(n,device,self.shared.noise,
+        self.actor_observation_cache=MULEActorObservationCache(n,device,self.shared.noise,
             self.input_schema.clip_observations,resolved.training.seed)
         # Cache utility's physical noise is scaled exactly like MULE's pack().
         sc=self.input_schema
@@ -176,6 +180,13 @@ class IsaacLabMULEEnv(Go2MULE):
 
     @torch.no_grad()
     def step(self,command):
+        alpha=command.adaptive_alpha
+        if not isinstance(alpha,(int,float)) or not math.isfinite(alpha) or not 0<=alpha<=1:
+            raise ValueError('Invalid issued adaptive alpha')
+        combined=command.nominal_raw+alpha*command.adaptive_raw
+        if not torch.allclose(command.combined_raw,combined) or not torch.allclose(
+                command.combined_clipped,combined.clamp(-self.cfg.clip_actions,self.cfg.clip_actions)):
+            raise ValueError('MULE command disagrees with recorded alpha/composition')
         target=command.position_target
         expected=target.new_tensor(self.cfg.standing_position)+self.cfg.action_scale*command.combined_clipped
         if target.shape!=(self.num_envs,12) or not torch.isfinite(target).all() or not torch.allclose(target,expected):
@@ -232,7 +243,8 @@ class IsaacLabMULEEnv(Go2MULE):
             if r.shape!=(self.num_envs,) or not torch.isfinite(r).all(): raise ValueError('Invalid explicit reward stream')
         result=MULEStep(packet,execution,nominal.clone(),adaptive.clone(),failure.clone(),timeout.clone(),
             packet.snapshot(),done&packet.supervision_valid,failure_reasons={k:v.clone() for k,v in reasons.items()},
-            performance_metrics=performance,reward_terms=reward_terms)
+            performance_metrics=performance,reward_terms=reward_terms,
+            curriculum_tracking=torch.where(valid,linear,float("nan")))
         reset_ids=done.nonzero().flatten()
         # The endpoint packet is already owned. No reset means it is also the
         # next observation; avoid two redundant full-batch observe() snapshots.
@@ -240,7 +252,7 @@ class IsaacLabMULEEnv(Go2MULE):
         self.reset(reset_ids,completed=True)
         return MULEStep(self.observe(),result.execution,result.nominal_reward,result.adaptive_reward,
             result.terminated,result.timed_out,result.terminal,result.terminal_valid,failure_reasons=result.failure_reasons,
-            performance_metrics=result.performance_metrics,reward_terms=result.reward_terms)
+            performance_metrics=result.performance_metrics,reward_terms=result.reward_terms,curriculum_tracking=result.curriculum_tracking)
 
     def set_payload_severity(self,value): self.simulator.set_payload_severity(value)
     def _publish_payload_progress(self):
@@ -252,10 +264,30 @@ class IsaacLabMULEEnv(Go2MULE):
             s.vert_value*=self.shared.mule.nominal_push_scale
             s.angular_push_value*=self.shared.mule.nominal_push_scale
 
+    def set_adaptive_introduction(self,state):
+        AdaptiveIntroduction(self.resolved.training).validate(state)
+        starting=(state['start_iteration'] is not None
+                  and self.adaptive_introduction['start_iteration'] is None)
+        self.adaptive_introduction=deepcopy(state)
+        curriculum=self.domain_rand_curriculum
+        if (starting and self.shared.mule.follow_disturbance_curriculum
+                and self.simulator.use_domainrand_curriculum
+                and 'disturbance' in curriculum.enabled_phases):
+            # Saved configurations predating this setting retain their zero-severity
+            # introduction. New runs record the setting in the physical contract.
+            severity=getattr(self.shared.mule,'adaptive_blend_severity',0.)
+            if curriculum.progress['disturbance']<severity:
+                curriculum.progress['disturbance']=severity
+                self._apply_domain_rand_curriculum_state()
+                self._publish_payload_progress()
+                # Payload generation changes only; bodies realize it at eligible
+                # resets. Repeated snapshots/resume never restart this transition.
+
     def requested_optimization_phase(self):
-        if self.shared.mule.auto_joint_adaptation and self.simulator.balls and self.simulator.payload_progress>0:
+        # Compatibility query; the runner owns the saved iteration schedule.
+        if self.shared.mule.auto_joint_adaptation and self.iteration>=self.resolved.training.nominal_warmup_iterations:
             return 'joint_adaptation'
-        return None # Never reverse a trained phase; explicit user phase remains independent.
+        return None
 
     def begin_iteration(self,iteration):
         self.iteration=int(iteration)
@@ -277,12 +309,23 @@ class IsaacLabMULEEnv(Go2MULE):
             self.command_streak=(self.command_streak if consecutive else 0)+1 if valid and tracking>c.curriculum_threshold else 0
             if self.command_streak>=c.curriculum_patience_iterations:
                 self._expand_commands(); self.command_streak=0
-        if valid and self.simulator.use_domainrand_curriculum:
-            self.domain_rand_curriculum.advance(iteration,tracking)
-            self._apply_domain_rand_curriculum_state(); self._publish_payload_progress()
+        evidence=performance or {}
+        samples=evidence.get('tracking_count',0);total=evidence.get('tracking_sum')
+        raw=(total/samples if samples>0 and total is not None and math.isfinite(total)
+             and evidence.get('evidence_complete',False) else float('nan'))
+        if self.simulator.use_domainrand_curriculum:
+            changed=self.domain_rand_curriculum.advance(iteration,raw,
+                qp_complete=self.adaptive_introduction['completion_iteration'] is not None,
+                tracking_count=samples,failures=evidence.get('failures'),exposure=evidence.get('exposure'))
+            if changed:
+                self._apply_domain_rand_curriculum_state(); self._publish_payload_progress()
         self.curriculum_metrics={'curriculum/commands/valid_count':count,
             'curriculum/commands/patience_count':self.command_streak}
         if valid: self.curriculum_metrics['curriculum/commands/tracking_mean']=tracking
+        for key in ('tracking_sum','tracking_count','failures','exposure'):
+            value=evidence.get(key)
+            if value is not None: self.curriculum_metrics['Curriculum/'+key]=value
+        self.curriculum_metrics['Curriculum/evidence_complete']=int(evidence.get('evidence_complete',False))
 
     def _reward_snapshot(self):
         s=self.simulator
@@ -323,7 +366,7 @@ class IsaacLabMULEEnv(Go2MULE):
 
     def curriculum_state_dict(self):
         s=self.simulator
-        return deepcopy(dict(version=2,contract=self.physical_contract(),sampling=s.sampling_state_dict(),
+        return deepcopy(dict(version=3,introduction=deepcopy(self.adaptive_introduction),contract=self.physical_contract(),sampling=s.sampling_state_dict(),
             domain=self.domain_rand_curriculum.state_dict(),command_ranges=self.command_ranges,
             last_completed_iteration=self.last_completed_iteration,command_streak=self.command_streak,
             rewards=None if self.rewards is None else self.rewards.state_dict(),
@@ -352,7 +395,9 @@ class IsaacLabMULEEnv(Go2MULE):
             realization='per-environment activation/severity in curriculum sampling state; reset-boundary application')
 
     def validate_curriculum_state_dict(self,state):
-        if state['version']!=2 or state['contract']!=self.physical_contract(): raise ValueError('Incompatible MULE physical/reward contract; Stage 3 requires explicit migration')
+        if state['version']!=3 or state['contract']!=self.physical_contract(): raise ValueError('Incompatible MULE physical/reward contract; Stage 3 requires explicit migration')
+        AdaptiveIntroduction(self.resolved.training).validate(state.get('introduction'))
+        if state['domain'].get('sequence') is None: raise ValueError('Missing MULE survival gate state')
         self.simulator.validate_sampling_state_dict(state['sampling'])
         candidate=deepcopy(self.domain_rand_curriculum); candidate.load_state_dict(state['domain'])
         if self.rewards is not None: deepcopy(self.rewards).load_state_dict(state['rewards'])
@@ -374,6 +419,7 @@ class IsaacLabMULEEnv(Go2MULE):
     def load_curriculum_state_dict(self,state):
         self.validate_curriculum_state_dict(state)
         s=self.simulator
+        self.adaptive_introduction=deepcopy(state['introduction'])
         self.domain_rand_curriculum.load_state_dict(state['domain']); self._apply_domain_rand_curriculum_state()
         s.load_sampling_state_dict(state['sampling'])
         self._publish_payload_progress()
@@ -400,6 +446,7 @@ class IsaacLabMULEEnv(Go2MULE):
                 'Train/reward_nonfinite_count':nonfinite,'Payload/grf_proxy_valid_count':force_valid})
         if self.domain_rand_curriculum.reward_ema is not None:
             ranges['Values/domain_rand_reward_ema']=self.domain_rand_curriculum.reward_ema
+        ranges.update({'Curriculum/survival_'+k:v for k,v in self.domain_rand_curriculum.sequence.metrics(self.iteration).items() if math.isfinite(v)})
         ranges['Values/required_reward']=self.domain_rand_curriculum.required_reward
         return {**self.curriculum_metrics,**ranges,
             **{f'Values/domain_rand_{k}_progress':v for k,v in self.domain_rand_curriculum.progress.items()},

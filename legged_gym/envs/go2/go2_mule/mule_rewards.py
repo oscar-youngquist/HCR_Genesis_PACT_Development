@@ -50,6 +50,9 @@ ADDITIONS.update({
 })
 
 
+NATIVE_CURRICULUM = frozenset(('lin_vel_z', 'ang_vel_xy', 'orientation'))
+
+
 def resolve_reward_spec(shared, dt, overrides=None):
     overrides=deepcopy(overrides or {})
     if set(overrides)-{'additional_coefficients','curriculum'}: raise ValueError('Unknown MULE reward setting')
@@ -60,9 +63,9 @@ def resolve_reward_spec(shared, dt, overrides=None):
     c=shared.reward_curriculum
     schedule=dict(enabled=bool(shared.use_reward_curriculum),warmup=int(c.warmup_steps),
         duration=int(c.curr_steps),bounds={k:list(c.curr_reward_bounds[k]) for k in c.curr_reward_keys
-            if k in ADDITIONS and coefficients[k]!=0})
+            if k in NATIVE_CURRICULUM or (k in ADDITIONS and coefficients[k]!=0)})
     schedule.update(overrides.get('curriculum',{}))
-    if (set(schedule)-{'enabled','warmup','duration','bounds'} or set(schedule['bounds'])-ADDITIONS.keys()
+    if (set(schedule)-{'enabled','warmup','duration','bounds'} or set(schedule['bounds'])-(ADDITIONS.keys() | NATIVE_CURRICULUM)
             or schedule['warmup']<0 or schedule['duration']<0): raise ValueError('Invalid/protected reward curriculum')
     if not all(math.isfinite(v) for v in coefficients.values()) or any(
             len(v)!=2 or not all(math.isfinite(x) for x in v) for v in schedule['bounds'].values()):
@@ -72,7 +75,8 @@ def resolve_reward_spec(shared, dt, overrides=None):
         formula,units=FORMULAS[k]
         terms[k]=dict(coefficients=dict(zip(('nominal','adaptive'),weights)),formula=formula,units=units,
             source=PAPER if k=='grf_tracking' else ('terrain-relative squared-error reproduction assumption' if k=='foot_clearance' else 'Go2PACT helper used by HardPACT; MULE Table I coefficient'),
-            coefficient_source=PAPER,curriculum_eligible=False,reason='native MULE; explicit zeros protected')
+            coefficient_source=PAPER,curriculum_eligible=k in NATIVE_CURRICULUM,
+            reason='native MULE; shared penalty curriculum on both streams; explicit zeros protected')
     for k,(formula,state,units) in ADDITIONS.items():
         terms[k]=dict(coefficients=dict(nominal=coefficients[k],adaptive=0.),formula=formula,state=state,units=units,
             source='audited HardPACT shared addition',curriculum_eligible=True,
@@ -86,7 +90,8 @@ def resolve_reward_spec(shared, dt, overrides=None):
             timing='Clean endpoint after pushes, before reset. Last executed substep torque; dq derivative uses control_dt. Multiply each coefficient by control_dt exactly once; no total clipping.',
             grf='Each |f_i| is L2 norm of existing torque/Jacobian proxy (body axes), not simulator GRF. All four estimates must be valid for the low-height force test; invalid estimate does not earn that branch. Strict inequalities; equality gives zero.',
             mass='Realized articulation mass already includes tray and robot randomization; add only active sphere masses once. Parked spheres contribute zero.',
-            additions='Nominal-only compatibility merge, not original MULE. No adaptive tracking/power aliases or duplicate orientation/height/clearance shaping.'))
+            additions='Nominal-only compatibility merge, not original MULE. No adaptive tracking/power aliases or duplicate orientation/height/clearance shaping.',
+            reward_curriculum='Live HardPACT cosine schedule includes native lin_vel_z, ang_vel_xy and orientation on both streams. Additions remain nominal-only. Stored term coefficients are the disabled-curriculum defaults.'))
 
 
 def clearance_cost(foot_position, foot_velocity, terrain_height, target, offset):
@@ -128,7 +133,8 @@ class MULERewards:
             p=float(self.iteration>=c['warmup']) if c['duration']==0 else min(1.,max(0.,(self.iteration-c['warmup'])/c['duration']))
             ramp=.5*(1-math.cos(math.pi*p))
             for k,(lo,hi) in c['bounds'].items():
-                if result[k]['nominal']!=0: result[k]['nominal']=lo+(hi-lo)*ramp
+                for stream in ('nominal','adaptive') if k in NATIVE_CURRICULUM else ('nominal',):
+                    if result[k][stream]!=0: result[k][stream]=lo+(hi-lo)*ramp
         return result
 
     @torch.no_grad()

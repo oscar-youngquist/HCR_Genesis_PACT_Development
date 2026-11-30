@@ -45,9 +45,11 @@ def main():
             'domain_rand.use_joint_dynamics_curriculum':False,'domain_rand.use_mass_com_curriculum':False,
             'domain_rand.disabled_curriculum_use_final_bounds':False,'domain_rand.use_disturbance_curriculum':True,
             'domain_rand.push_warmup':0,'domain_rand.step_interval':1,'domain_rand.min_reward_to_step':0.,
-            'domain_rand.recovery_ratio':0.,'domain_rand.disturbance_progress_delta':.25})
+            'domain_rand.recovery_ratio':.01,'domain_rand.disturbance_progress_delta':.25,
+            'domain_rand.disturbance_settling_iterations':1,'domain_rand.disturbance_gate_window_iterations':1,
+            'domain_rand.disturbance_gate_min_env_seconds':.01,'domain_rand.disturbance_failure_allowance':100.})
     resolved=resolve_go2_mule(environment_overrides=overrides,
-        training_overrides=dict(num_steps_per_env=args.steps,num_learning_epochs=1,auxiliary_epochs=1,num_mini_batches=1),
+        training_overrides=dict(nominal_warmup_iterations=1,adaptive_ramp_iterations=1 if args.curriculum_checks else 0,num_steps_per_env=args.steps,num_learning_epochs=1,auxiliary_epochs=1,num_mini_batches=1),
         payload_overrides=dict(mode=args.mode),curriculum_overrides=dict(
             follow_disturbance_curriculum=args.curriculum_checks,auto_joint_adaptation=args.curriculum_checks))
     env=None; status=1
@@ -131,14 +133,16 @@ def main():
         assert runner.history.observations.count_nonzero()==0
         if args.curriculum_checks:
             assert runner.alg.model.phase=='nominal_only'
-            logs+=runner.learn(1) # completed iteration 1 advances existing shared gate
-            assert s.payload_progress==.25 and not s.payload_active.any()
-            assert runner.alg.model.phase=='nominal_only' # no mid-update switch
+            logs+=runner.learn(2) # ramp then settling, both at the blend severity
+            assert s.payload_progress==.2
+            assert runner.alg.model.phase=='joint_adaptation'
+            logs+=runner.learn(1) # first allowed completed-window advance
+            assert s.payload_progress==.45
             env.episode_steps[0]=env.max_episode_length-1 # reset boundary within next rollout
         else: runner.transition_to_joint_adaptation()
         logs+=runner.learn(1); runner.save(out/'continuation'/'joint.pt')
         if args.curriculum_checks:
-            assert s.payload_active[0] and (s.realized_severity[0]==.25)
+            assert s.payload_active[0] and (s.realized_severity[0]==.45)
             assert runner.alg.model.phase=='joint_adaptation'
             checks['shared_gate_reset_activation_boundary_phase']=True
         if env.rewards is not None:

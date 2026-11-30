@@ -58,7 +58,7 @@ def test_shared_formulas_and_explicit_addition_contract():
     with pytest.raises(ValueError,match='protected'):
         resolve_go2_mule(reward_overrides={'additional_coefficients':{'tracking_lin_vel':8}})
     with pytest.raises(ValueError,match='protected'):
-        resolve_go2_mule(reward_overrides={'curriculum':{'bounds':{'orientation':[-1,0]}}})
+        resolve_go2_mule(reward_overrides={'curriculum':{'bounds':{'grf_tracking':[-1,0]}}})
 
 
 def test_grf_strict_thresholds_mass_and_invalid_estimates():
@@ -94,8 +94,15 @@ def curriculum_env():
         'domain_rand.use_disturbance_curriculum':True,'domain_rand.disabled_curriculum_use_final_bounds':False,
         'domain_rand.push_warmup':0,'domain_rand.step_interval':1,'domain_rand.disturbance_progress_delta':.25,
         'domain_rand.min_reward_to_step':.5,'domain_rand.reward_ema_alpha':1.,
-        'commands.curriculum_patience_iterations':2})
-    e=object.__new__(IsaacLabMULEEnv); e.shared=cfg.shared; e.domain_rand_curriculum=HardPACTDomainRandCurriculum(cfg.shared)
+        'commands.curriculum_patience_iterations':2,
+        'domain_rand.disturbance_settling_iterations':1,'domain_rand.disturbance_gate_window_iterations':1,
+        'domain_rand.disturbance_gate_min_env_seconds':1.},
+        training_overrides={'nominal_warmup_iterations':1,'adaptive_ramp_iterations':2})
+    e=object.__new__(IsaacLabMULEEnv); e.shared=cfg.shared; e.resolved=cfg; e.iteration=0; e.domain_rand_curriculum=HardPACTDomainRandCurriculum(cfg.shared)
+    from rsl_rl.utils.curriculum_evidence import ReadinessSurvivalGate
+    from rsl_rl.modules.mule_introduction import AdaptiveIntroduction
+    e.domain_rand_curriculum.sequence=ReadinessSurvivalGate(cfg.shared.domain_rand)
+    e.adaptive_introduction=AdaptiveIntroduction(cfg.training).state_dict()
     e.simulator=NS(payload_cfg=cfg.payload,payload_progress=0.,balls=[1],use_domainrand_curriculum=True)
     e.simulator.set_payload_severity=lambda value:setattr(e.simulator,'payload_progress',value)
     e.command_ranges={k:list(getattr(cfg.shared.commands.ranges,k)) for k in ('lin_vel_x','lin_vel_y','ang_vel_yaw')}
@@ -104,30 +111,40 @@ def curriculum_env():
 
 
 def test_curriculum_missing_gate_once_boundary_and_resume():
-    e=curriculum_env(); assert e.requested_optimization_phase() is None
-    evidence=dict(lin_vel_tracking=.9,valid_count=120)
-    e.end_iteration(0,evidence); assert e.simulator.payload_progress==0 # shared warmup
-    e.end_iteration(1,None); assert e.simulator.payload_progress==0
-    e.end_iteration(2,dict(lin_vel_tracking=float('nan'),valid_count=120)); assert e.command_streak==0
-    e.end_iteration(3,evidence); assert e.simulator.payload_progress==.25
-    assert e.requested_optimization_phase()=='joint_adaptation'
-    e.end_iteration(3,evidence); assert e.simulator.payload_progress==.25
-    other=curriculum_env(); other.domain_rand_curriculum.load_state_dict(e.domain_rand_curriculum.state_dict())
-    other.last_completed_iteration=e.last_completed_iteration; other.command_streak=e.command_streak
-    other.command_ranges=deepcopy(e.command_ranges)
-    for i,value in enumerate((.2,.9,.9),4):
-        x=dict(lin_vel_tracking=value,valid_count=20)
-        e.end_iteration(i,x); other.end_iteration(i,x)
-        assert e.domain_rand_curriculum.progress==other.domain_rand_curriculum.progress
-        assert e.command_ranges==other.command_ranges and e.command_streak==other.command_streak
-    e.shared.mule.auto_joint_adaptation=False; assert e.requested_optimization_phase() is None
+    from rsl_rl.modules.mule_introduction import AdaptiveIntroduction
+    e=curriculum_env(); schedule=AdaptiveIntroduction(e.resolved.training)
+    assert e.requested_optimization_phase() is None
+    def evidence(tracking=.9, failures=0):
+        return dict(lin_vel_tracking=tracking,valid_count=120,tracking_sum=120*tracking,
+                    tracking_count=120,failures=failures,exposure=10.,evidence_complete=True)
+    for i in range(4):
+        e.iteration=i
+        schedule.prepare(i,'nominal_only');schedule.finish(i+1)
+        e.set_adaptive_introduction(schedule.state_dict());e.end_iteration(i,evidence())
+        assert e.simulator.payload_progress==(0. if i==0 else .2)
+    assert e.requested_optimization_phase()=='joint_adaptation' # start independent of payload progress
+    e.end_iteration(4,evidence());assert e.simulator.payload_progress==.45
+    e.end_iteration(4,evidence());assert e.simulator.payload_progress==.45
+    other=curriculum_env();other.domain_rand_curriculum.load_state_dict(e.domain_rand_curriculum.state_dict())
+    other.last_completed_iteration=e.last_completed_iteration;other.command_streak=e.command_streak
+    other.command_ranges=deepcopy(e.command_ranges);other.set_adaptive_introduction(schedule.state_dict())
+    for i,x in enumerate((None,evidence(float('nan')),evidence(.1),evidence(.9,10),evidence(),evidence()),5):
+        before=e.domain_rand_curriculum.progress.copy()
+        e.end_iteration(i,x);other.end_iteration(i,x)
+        if i<=8: assert e.domain_rand_curriculum.progress==before
+        from test_mule_learning import assert_equal
+        assert_equal(e.domain_rand_curriculum.state_dict(),other.domain_rand_curriculum.state_dict())
+        assert e.command_ranges==other.command_ranges
+    e.shared.mule.auto_joint_adaptation=False;assert e.requested_optimization_phase() is None
 
 
 def test_reward_schedule_resume_and_native_protection():
     e,s=fixture(additions=True); e.begin_iteration(731)
     state=e.state_dict(); other,_=fixture(additions=True); other.load_state_dict(state)
     assert e.coefficients()==other.coefficients()
-    for k,weights in NATIVE.items(): assert tuple(e.coefficients()[k].values())==weights
+    for k,weights in NATIVE.items():
+        if k not in e.spec['curriculum']['bounds']:
+            assert tuple(e.coefficients()[k].values())==weights
     assert other.age.sum()==0
 
 
@@ -150,7 +167,7 @@ def test_count_weighted_runner_evidence_and_boundary_hook():
     def step(command):
         result=old(command); i=index[0]; index[0]+=1
         return replace(result,performance_metrics=dict(lin_vel_tracking=float(i),ang_vel_tracking=.5,terrain_level=1.,valid_count=i+1))
-    r.env.step=step; r.env.requested_optimization_phase=lambda:'joint_adaptation'
+    r.env.step=step; r.phase_transition_hook=lambda iteration,env:'joint_adaptation'
     _,p=r.collect_rollout(); n=r.config.num_steps_per_env
     assert p['valid_count']==n*(n+1)/2
     assert p['lin_vel_tracking']==pytest.approx(sum(i*(i+1) for i in range(n))/p['valid_count'])

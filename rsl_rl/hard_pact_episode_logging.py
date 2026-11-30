@@ -132,7 +132,10 @@ class HardPACTEpisodeDiagnostics:
         result['EpisodeDiagnostics/reporting_iterations'] = total.new_tensor(self.reporting_iterations)
         return result
 
+    @torch.inference_mode()
     def clear(self):
+        # Lazily allocated during rollout: these may be inference tensors even
+        # when the scheduled logger runs outside the collection context.
         for tensor in (self.counts, self.seconds, self.reasons, self.excluded_initial,
                        self.failure_timeout_overlap, self.out_of_bounds):
             tensor.zero_()

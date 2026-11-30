@@ -191,6 +191,7 @@ class MULECommand:
     combined_raw: torch.Tensor
     combined_clipped: torch.Tensor
     position_target: torch.Tensor  # issued absolute target, not yet delay-selected/executed
+    adaptive_alpha: float = 1.
 
 
 @dataclass(frozen=True)

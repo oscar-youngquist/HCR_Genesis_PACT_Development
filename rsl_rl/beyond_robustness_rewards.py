@@ -15,7 +15,7 @@ PAPER = 'https://arxiv.org/html/2507.07825v1#S3.T1'
 # BR fixed tracking/count formulas; audited shared conventions for other overlaps.
 # coefficient, formula, required state, units (before coefficient/dt)
 ORIGINAL = {
-    'tracking_lin_vel': (2., 'exp(-4*sum((command_xy-body_velocity_xy)^2))', 'command, body velocity', '1'),
+    'tracking_lin_vel': (1., 'exp(-4*sum((command_xy-body_velocity_xy)^2))', 'command, body velocity', '1'),
     'tracking_ang_vel': (.5, 'exp(-4*(command_yaw-body_yaw_rate)^2)', 'command, body angular velocity', '1'),
     'lin_vel_z': (-2., 'v_B_z^2', 'body velocity', 'm^2/s^2'),
     'ang_vel_xy': (-.05, 'sum(omega_B_xy^2)', 'body angular velocity', 'rad^2/s^2'),
@@ -69,8 +69,11 @@ PARAMETERS = ('base_height_target','max_contact_force','contact_force_threshold'
     )
 
 
+NATIVE_CURRICULUM = frozenset(('lin_vel_z', 'ang_vel_xy'))
+
+
 def resolve_reward_spec(shared, dt, overrides=None):
-    """Filter source curriculum explicitly; reject protected terms in BR overrides."""
+    """Inherit HardPACT penalties while protecting method-specific rewards."""
     overrides=deepcopy(overrides or {})
     if set(overrides)-{'mode','additional_coefficients','curriculum'}:
         raise ValueError('Unknown BR reward override')
@@ -84,10 +87,10 @@ def resolve_reward_spec(shared, dt, overrides=None):
     inherited_keys=list(c.curr_reward_keys)
     schedule=dict(enabled=bool(shared.use_reward_curriculum),warmup=int(c.warmup_steps),
         duration=int(c.curr_steps),bounds={k:list(c.curr_reward_bounds[k]) for k in inherited_keys
-            if k in ADDITIONS and coefficients[k]!=0})
+            if k in NATIVE_CURRICULUM or (k in ADDITIONS and coefficients[k]!=0)})
     schedule.update(overrides.get('curriculum',{}))
-    if set(schedule)-{'enabled','warmup','duration','bounds'} or set(schedule['bounds'])-ADDITIONS.keys():
-        raise ValueError('Reward curriculum must target compatible additions, never protected BR terms')
+    if set(schedule)-{'enabled','warmup','duration','bounds'} or set(schedule['bounds'])-(ADDITIONS.keys() | NATIVE_CURRICULUM):
+        raise ValueError('Reward curriculum cannot target protected BR terms')
     if schedule['warmup']<0 or schedule['duration']<0: raise ValueError('Negative reward schedule duration')
     if any(len(v)!=2 or not all(math.isfinite(x) for x in v) for v in schedule['bounds'].values()):
         raise ValueError('Invalid reward curriculum bounds')
@@ -95,7 +98,7 @@ def resolve_reward_spec(shared, dt, overrides=None):
     terms={}
     for name,(weight,formula,state,units) in ORIGINAL.items():
         terms[name]=dict(group='original_br',coefficient=weight,formula=formula,state=state,units=units,
-            curriculum_eligible=False,coefficient_source=PAPER,
+            curriculum_eligible=name in NATIVE_CURRICULUM,coefficient_source=PAPER,
             source=PAPER if name in ('load_motion','tracking_lin_vel','tracking_ang_vel','dof_pos_limits') else 'Go2HardPACT/Go2PACT shared reward helper; BR coefficient',
             time_scaling='coefficient * control_dt once')
     for name,(formula,state,units) in ADDITIONS.items():
@@ -105,8 +108,9 @@ def resolve_reward_spec(shared, dt, overrides=None):
     excluded={k:('BR owns this quantity' if k in ORIGINAL else 'channel-specific, duplicate, or not allowlisted')
         for k in dir(shared.scales) if not k.startswith('_') and k not in ADDITIONS}
     return dict(version=VERSION,mode=mode,control_dt=dt,terms=terms,curriculum=schedule,
-        excluded_shared=excluded,protected_source_curriculum_ignored=[k for k in inherited_keys if k in ORIGINAL],
+        excluded_shared=excluded,protected_source_curriculum_ignored=[k for k in inherited_keys if k in ORIGINAL and k not in NATIVE_CURRICULUM],
         assumptions={
+            'reward_curriculum':'Live HardPACT cosine schedule includes native lin_vel_z and ang_vel_xy penalties; other native coefficients remain fixed. Stored term coefficients are the disabled-curriculum defaults.',
             'load_motion':'Author paper/project page do not specify scalar reduction. Use 1/(1+L2 norm(dr_B/dt)) in m/s; not verified author implementation.',
             'air_time':'Calls HardPACT inherited feet_air_time helper: Fz>1 N, current OR previous contact; landing event sum(air_time-0.5 s), planar command norm>0.1 m/s. Reset contacts initialize filter.',
             'contact_force':'Calls HardPACT inherited feet_contact_forces helper: sum force-norm excess above inherited max_contact_force (N), not squared.',
@@ -168,39 +172,27 @@ class BRRewards:
         coefficients=self.coefficients()
         # Call audited stateless shared additions with explicit dependencies;
         # never point contact access at aggregate tray/payload support forces.
-        from legged_gym.envs.go2.go2_pact.go2_pact import Go2PACT
-        from legged_gym.envs.go2.go2_hard_pact.go2_hard_pact import Go2HardPACT
-        # All state and histories refer to the current owned snapshot.
-        if not hasattr(self,'_shared_context'): self._shared_context=SimpleNamespace()
-        context=self._shared_context
-        context.__dict__.update(simulator=s,cfg=self.cfg,commands=commands.detach().clone(),actions=action,
-            reset_buf=done,time_out_buf=timeout,device=str(action.device),dt=self.dt,
-            non_failure_reset_buf=torch.zeros_like(done),
-            grf_processor=SimpleNamespace(contacts=foot[:,:,2]>r.contact_force_threshold))
-        context.last_actions=self.actions[:,0]; context.llast_actions=self.actions[:,1]
-        context.feet_air_time=self.air.clone(); context.last_contacts=self.contacts.clone()
+        from rsl_rl.br_training.reward_state import RewardState, ContactState
+        context=RewardState(s,self.cfg,commands.detach().clone(),action,done,timeout,
+            torch.zeros_like(done),self.dt,ContactState(foot[:,:,2]>r.contact_force_threshold),
+            self.actions[:,0],self.actions[:,1],self.air.clone(),self.contacts.clone())
+        self._shared_context=context
         s.last_dof_vel=self.velocity; s.penalized_contact_indices=s.penalised_contact_indices
-        context._legacy_task_class=Go2PACT
         raw['tracking_lin_vel'],raw['tracking_ang_vel']=tracking(s.base_lin_vel,s.base_ang_vel,commands)
         raw['dof_pos_limits']=((s.dof_pos<s.dof_pos_limits[:,0]) |
                                (s.dof_pos>s.dof_pos_limits[:,1])).float().sum(-1)
         for key in ORIGINAL:
             if key in raw: continue
-            raw[key]=getattr(Go2PACT,'_reward_'+key)(context).float()
+            raw[key]=getattr(context,'_reward_'+key)().float()
         # Keep BR's reset-safe history availability masks; no cross-episode terms.
         raw['action_rate']*=self.age>0
         raw['action_smoothness']*=self.age>1
         context.actions=delayed  # Position tracking uses the actually issued delayed target.
-        context._feet_contact_mask=lambda: foot[:,:,2]>r.contact_force_threshold
-        context._feet_near_edge_mask=lambda: s.near_edge
         s._link_contact_forces=s.link_contact_forces
-        context._compute_vhip_angle=lambda: Go2PACT._compute_vhip_angle(context)
-        context._compute_vhip_acceleration=lambda: Go2PACT._compute_vhip_acceleration(context)
         special={'pbrs_orientation','pbrs_height','torque_limits'}
         for key in ADDITIONS:
             if coefficients[key]==0 or key in special: continue
-            cls=Go2HardPACT if key in ('dof_vel_limits','foot_clearance_terrain_aware','front_foot_overreach','rear_foot_overreach') else Go2PACT
-            raw[key]=getattr(cls,'_reward_'+key)(context).float()
+            raw[key]=getattr(context,'_reward_'+key)().float()
         potential=self.potentials(s)
         for i,key in enumerate(('pbrs_orientation','pbrs_height')):
             if coefficients[key]!=0: raw[key]=torch.where(done&~timeout,0.,potential[:,i])-self.potential[:,i]

@@ -130,10 +130,10 @@ def test_complete_runner_updates_logging_and_ownership(phase):
         assert "load/load_mae/com_x_m" in metrics and "load/load_rmse/mass_kg" in metrics
         assert metrics["train/entropy_schedule_updated"] == 1
     assert r.env.curriculum_stage == 1  # learning mode never chooses physical curriculum
-    assert [entry[1] for entry in r.writer.text] == [phase, phase]
+    assert [entry[1] for entry in r.writer.text if entry[0]=="Train/training_phase"] == [phase, phase]
     policy = r.get_inference_policy()
     current = r.env.observe()
-    assert policy(current.observations, r.alg.history.frames.flatten(1)).shape == (3, 12)
+    assert policy(current.observations, r.alg.history.frames.flatten(1),r.alg.history.valid).shape == (3, 12)
 
 
 @pytest.mark.parametrize("phase", PHASES)
@@ -339,7 +339,7 @@ def test_load_errors_are_valid_sample_weighted_not_minibatch_weighted():
     valid = s.supervision_valid.flatten()
     h, target = s.histories.flatten(0, 1)[valid], s.load_labels.flatten(0, 1)[valid]
     with torch.no_grad():
-        error = r.alg.actor_critic.load_estimator(h) - target
+        error = r.alg.actor_critic.estimate_load(h,s.history_valid.flatten(0,1)[valid]) - target
         mae, rmse = error.abs().mean(0), error.square().mean(0).sqrt()
     metrics = r.alg.update()
     names = ("com_x_m", "com_y_m", "com_z_m", "velocity_x_m_s", "velocity_y_m_s", "velocity_z_m_s", "mass_kg")
