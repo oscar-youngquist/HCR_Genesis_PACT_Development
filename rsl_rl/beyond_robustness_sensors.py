@@ -1,7 +1,7 @@
 """BR observation noise in native SI units, independent of simulator/history.
 
 Shared noise amplitudes are physical; HardPACT's observation scale multipliers
-are intentionally absent because BR does not normalize these channels.
+are intentionally absent because BR normalizes only at the network boundary.
 """
 import torch
 
@@ -32,7 +32,7 @@ class BRActorObservationCache:
         if redraw and self.enabled:
             self.noise[ids]=(2*torch.rand(self.values[ids].shape,device=self.values.device,
                                          generator=self.generator)-1)*self.amplitude
-        self.values[ids]=(clean[ids]+self.noise[ids]).clamp(-self.clip,self.clip)
+        self.values[ids]=clean[ids]+self.noise[ids]
 
     def state_dict(self): return {'rng':self.generator.get_state().clone()}
     def load_state_dict(self,state): self.generator.set_state(state['rng'].cpu())

@@ -72,6 +72,7 @@ class BRStep:
     failure_reasons: dict | None = None
     reward_terms: dict | None = None
     raw_timeouts: torch.Tensor | None = None
+    non_failure_resets: torch.Tensor | None = None  # excluded from survival evidence
 
 
 class BeyondRobustnessEnv(Protocol):

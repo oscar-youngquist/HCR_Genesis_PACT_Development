@@ -40,7 +40,23 @@ class BeyondRobustnessConfig:
     num_mini_batches: int = 4
     auxiliary_epochs: int = 5
     auxiliary_learning_rate: float = 2e-4
-    learning_rate: float = 3e-4
+    learning_rate: float = 1e-4
+    policy_lr_min: float = 1e-5
+    policy_lr_max: float = 3e-4
+    critic_learning_rate: float | None = None
+    policy_max_grad_norm: float | None = None
+    critic_max_grad_norm: float | None = None
+    policy_kl_stop: float = .02
+    std_lr_multiplier: float = 1.
+    encoder_lr_multiplier: float = 1.
+    diagnostic_samples: int = 256
+    input_transform: dict = field(default_factory=lambda: __import__('rsl_rl.modules.br_input_transform',fromlist=['defaults']).defaults())
+    phase_recipe: str = 'teacher_only'  # low-level API; production factory selects two_phase
+    student_reinforcement_iterations: int = 2000
+    freeze_student_curricula: bool = True
+    numerical_failure_policy: str = 'fail_fast'
+    optimizer_contract_version: int = 1
+    phase_contract_version: int = 1
     clip_param: float = 0.2
     gamma: float = 0.99
     lam: float = 0.95
@@ -70,6 +86,24 @@ class BeyondRobustnessConfig:
         for name in ("init_noise_std", "min_noise_std", "max_noise_std"):
             if isinstance(getattr(self, name), list):
                 object.__setattr__(self, name, tuple(getattr(self, name)))
+        if self.critic_learning_rate is None:
+            object.__setattr__(self,'critic_learning_rate',self.learning_rate/3)
+        for name in ('policy_max_grad_norm','critic_max_grad_norm'):
+            if getattr(self,name) is None: object.__setattr__(self,name,self.max_grad_norm)
+        for name in ('learning_rate','policy_lr_min','policy_lr_max','critic_learning_rate',
+                     'policy_max_grad_norm','critic_max_grad_norm','policy_kl_stop',
+                     'std_lr_multiplier','encoder_lr_multiplier'):
+            if not math.isfinite(getattr(self,name)) or getattr(self,name)<=0: raise ValueError(name+' must be positive finite')
+        if not self.policy_lr_min<=self.learning_rate<=self.policy_lr_max: raise ValueError('Actor LR outside configured bounds')
+        if self.phase_recipe not in ('two_phase','teacher_only','student_only'): raise ValueError('Invalid BR phase recipe')
+        if self.numerical_failure_policy!='fail_fast': raise ValueError('Only fail_fast numerical policy is supported')
+        if self.phase_recipe=='student_only': object.__setattr__(self,'training_phase','student_reinforcement')
+        if self.phase_recipe=='two_phase':
+            if self.student_reinforcement_start_iteration is None:
+                object.__setattr__(self,'student_reinforcement_start_iteration',self.max_iterations-self.student_reinforcement_iterations)
+            if not 0<self.student_reinforcement_start_iteration<self.max_iterations:
+                raise ValueError('Two-phase BR requires teacher and student budgets; set explicit small budgets for smoke')
+        if self.student_reinforcement_iterations<1 or self.diagnostic_samples<1: raise ValueError('Invalid student/diagnostic budget')
         start = self.student_reinforcement_start_iteration
         if start is not None and (not isinstance(start, int) or start < 0):
             raise ValueError("student_reinforcement_start_iteration must be None or a nonnegative integer")
@@ -122,6 +156,10 @@ class BeyondRobustnessConfig:
                     raise ValueError(f"{key}: expected scalar, 12 or 24 action values")
                 value = tuple(value[:12])
             values[key] = value
+        from rsl_rl.modules.br_input_transform import from_environment
+        if hasattr(env_cfg,'normalization'): values['input_transform']=from_environment(env_cfg)
+        # Intentional BR overrides; never mutate the inherited algorithms.
+        values.update(learning_rate=1e-4,desired_kl=.01,phase_recipe='two_phase')
         values.update(overrides)
         for key, source in (("seed", train_cfg), ("max_iterations", runner), ("save_interval", runner)):
             if key not in overrides:
@@ -200,6 +238,9 @@ def resolve_beyond_robustness(env_cfg=None, train_cfg=None, *, environment_overr
     # Capacity only: solver iterations/tolerances remain inherited unchanged.
     cfg.sim.physx.gpu_total_aggregate_pairs_capacity=getattr(cfg.sim.physx,'gpu_total_aggregate_pairs_capacity',2**22)
     cfg.seed=int((training_overrides or {}).get('seed',getattr(train_cfg,'seed',1)))
+    # BR readiness has no QP latch. Evidence begins after iteration zero.
+    cfg.domain_rand.br_gate_ready_iteration=0
+    cfg.domain_rand.disturbance_settling_iterations=0
     overrides=deepcopy(environment_overrides or {})
     for path,value in overrides.items():
         parts=path.split('.'); target=cfg
@@ -253,6 +294,8 @@ def resolve_beyond_robustness(env_cfg=None, train_cfg=None, *, environment_overr
     if len(delay)!=2 or any(not isinstance(x,int) or x<0 for x in delay) or delay[1]<delay[0]:
         raise ValueError('Control delay requires ordered nonnegative integer steps')
     training=BeyondRobustnessConfig.from_hardpact(cfg,train_cfg,input_schema=schema,**(training_overrides or {}))
+    from rsl_rl.modules.br_input_transform import BRInputTransform
+    BRInputTransform(schema,training.input_transform)  # validate before simulator construction
     if cfg.seed!=training.seed: raise ValueError('Set the shared run seed through training_overrides')
     if training.num_envs!=cfg.env.num_envs or training.history_length!=cfg.env.num_obs_hist:
         raise ValueError('Override environment sizing/history, not the derived training values')
@@ -265,6 +308,8 @@ def resolve_beyond_robustness(env_cfg=None, train_cfg=None, *, environment_overr
             privileged='clean unclipped simulator truth',actions='12 position offsets, clipped before delay',
             depth=False,controller='position PD, no branch weighting or QP',
             persistent_external_wrenches=False,payload_schedule='shared disturbance progress; no separate stage clock',
+            gate='tracking/survival complete windows; readiness iteration 0; no QP dependency',
+            optimizer_overrides='Adam named policy groups; fixed independent critic; bounded policy LR',
             latent=32,load_labels='7 physical values; supervised-only estimator',reward=deepcopy(cfg.br_reward),
             resets='shared Go2PACT joint/root reset methods',geometry='seeded size bank; creation-time only',
             gpu_total_aggregate_pairs_capacity=capacity),

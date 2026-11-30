@@ -129,6 +129,7 @@ if [[ "$mode" == check ]]; then
 fi
 limits=()
 [[ "$mode" != smoke ]] || limits=(--num_envs=2 --max_iterations=1)
-if [[ "$mode" == smoke && ( "$task" == go2_beyond_robustness_isaaclab || "$task" == go2_mule_isaaclab ) ]]; then limits=(--smoke --num-envs=2 --max-iterations=1); fi
+if [[ "$mode" == smoke && "$task" == go2_beyond_robustness_isaaclab ]]; then limits=(--smoke --num-envs=2 --max-iterations=2); fi
+if [[ "$mode" == smoke && "$task" == go2_mule_isaaclab ]]; then limits=(--smoke --num-envs=2 --max-iterations=1); fi
 exec apptainer "${options[@]}" "$IMAGE" /opt/env/bin/python -u "$entry" \
     --task="$task" --gpu=cuda:0 --headless "${limits[@]}" "$@"

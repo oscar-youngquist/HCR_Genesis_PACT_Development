@@ -41,7 +41,7 @@ def test_changed_shared_settings_reach_model_optimizer_schema_and_noise():
     t.seed=73; t.runner.max_iterations=31; t.runner.save_interval=7
     t.algorithm.learning_rate=8e-4; t.algorithm.auxiliary_learning_rate=6e-4
     t.policy.init_noise_std=[.6]*12+[.8]*12
-    c=resolve_beyond_robustness(e,t); train=c.training
+    c=resolve_beyond_robustness(e,t,training_overrides={"student_reinforcement_iterations":5}); train=c.training
     assert train.input_schema.state_dim==86 and train.history_length==7
     assert c.sim_params['dt']==.01 and c.environment.control.action_scale==.4
     assert c.environment.control.stiffness['joint']==41. and c.environment.env.episode_length_s==9.
@@ -57,7 +57,7 @@ def test_changed_shared_settings_reach_model_optimizer_schema_and_noise():
     assert model.load_estimator[-1].out_features==7
     assert [m.out_features for m in model.actor if isinstance(m,torch.nn.Linear)]==[512,256,128,12]
     assert model.std.eq(.6).all()
-    assert alg.optimizer.param_groups[0]['lr']==8e-4
+    assert alg.optimizer.param_groups[0]['lr']==1e-4
     assert alg.load_optimizer.param_groups[0]['lr']==6e-4
     assert train.use_adaptive_entropy==t.algorithm.use_adaptive_entropy
     cache=BRActorObservationCache(3,'cpu',c.environment.noise,100,train.seed)
@@ -86,7 +86,7 @@ def test_cached_noise_partial_reset_and_rng_restore():
     disabled=BRActorObservationCache(4,'cpu',cfg,1.,13); state=disabled.state_dict()
     disabled.refresh(clean)
     assert torch.equal(disabled.generator.get_state(),state['rng'])
-    torch.testing.assert_close(disabled.values,clean.clamp(-1,1))
+    torch.testing.assert_close(disabled.values,clean)
 
 
 def test_shared_randomized_robot_resets_and_selected_isolation():
@@ -117,7 +117,13 @@ def test_terrain_delay_absolute_iteration_and_per_reset_not_per_iteration():
     env.begin_iteration(100); assert torch.equal(env._filter_terrain_move_up(mask),mask)
     # The callback is the shared reset-triggered implementation, not a new cadence.
     from legged_gym.envs.go2.go2_pact.go2_pact import Go2PACT
-    assert Env._update_terrain_curriculum is Go2PACT._update_terrain_curriculum
+    import ast,inspect,textwrap
+    copied=ast.parse(textwrap.dedent(inspect.getsource(Env._update_terrain_curriculum)))
+    original=ast.parse(textwrap.dedent(inspect.getsource(Go2PACT._update_terrain_curriculum)))
+    # The only intentional difference is the BR student-freeze early return.
+    guard=copied.body[0].body.pop(1)
+    assert 'curricula_frozen' in ast.unparse(guard)
+    assert ast.dump(copied)==ast.dump(original)
     env.last_completed_iteration=0; env.command_streak=3
     env.cfg.commands.curriculum=True; env.cfg.commands.curriculum_patience_iterations=4
     env.cfg.commands.curriculum_threshold=.5

@@ -13,6 +13,15 @@ from torch.nn import functional as F
 
 from rsl_rl.beyond_robustness_config import BeyondRobustnessConfig, PHASES
 from .hard_pact_action_std import initialize_action_std
+from .br_input_transform import BRInputTransform
+from rsl_rl.br_training.network_contracts import finite
+
+
+class ReplayNormal(Normal):
+    def log_prob(self,value):
+        # Sum log likelihood in float64 to avoid float32 reduction noise across
+        # collection/replay batch sizes. Sampling and network weights stay float32.
+        return Normal(self.loc.double(),self.scale.double()).log_prob(value.double())
 
 
 def _mlp(width, hidden, output):
@@ -34,6 +43,7 @@ class ActorCriticBeyondRobustness(nn.Module):
         self.observation_dim = self.schema.observation_dim
         self.state_dim, self.parameter_dim = self.schema.state_dim, self.schema.parameter_dim
         self.history_dim = self.observation_dim * self.config.history_length
+        self.transform = BRInputTransform(self.schema,self.config.input_transform)
         hidden = (512, 256, 128)
         self.privileged_encoder = _mlp(self.state_dim + self.parameter_dim, hidden, 32)
         self.history_encoder = _mlp(self.history_dim, hidden, 32)
@@ -44,9 +54,9 @@ class ActorCriticBeyondRobustness(nn.Module):
                               self.config.min_noise_std, self.config.max_noise_std)
 
     def teacher_latent(self, state, parameters):
-        return F.normalize(self.privileged_encoder(torch.cat((state, parameters), -1)), dim=-1)
+        return F.normalize(self.privileged_encoder(torch.cat((self.transform.state(state), self.transform.parameters_input(parameters)), -1)), dim=-1)
 
-    def latent(self, history, phase, state=None, parameters=None):
+    def latent(self, history, phase, state=None, parameters=None, history_valid=None):
         if phase not in PHASES:
             raise ValueError(f"Unknown training_phase {phase!r}")
         if phase == "teacher_student":
@@ -54,30 +64,35 @@ class ActorCriticBeyondRobustness(nn.Module):
                 raise ValueError("Teacher mode requires s_t and p_t")
             return self.teacher_latent(state, parameters)
         # Only the teacher is normalized explicitly in the paper. Student learns its scale.
-        return self.history_encoder(history)
+        return self.history_encoder(self.transform.history(history,history_valid))
 
-    def distribution(self, observations, history, phase, state=None, parameters=None, latent=None):
-        z = self.latent(history, phase, state, parameters) if latent is None else latent
+    def distribution(self, observations, history, phase, state=None, parameters=None, latent=None, history_valid=None):
+        z = self.latent(history, phase, state, parameters,history_valid) if latent is None else latent
         # Supervised estimator ownership: PPO may adapt to its estimates, not train it.
         with torch.no_grad():
-            load = self.load_estimator(history)
-        mean = self.actor(torch.cat((observations, z, load), -1))
+            load = self.estimate_load(history,history_valid)
+        mean = self.actor(finite(torch.cat((self.transform.observations(observations), z, self.transform.load(load)), -1),"actor input"))
+        finite(mean,"policy mean"); finite(self.std,"policy std")
         std = self.std.clamp(min=self._std_clip_lwr, max=self._std_clip_upr)
-        return Normal(mean, std.expand_as(mean))
+        return ReplayNormal(mean, std.expand_as(mean))
 
     def evaluate(self, state, parameters, load_labels, latent):
-        return self.critic(torch.cat((state, parameters, load_labels, latent), -1))
+        return finite(self.critic(finite(torch.cat((self.transform.state(state), self.transform.parameters_input(parameters),
+            self.transform.load(load_labels), latent.detach()), -1),"critic input")),"critic value")
 
     def evaluate_batch(self, batch, phase):
-        z = self.latent(batch["history"], phase, batch["state"], batch["parameters"])
-        dist = self.distribution(batch["observations"], batch["history"], phase, latent=z)
+        z = self.latent(batch["history"], phase, batch["state"], batch["parameters"],batch.get("history_valid"))
+        dist = self.distribution(batch["observations"], batch["history"], phase, latent=z,history_valid=batch.get("history_valid"))
         value = self.evaluate(batch["state"], batch["parameters"], batch["load_labels"], z)
         return dist, value
 
     @torch.no_grad()
-    def act_inference(self, observations, history):
+    def act_inference(self, observations, history, history_valid=None):
         """Deployable deterministic student: no privileged/load-label arguments or caches."""
-        return self.distribution(observations, history, "student_reinforcement").mean
+        return self.distribution(observations, history, "student_reinforcement",history_valid=history_valid).mean
+
+    def estimate_load(self,history,history_valid=None):
+        return finite(self.load_estimator(self.transform.history(history,history_valid)),"estimated physical load")
 
     def input_contract(self):
         """Versioned semantic boundary, independent of simulator and learning phase.
@@ -86,7 +101,8 @@ class ActorCriticBeyondRobustness(nn.Module):
         History includes the current frame,
         resolving the paper's ambiguous inclusive H notation explicitly.
         """
-        return dict(schema=self.schema.contract(),
+        return dict(schema=self.schema.contract(),input_transform=self.config.input_transform,
+                    critic_latent="detached",gradient_contract_version=1,
                     history_length=self.config.history_length, history_order="oldest_to_current_zero_reset_padding",
                     actor_load="estimated_detached", critic_load="ground_truth",
                     latent_dim=32, teacher_latent_normalized=True, student_latent_normalized=False,

@@ -74,7 +74,7 @@ def modules(runner):
 
 def optimizers(runner):
     if adapter(runner) == 'mule': return runner.alg.optimizers
-    names = (('optimizer', 'history_optimizer', 'load_optimizer')
+    names = (('optimizer', 'critic_optimizer', 'history_optimizer', 'load_optimizer')
              if adapter(runner) == 'beyond_robustness' else
              ('act_optimizer', 'enc_optimizer', 'decoder_optimizer'))
     return {n: getattr(getattr(runner.alg, n), 'optimizer', getattr(runner.alg, n)) for n in names}
@@ -374,7 +374,9 @@ def restore_learning(runner, state, *, learning_rate=None):
         runner.interactions=state['interactions']; runner.total_time=state['total_time']
         runner.control_steps=runner.interactions//runner.env.num_envs
         return
-    if learning_rate is not None:
+    if learning_rate is not None and adapter(runner)=='beyond_robustness':
+        runner.alg.set_policy_lr(learning_rate)
+    elif learning_rate is not None:
         # Apply a uniform factor, retaining per-owner/per-group LR ratios and moments.
         factor = learning_rate / runner.alg.learning_rate
         for opt in optimizers(runner).values():

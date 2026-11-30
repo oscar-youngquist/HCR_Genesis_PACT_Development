@@ -172,39 +172,27 @@ class BRRewards:
         coefficients=self.coefficients()
         # Call audited stateless shared additions with explicit dependencies;
         # never point contact access at aggregate tray/payload support forces.
-        from legged_gym.envs.go2.go2_pact.go2_pact import Go2PACT
-        from legged_gym.envs.go2.go2_hard_pact.go2_hard_pact import Go2HardPACT
-        # All state and histories refer to the current owned snapshot.
-        if not hasattr(self,'_shared_context'): self._shared_context=SimpleNamespace()
-        context=self._shared_context
-        context.__dict__.update(simulator=s,cfg=self.cfg,commands=commands.detach().clone(),actions=action,
-            reset_buf=done,time_out_buf=timeout,device=str(action.device),dt=self.dt,
-            non_failure_reset_buf=torch.zeros_like(done),
-            grf_processor=SimpleNamespace(contacts=foot[:,:,2]>r.contact_force_threshold))
-        context.last_actions=self.actions[:,0]; context.llast_actions=self.actions[:,1]
-        context.feet_air_time=self.air.clone(); context.last_contacts=self.contacts.clone()
+        from rsl_rl.br_training.reward_state import RewardState, ContactState
+        context=RewardState(s,self.cfg,commands.detach().clone(),action,done,timeout,
+            torch.zeros_like(done),self.dt,ContactState(foot[:,:,2]>r.contact_force_threshold),
+            self.actions[:,0],self.actions[:,1],self.air.clone(),self.contacts.clone())
+        self._shared_context=context
         s.last_dof_vel=self.velocity; s.penalized_contact_indices=s.penalised_contact_indices
-        context._legacy_task_class=Go2PACT
         raw['tracking_lin_vel'],raw['tracking_ang_vel']=tracking(s.base_lin_vel,s.base_ang_vel,commands)
         raw['dof_pos_limits']=((s.dof_pos<s.dof_pos_limits[:,0]) |
                                (s.dof_pos>s.dof_pos_limits[:,1])).float().sum(-1)
         for key in ORIGINAL:
             if key in raw: continue
-            raw[key]=getattr(Go2PACT,'_reward_'+key)(context).float()
+            raw[key]=getattr(context,'_reward_'+key)().float()
         # Keep BR's reset-safe history availability masks; no cross-episode terms.
         raw['action_rate']*=self.age>0
         raw['action_smoothness']*=self.age>1
         context.actions=delayed  # Position tracking uses the actually issued delayed target.
-        context._feet_contact_mask=lambda: foot[:,:,2]>r.contact_force_threshold
-        context._feet_near_edge_mask=lambda: s.near_edge
         s._link_contact_forces=s.link_contact_forces
-        context._compute_vhip_angle=lambda: Go2PACT._compute_vhip_angle(context)
-        context._compute_vhip_acceleration=lambda: Go2PACT._compute_vhip_acceleration(context)
         special={'pbrs_orientation','pbrs_height','torque_limits'}
         for key in ADDITIONS:
             if coefficients[key]==0 or key in special: continue
-            cls=Go2HardPACT if key in ('dof_vel_limits','foot_clearance_terrain_aware','front_foot_overreach','rear_foot_overreach') else Go2PACT
-            raw[key]=getattr(cls,'_reward_'+key)(context).float()
+            raw[key]=getattr(context,'_reward_'+key)().float()
         potential=self.potentials(s)
         for i,key in enumerate(('pbrs_orientation','pbrs_height')):
             if coefficients[key]!=0: raw[key]=torch.where(done&~timeout,0.,potential[:,i])-self.potential[:,i]
