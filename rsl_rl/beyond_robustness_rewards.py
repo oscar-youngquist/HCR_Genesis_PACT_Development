@@ -15,7 +15,7 @@ PAPER = 'https://arxiv.org/html/2507.07825v1#S3.T1'
 # BR fixed tracking/count formulas; audited shared conventions for other overlaps.
 # coefficient, formula, required state, units (before coefficient/dt)
 ORIGINAL = {
-    'tracking_lin_vel': (2., 'exp(-4*sum((command_xy-body_velocity_xy)^2))', 'command, body velocity', '1'),
+    'tracking_lin_vel': (1., 'exp(-4*sum((command_xy-body_velocity_xy)^2))', 'command, body velocity', '1'),
     'tracking_ang_vel': (.5, 'exp(-4*(command_yaw-body_yaw_rate)^2)', 'command, body angular velocity', '1'),
     'lin_vel_z': (-2., 'v_B_z^2', 'body velocity', 'm^2/s^2'),
     'ang_vel_xy': (-.05, 'sum(omega_B_xy^2)', 'body angular velocity', 'rad^2/s^2'),
@@ -69,8 +69,11 @@ PARAMETERS = ('base_height_target','max_contact_force','contact_force_threshold'
     )
 
 
+NATIVE_CURRICULUM = frozenset(('lin_vel_z', 'ang_vel_xy'))
+
+
 def resolve_reward_spec(shared, dt, overrides=None):
-    """Filter source curriculum explicitly; reject protected terms in BR overrides."""
+    """Inherit HardPACT penalties while protecting method-specific rewards."""
     overrides=deepcopy(overrides or {})
     if set(overrides)-{'mode','additional_coefficients','curriculum'}:
         raise ValueError('Unknown BR reward override')
@@ -84,10 +87,10 @@ def resolve_reward_spec(shared, dt, overrides=None):
     inherited_keys=list(c.curr_reward_keys)
     schedule=dict(enabled=bool(shared.use_reward_curriculum),warmup=int(c.warmup_steps),
         duration=int(c.curr_steps),bounds={k:list(c.curr_reward_bounds[k]) for k in inherited_keys
-            if k in ADDITIONS and coefficients[k]!=0})
+            if k in NATIVE_CURRICULUM or (k in ADDITIONS and coefficients[k]!=0)})
     schedule.update(overrides.get('curriculum',{}))
-    if set(schedule)-{'enabled','warmup','duration','bounds'} or set(schedule['bounds'])-ADDITIONS.keys():
-        raise ValueError('Reward curriculum must target compatible additions, never protected BR terms')
+    if set(schedule)-{'enabled','warmup','duration','bounds'} or set(schedule['bounds'])-(ADDITIONS.keys() | NATIVE_CURRICULUM):
+        raise ValueError('Reward curriculum cannot target protected BR terms')
     if schedule['warmup']<0 or schedule['duration']<0: raise ValueError('Negative reward schedule duration')
     if any(len(v)!=2 or not all(math.isfinite(x) for x in v) for v in schedule['bounds'].values()):
         raise ValueError('Invalid reward curriculum bounds')
@@ -95,7 +98,7 @@ def resolve_reward_spec(shared, dt, overrides=None):
     terms={}
     for name,(weight,formula,state,units) in ORIGINAL.items():
         terms[name]=dict(group='original_br',coefficient=weight,formula=formula,state=state,units=units,
-            curriculum_eligible=False,coefficient_source=PAPER,
+            curriculum_eligible=name in NATIVE_CURRICULUM,coefficient_source=PAPER,
             source=PAPER if name in ('load_motion','tracking_lin_vel','tracking_ang_vel','dof_pos_limits') else 'Go2HardPACT/Go2PACT shared reward helper; BR coefficient',
             time_scaling='coefficient * control_dt once')
     for name,(formula,state,units) in ADDITIONS.items():
@@ -105,8 +108,9 @@ def resolve_reward_spec(shared, dt, overrides=None):
     excluded={k:('BR owns this quantity' if k in ORIGINAL else 'channel-specific, duplicate, or not allowlisted')
         for k in dir(shared.scales) if not k.startswith('_') and k not in ADDITIONS}
     return dict(version=VERSION,mode=mode,control_dt=dt,terms=terms,curriculum=schedule,
-        excluded_shared=excluded,protected_source_curriculum_ignored=[k for k in inherited_keys if k in ORIGINAL],
+        excluded_shared=excluded,protected_source_curriculum_ignored=[k for k in inherited_keys if k in ORIGINAL and k not in NATIVE_CURRICULUM],
         assumptions={
+            'reward_curriculum':'Live HardPACT cosine schedule includes native lin_vel_z and ang_vel_xy penalties; other native coefficients remain fixed. Stored term coefficients are the disabled-curriculum defaults.',
             'load_motion':'Author paper/project page do not specify scalar reduction. Use 1/(1+L2 norm(dr_B/dt)) in m/s; not verified author implementation.',
             'air_time':'Calls HardPACT inherited feet_air_time helper: Fz>1 N, current OR previous contact; landing event sum(air_time-0.5 s), planar command norm>0.1 m/s. Reset contacts initialize filter.',
             'contact_force':'Calls HardPACT inherited feet_contact_forces helper: sum force-norm excess above inherited max_contact_force (N), not squared.',

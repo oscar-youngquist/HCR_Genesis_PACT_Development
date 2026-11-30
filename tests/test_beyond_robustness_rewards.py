@@ -36,11 +36,11 @@ def evaluate(e,s,action=None,delayed=None,load=None,done=None,timeout=None,comma
 def raw(e,k): return e.last_raw[k].mean()
 
 
-def test_published_coefficients_exclusions_and_single_dt():
-    weights=[2,.5,-2,-.05,-2.5e-7,-2e-5,-1e-5,-1.2,-.02,-.001,-1,-2,1,-2,2]
+def test_configured_coefficients_exclusions_and_single_dt():
+    weights=[1,.5,-2,-.05,-2.5e-7,-2e-5,-1e-5,-1.2,-.02,-.001,-1,-2,1,-2,2]
     assert [v[0] for v in ORIGINAL.values()]==weights
     e,s=fixture(); a=evaluate(e,s)
-    torch.testing.assert_close(a,torch.full((3,),4.5*.02))
+    torch.testing.assert_close(a,torch.full((3,),3.5*.02))
     e2,s2=fixture(dt=.04); torch.testing.assert_close(evaluate(e2,s2),a*2)
     assert not any(k in ADDITIONS for k in ('pos_action_rate','tau_action_smoothness','torque_cancellation','feedback_torques'))
     assert e.spec['terms']['dof_pos_limits']['units']=='joint count'
@@ -181,13 +181,13 @@ def test_shared_slip_vhip_and_unclipped_penalty():
 def test_curriculum_protection_endpoints_and_resume():
     e,s=fixture(additions=True); schedule=e.spec['curriculum']; schedule.update(warmup=2,duration=4)
     e.begin_iteration(0); assert e.coefficients()['orientation']==-.2
-    assert e.coefficients()['lin_vel_z']==-2.
+    assert e.coefficients()['lin_vel_z']==-.5
     e.begin_iteration(4); assert e.coefficients()['orientation']==pytest.approx(-.6)
     state=e.state_dict(); e2,_=fixture(additions=True); e2.spec=deepcopy(e.spec); e2.load_state_dict(state)
     assert e.coefficients()==e2.coefficients()
     e.begin_iteration(6); assert e.coefficients()['orientation']==-1.
     with pytest.raises(ValueError,match='protected'):
-        resolve_beyond_robustness(reward_overrides={'curriculum':{'bounds':{'lin_vel_z':[-1,-2]}}})
+        resolve_beyond_robustness(reward_overrides={'curriculum':{'bounds':{'load_motion':[-1,-2]}}})
 
 
 def test_merged_spec_isolation_and_smoke_opt_in():

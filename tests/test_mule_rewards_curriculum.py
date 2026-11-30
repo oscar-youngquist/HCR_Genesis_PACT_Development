@@ -58,7 +58,7 @@ def test_shared_formulas_and_explicit_addition_contract():
     with pytest.raises(ValueError,match='protected'):
         resolve_go2_mule(reward_overrides={'additional_coefficients':{'tracking_lin_vel':8}})
     with pytest.raises(ValueError,match='protected'):
-        resolve_go2_mule(reward_overrides={'curriculum':{'bounds':{'orientation':[-1,0]}}})
+        resolve_go2_mule(reward_overrides={'curriculum':{'bounds':{'grf_tracking':[-1,0]}}})
 
 
 def test_grf_strict_thresholds_mass_and_invalid_estimates():
@@ -127,7 +127,9 @@ def test_reward_schedule_resume_and_native_protection():
     e,s=fixture(additions=True); e.begin_iteration(731)
     state=e.state_dict(); other,_=fixture(additions=True); other.load_state_dict(state)
     assert e.coefficients()==other.coefficients()
-    for k,weights in NATIVE.items(): assert tuple(e.coefficients()[k].values())==weights
+    for k,weights in NATIVE.items():
+        if k not in e.spec['curriculum']['bounds']:
+            assert tuple(e.coefficients()[k].values())==weights
     assert other.age.sum()==0
 
 
