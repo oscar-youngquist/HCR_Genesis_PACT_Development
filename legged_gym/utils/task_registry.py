@@ -137,6 +137,10 @@ class TaskRegistry():
         _, train_cfg = update_cfg_from_args(None, train_cfg, args)
 
         state_path = getattr(args, 'state_checkpoint', None)
+        if getattr(args, 'restart_disturbance_progress', None) is not None and (
+                not state_path or getattr(args, 'load_operation', 'resume') != 'resume'
+                or not name.startswith('go2_hard_pact_rss_')):
+            raise ValueError('--restart-disturbance-progress requires RSS HardPACT --state-checkpoint resume')
         if not state_path and (getattr(args,'load_operation','resume')!='resume'
                 or getattr(args,'target_stage',None) or getattr(args,'finetune_learning_rate',None) is not None):
             raise ValueError('Explicit load operations and overrides require --state-checkpoint')
@@ -174,9 +178,11 @@ class TaskRegistry():
         runner_class = runner_registry.get_runner_class(train_cfg.runner_class_name)
         runner = runner_class(env, train_cfg_dict, log_dir, device=sim_device)
         if state_path:
+            restart = getattr(args, 'restart_disturbance_progress', None)
             runner.load(state_path, operation=args.load_operation,
                 learning_rate=args.finetune_learning_rate, allow_legacy=args.allow_legacy_checkpoint,
-                target_stage=args.target_stage, stage_local_initial=args.stage_local_initial)
+                target_stage=args.target_stage, stage_local_initial=args.stage_local_initial,
+                **({'restart_disturbance_progress': restart} if restart is not None else {}))
         #save resume path before creating a new log_dir
         resume = train_cfg.runner.resume
         if resume:

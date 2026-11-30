@@ -965,7 +965,8 @@ class OnPolicyRunnerPACT:
                        f"""{'Iteration time:':>{pad}} {iteration_time:.2f}s\n"""
                        f"""{'Total time:':>{pad}} {self.tot_time:.2f}s\n"""
                        f"""{'ETA:':>{pad}} {self.tot_time / (locs['it'] + 1) * (
-                               locs['num_learning_iterations'] - locs['it']):.1f}s\n""")
+                               max(0, locs.get('tot_iter', self.current_learning_iteration +
+                                   locs['num_learning_iterations']) - locs['it'] - 1)):.1f}s\n""")
         if self.console_iteration:
             print(log_string)
 
@@ -1010,12 +1011,13 @@ class OnPolicyRunnerPACT:
             torch.save(checkpoint, path)
 
     def load(self, path, load_optimizer=True, *, operation=None, learning_rate=None,
-             allow_legacy=False, target_stage=None, stage_local_initial=0.):
+             allow_legacy=False, target_stage=None, stage_local_initial=0., restart_disturbance_progress=None):
         if self.is_hard_pact:
             from rsl_rl.utils.hard_pact_checkpoint import load
             return load(self, path, operation=operation or ('resume' if load_optimizer else 'weights_only'),
                 learning_rate=learning_rate, allow_legacy=allow_legacy,
-                target_stage=target_stage, stage_local_initial=stage_local_initial)
+                target_stage=target_stage, stage_local_initial=stage_local_initial,
+                restart_disturbance_progress=restart_disturbance_progress)
         self._checkpoint_provenance = os.path.abspath(path)
         loaded_dict = torch.load(path)
         # Load actor/critic model(s)
