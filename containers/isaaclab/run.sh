@@ -46,6 +46,7 @@ if [[ "$mode" == script ]]; then
 else
     case "$task" in go2_beyond_robustness_isaaclab) simulator=isaaclab; entry=train_beyond_robustness.py ;;
         go2_mule_isaaclab) simulator=isaaclab; entry=train_mule.py ;;
+        go2_hardpact_finetune) simulator=isaaclab; entry=train_hardpact_finetune.py ;;
         go2_hard_pact*_isaaclab) simulator=isaaclab; entry=train_hard_pact.py ;;
         *) echo "Unsupported task: $task" >&2; exit 2;; esac
 fi
@@ -131,5 +132,6 @@ limits=()
 [[ "$mode" != smoke ]] || limits=(--num_envs=2 --max_iterations=1)
 if [[ "$mode" == smoke && "$task" == go2_beyond_robustness_isaaclab ]]; then limits=(--smoke --num-envs=2 --max-iterations=2); fi
 if [[ "$mode" == smoke && "$task" == go2_mule_isaaclab ]]; then limits=(--smoke --num-envs=2); fi
+if [[ "$mode" == smoke && "$task" == go2_hardpact_finetune ]]; then limits=(--liquid-smoke); fi
 exec apptainer "${options[@]}" "$IMAGE" /opt/env/bin/python -u "$entry" \
     --task="$task" --gpu=cuda:0 --headless "${limits[@]}" "$@"

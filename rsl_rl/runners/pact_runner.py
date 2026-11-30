@@ -326,6 +326,9 @@ class OnPolicyRunnerPACT:
             if self.is_hard_pact: self._checkpoint_update_in_progress = True
             qp_profile = None
             if self.is_hard_pact:
+                if hasattr(self.env, "begin_finetune_iteration"):
+                    for key, value in self.env.begin_finetune_iteration(it).items():
+                        if self.writer is not None: self.writer.add_scalar(key, value, it)
                 self.env._terrain_curriculum_iteration = it
                 self._set_hard_pact_qp_iteration(it)
                 self.env.begin_command_curriculum_iteration()

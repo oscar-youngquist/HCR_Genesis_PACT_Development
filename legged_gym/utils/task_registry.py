@@ -145,7 +145,7 @@ class TaskRegistry():
                 or getattr(args,'target_stage',None) or getattr(args,'finetune_learning_rate',None) is not None):
             raise ValueError('Explicit load operations and overrides require --state-checkpoint')
         state_options = state_path or getattr(args, 'additional_iterations', None) is not None
-        if state_options and not (name or '').startswith('go2_hard_pact'):
+        if state_options and not (name or '').startswith(('go2_hard_pact', 'go2_hardpact_finetune')):
             raise ValueError('Complete-state arguments require a HardPACT task (BR uses its dedicated entrypoint)')
         if state_path:
             if args.resume: raise ValueError('Choose --state-checkpoint or legacy --resume, not both')
@@ -195,7 +195,7 @@ class TaskRegistry():
                 # load previously trained model
                 resume_path = get_load_path(log_root, load_run=train_cfg.runner.load_run, checkpoint=train_cfg.runner.checkpoint)
                 print(f"Loading model from: {resume_path}")
-                if (name or '').startswith('go2_hard_pact'):
+                if (name or '').startswith(('go2_hard_pact', 'go2_hardpact_finetune')):
                     runner.load(resume_path, allow_legacy=getattr(args,'allow_legacy_checkpoint',False))
                 else:
                     runner.load(resume_path)

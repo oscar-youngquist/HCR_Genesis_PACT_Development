@@ -212,3 +212,8 @@ if SIMULATOR == 'isaaclab':
     from legged_gym.envs.go2.go2_mule.go2_mule_isaaclab import IsaacLabMULEEnv
     from rsl_rl.runners.mule_runner import MULERunner
     task_registry.register_resolved('go2_mule_isaaclab',resolve_go2_mule,IsaacLabMULEEnv,MULERunner)
+
+if SIMULATOR == "isaaclab":
+    from legged_gym.envs.go2.go2_hardpact_finetune.go2_hardpact_finetune import Go2HardPACTFinetune
+    from legged_gym.envs.go2.go2_hardpact_finetune.go2_hardpact_finetune_config import GO2HardPACTFinetuneCfg, GO2HardPACTFinetuneCfgPPO
+    task_registry.register("go2_hardpact_finetune", Go2HardPACTFinetune, GO2HardPACTFinetuneCfg(), GO2HardPACTFinetuneCfgPPO())

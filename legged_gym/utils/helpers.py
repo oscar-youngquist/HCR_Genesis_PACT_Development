@@ -178,7 +178,7 @@ def save_hard_pact_resolved_config(
     that contributed values, and the canonical immutable ablation feature
     selection.  Legacy task logging remains untouched.
     """
-    if log_dir is None or not str(task_name).startswith("go2_hard_pact"):
+    if log_dir is None or not str(task_name).startswith(("go2_hard_pact", "go2_hardpact_finetune")):
         return None
     from rsl_rl.hard_pact_ablations import resolve_hard_pact_features
 
@@ -454,7 +454,7 @@ def get_args():
     # Keep omission distinguishable for HardPACT: a parser default must not
     # replace the configured weight or switch its PCGrad projection mode.
     # Other tasks retain their historical numeric CLI default unchanged.
-    if args.pinn_loss_weight is None and not args.task.startswith('go2_hard_pact'):
+    if args.pinn_loss_weight is None and not args.task.startswith(('go2_hard_pact', 'go2_hardpact_finetune')):
         args.pinn_loss_weight = 0.01
     return configure_runtime_device(args)
 

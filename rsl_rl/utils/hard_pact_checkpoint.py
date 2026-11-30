@@ -126,10 +126,13 @@ def load(runner, path, *, operation='resume', learning_rate=None, allow_legacy=F
     runner.alg.storage.clear()
     # clear() normally RETAINS action-delay boundary frames for the next
     # rollout. A fresh episode must explicitly discard those frames as well.
-    for name, value in vars(runner.alg.storage).items():
-        if torch.is_tensor(value): value.zero_()
-        elif name == 'hard_pact_fields' and isinstance(value, dict):
-            for tensor in value.values(): tensor.zero_()
+    # Some rollout fields are lazily allocated inside inference-mode collection.
+    # Clearing those buffers also supports reloading a live runner after a stage.
+    with torch.inference_mode():
+        for name, value in vars(runner.alg.storage).items():
+            if torch.is_tensor(value): value.zero_()
+            elif name == 'hard_pact_fields' and isinstance(value, dict):
+                for tensor in value.values(): tensor.zero_()
     for opt in tc.optimizers(runner).values(): opt.zero_grad(set_to_none=True)
     if hasattr(runner.alg, 'transition'): runner.alg.transition.clear()
     if hasattr(runner.alg, '_clear_rollout_mechanics_cache'): runner.alg._clear_rollout_mechanics_cache()
