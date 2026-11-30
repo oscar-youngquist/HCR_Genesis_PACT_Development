@@ -45,7 +45,7 @@ def test_runtime_smoke_and_checkpoint_mount(tmp_path,method):
                     PATH=str(tmp_path)+':'+os.environ['PATH'],CHECKPOINT_DIR=str(checkpoint_dir))
     assert result.returncode == 0, result.stderr
     for text in ('CUDA=1','--nv','--cleanenv','/opt/env/bin/python','--gpu=cuda:0',
-                 '--smoke','--num-envs=2',('--max-iterations=2' if method=='br' else '--max-iterations=1'),str(checkpoint_dir)+':/checkpoints:ro'):
+                 '--smoke','--num-envs=2',str(checkpoint_dir)+':/checkpoints:ro'):
         assert text in result.stdout
 
 

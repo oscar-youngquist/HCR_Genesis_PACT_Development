@@ -49,6 +49,8 @@ class MULERunner:
         random.seed(config.seed); np.random.seed(config.seed); torch.manual_seed(config.seed)
         self.alg = PPOMULE(ActorCriticMULE(config), config, self.device)
         self.history = MULEHistory(config.schema, config.num_envs, self.device)
+        self._curriculum_tracking_sum=0.; self._curriculum_tracking_count=0
+        self._curriculum_failures=0.; self._curriculum_exposure=0.; self._curriculum_complete=True
         self.standing_position = torch.tensor(env.cfg.standing_position, device=self.device)
         self.current = None
         self.interactions, self.control_steps = 0, 0
@@ -155,6 +157,21 @@ class MULERunner:
             next_timestamp=torch.full_like(o.episode_id, next_o.timestamp),
             executed_target=ex.position_target, applied_torque=ex.applied_torque_nm,
             executed_source_id=ex.source_transition_id)
+        tracking=step.curriculum_tracking
+        self._curriculum_exposure+=n*self.config.control_dt
+        non_failure=step.non_failure_resets
+        if non_failure is None: non_failure=torch.zeros_like(step.terminated)
+        if non_failure.shape!=step.terminated.shape or non_failure.dtype!=torch.bool:
+            raise ValueError('Invalid non-failure reset mask')
+        self._curriculum_failures+=int((step.terminated & ~non_failure).sum())
+        if tracking is None:
+            self._curriculum_complete=False
+        else:
+            if tracking.shape!=(n,) or tracking.device!=self.device: raise ValueError('Invalid raw tracking evidence')
+            valid=torch.isfinite(tracking)
+            self._curriculum_complete &= bool(valid.all())
+            self._curriculum_tracking_sum+=float(tracking[valid].sum())
+            self._curriculum_tracking_count+=int(valid.sum())
         self.current = next_o
         self.interactions += n; self.control_steps += 1
         self.episode_returns += rewards; self.episode_lengths += 1
@@ -173,12 +190,17 @@ class MULERunner:
     def collect_rollout(self):
         self.alg.require_boundary()
         self.episode_diagnostics.begin_iteration()
+        self._curriculum_tracking_sum=0.; self._curriculum_tracking_count=0
+        self._curriculum_failures=0.; self._curriculum_exposure=0.; self._curriculum_complete=True
         if self.phase_transition_hook is not None:
             phase = self.phase_transition_hook(self.alg.iteration, self.env)
             if phase == 'joint_adaptation': self.transition_to_joint_adaptation()
             elif phase not in (None, self.alg.model.phase): raise ValueError('Phase hook cannot reverse optimization')
-        elif hasattr(self.env,'requested_optimization_phase'):
-            if self.env.requested_optimization_phase()=='joint_adaptation': self.transition_to_joint_adaptation()
+        shared=getattr(self.env,'shared',None)
+        automatic=self.phase_transition_hook is None and (shared is None or shared.mule.auto_joint_adaptation)
+        self.alg.begin_iteration(automatic=automatic)
+        if hasattr(self.env,'set_adaptive_introduction'):
+            self.env.set_adaptive_introduction(self.alg.introduction.state_dict())
         if hasattr(self.env, 'begin_iteration'): self.env.begin_iteration(self.alg.iteration)
         if self.current is not None:
             refreshed = self.env.observe().snapshot()
@@ -207,6 +229,9 @@ class MULERunner:
         count=sum(p['valid_count'] for p in performance)
         evidence = ({**{k:sum(p[k]*p['valid_count'] for p in performance)/count for k in keys},'valid_count':count}
                     if count>0 else None)
+        evidence=dict(evidence or {},tracking_sum=self._curriculum_tracking_sum,
+            tracking_count=self._curriculum_tracking_count,failures=self._curriculum_failures,
+            exposure=self._curriculum_exposure,evidence_complete=self._curriculum_complete)
         return metrics, evidence
 
     @property
@@ -225,6 +250,8 @@ class MULERunner:
             losses = self.alg.update()
             updated = time.perf_counter()
             self.alg.update_entropy(performance)
+            if hasattr(self.env,'set_adaptive_introduction'):
+                self.env.set_adaptive_introduction(self.alg.introduction.state_dict())
             if hasattr(self.env, 'end_iteration'): self.env.end_iteration(self.alg.iteration-1, performance)
             metrics = {f'loss/{k}': v for k, v in losses.items()}
             metrics.update({f'train/{k}': v for k, v in collection.items()})
@@ -246,9 +273,19 @@ class MULERunner:
             published.update({'Perf/total_time':self.total_time,'Perf/total_timesteps':self.interactions,
                 'Train/phase_joint_adaptation':int(self.alg.model.phase=='joint_adaptation')})
             if hasattr(self.env,'iteration_metrics'): published.update(self.env.iteration_metrics())
+            published.update({'MULE/adaptive_alpha':losses['adaptive_alpha'],
+                'MULE/adaptive_raw_std':losses['adaptive_raw_std'],
+                'MULE/adaptive_effective_std':losses['adaptive_effective_std'],
+                'MULE/adaptive_correction_rms':losses['adaptive_correction_rms'],
+                'MULE/ramp_progress':self.alg.introduction.progress})
             self.last_logged_metrics=published
             if self.writer is not None:
                 for key, value in published.items(): self.writer.add_scalar(key, value, self.alg.iteration-1)
+                if hasattr(self.writer,'add_text'):
+                    gate=getattr(getattr(self.env,'domain_rand_curriculum',None),'sequence',None)
+                    if gate is not None:
+                        reason=gate.hold_reason if self.alg.introduction.complete else 'nominal_warmup' if self.alg.introduction.start_iteration is None else 'adaptive_ramp'
+                        self.writer.add_text('Curriculum/disturbance_hold_reason',reason,self.alg.iteration-1)
                 self.writer.flush()
             if self.console:
                 print(format_training_summary('MULE',self.alg.iteration,self.alg.model.phase,published,self.config.max_iterations),flush=True)
@@ -274,7 +311,7 @@ class MULERunner:
         # One tensor payload, two public views for legacy algorithm tooling.
         state['models']['model']=algorithm['model']; state['optimizers']=algorithm['optimizers']
         state['extra']['schedulers']=algorithm['schedulers']
-        data=dict(version=2, device=str(self.device), algorithm=algorithm, environment_contract=asdict(self.env.cfg),
+        data=dict(version=3, device=str(self.device), algorithm=algorithm, environment_contract=asdict(self.env.cfg),
             physical_contract=self.env.physical_contract() if hasattr(self.env,'physical_contract') else None,
             training_cuda_index=(self.device.index if self.device.index is not None else torch.cuda.current_device()) if self.device.type=='cuda' else None,
             environment_state=self.env.state_dict() if exact else None, exact_environment=exact,
@@ -314,7 +351,8 @@ class MULERunner:
             if data.get('physical_contract')!=physical: raise ValueError('Incompatible MULE physical contract')
         if checkpoint.KEY in data:
             saved=data[checkpoint.KEY]
-            if saved['next_iteration']!=data['algorithm']['iteration'] or saved['phase']!=data['algorithm']['phase']:
+            if (saved['next_iteration']!=data['algorithm']['iteration'] or saved['phase']!=data['algorithm']['phase']
+                    or saved.get('extra',{}).get('introduction')!=data['algorithm'].get('introduction')):
                 raise ValueError('Inconsistent checkpoint iteration/phase')
             state=checkpoint.validate(self,data,operation,learning_rate=learning_rate)
         elif not allow_legacy:
@@ -325,9 +363,10 @@ class MULERunner:
         if operation in ('weights_only','stage_transfer'):
             if resume_mode!='fresh': raise ValueError('Transfer/weights-only require fresh physics')
             if operation=='weights_only':
-                phase=self.alg.model.phase
+                phase=self.alg.model.phase; alpha=self.alg.model.adaptive_alpha
                 self.alg.model.load_state_dict(state['models']['model'],strict=True)
                 self.alg.model.set_phase(phase)
+                self.alg.model.adaptive_alpha=alpha
             else:
                 if not target_stage: raise ValueError('Stage transfer requires explicit target_stage')
                 checkpoint.restore_learning(self,state,learning_rate=learning_rate)
@@ -339,7 +378,7 @@ class MULERunner:
             if transition_phase: self.transition_to_joint_adaptation()
             self._checkpoint_source=str(Path(path).resolve())
             return checkpoint.archive_report(self,path,state,operation,learning_rate)
-        if data.get('version') not in (1,2) or data.get('environment_contract') != asdict(self.env.cfg):
+        if data.get('version') != 3 or data.get('environment_contract') != asdict(self.env.cfg):
             raise ValueError('Incompatible MULE runner/environment contract')
         physical=self.env.physical_contract() if hasattr(self.env,'physical_contract') else None
         if data.get('physical_contract')!=physical: raise ValueError('Incompatible MULE physical contract')
@@ -367,6 +406,9 @@ class MULERunner:
             if not all(hasattr(self.env, k) for k in ('validate_curriculum_state_dict', 'load_curriculum_state_dict')):
                 raise ValueError('Adapter cannot validate/restore curriculum state')
             self.env.validate_curriculum_state_dict(data['curriculum'])
+            if (hasattr(self.env,'set_adaptive_introduction')
+                    and data['curriculum'].get('introduction')!=data['algorithm']['introduction']):
+                raise ValueError('Conflicting environment/algorithm introduction state')
         # Validate RNG states on private generators, before any live mutation.
         random.Random().setstate(data['python_rng'])
         np.random.RandomState().set_state(data['numpy_rng'])

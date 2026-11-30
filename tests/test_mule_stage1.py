@@ -20,7 +20,7 @@ def seed_threads():
 
 
 def setup(phase='joint_adaptation'):
-    c=Config(schema=MULESchema(history_length=3), optimization_phase=phase)
+    c=Config(schema=MULESchema(history_length=3), optimization_phase=phase, adaptive_ramp_iterations=0)
     m=Model(c)
     obs=torch.randn(4,45); h=torch.randn(4,c.schema.history_dim)
     ah=torch.randn(4,c.schema.adaptive_history_dim); privileged=torch.randn(4,c.schema.critic_dim)

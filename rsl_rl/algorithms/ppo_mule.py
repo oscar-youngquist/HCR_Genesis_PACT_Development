@@ -4,6 +4,7 @@ import math
 import torch
 from legged_gym.envs.go2.go2_mule.mule_schema import MULEAuxiliaryBatch
 from rsl_rl.modules.actor_critic_mule import RolloutContext
+from rsl_rl.modules.mule_introduction import AdaptiveIntroduction
 from rsl_rl.storage.rollout_storage_mule import RolloutStorageMULE
 from rsl_rl.utils.adaptive_entropy import performance_gap_entropy
 
@@ -20,22 +21,32 @@ class PPOMULE:
         self.storage = RolloutStorageMULE(config, device)
         self.pending = None
         self.iteration = 0
+        self.introduction=AdaptiveIntroduction(config)
+        self.begin_iteration(automatic=False)
 
     @property
     def active_owners(self):
-        return ('nominal', 'adaptive') if self.model.phase == 'joint_adaptation' else ('nominal',)
+        return ('nominal', 'adaptive') if self.model.phase == 'joint_adaptation' and self.model.adaptive_alpha>0 else ('nominal',)
 
     def require_boundary(self):
         if self.pending is not None or self.storage.step:
             raise RuntimeError('Operation requires a completed update; pending/unconsumed rollout exists')
 
+    def begin_iteration(self,automatic=True):
+        self.require_boundary()
+        phase=self.introduction.prepare(self.iteration,self.model.phase,automatic)
+        self.model.set_phase(phase)
+        self.model.adaptive_alpha=self.introduction.alpha
+
     def transition_to_joint_adaptation(self):
         self.require_boundary()
-        self.model.set_phase('joint_adaptation')  # Idempotent, no copy/reinitialization.
+        self.introduction.start(self.iteration)
+        self.begin_iteration(automatic=False)  # No copies or reinitialization.
 
     @torch.no_grad()
     def act(self, observation, history, adaptive_history, standing_position):
         if self.pending is not None or self.storage.full: raise RuntimeError('Consume transition/update first')
+        if self.introduction.applied_iteration!=self.iteration: self.begin_iteration(automatic=False)
         o = observation
         sample = self.model.sample_actions(o.actor, history, adaptive_history)
         dist = self.model.distributions(o.actor, adaptive_history, sample.context)
@@ -44,6 +55,7 @@ class PPOMULE:
         row = dict(observations=o.actor, critic=o.critic, history=history, adaptive_history=adaptive_history,
             context_velocity=sample.context.velocity_b, context_latent=sample.context.latent,
             nominal_raw=sample.nominal_raw, adaptive_raw=sample.adaptive_raw,
+            adaptive_alpha=torch.full_like(sample.nominal_log_prob,sample.adaptive_alpha),
             nominal_mean=dist.nominal.mean, nominal_std=dist.nominal.stddev,
             adaptive_mean=zeros if dist.adaptive is None else dist.adaptive.mean,
             adaptive_std=zeros if dist.adaptive is None else dist.adaptive.stddev,
@@ -59,6 +71,7 @@ class PPOMULE:
         if self.pending is None: raise RuntimeError('No issued action')
         phase, row = self.pending
         if phase != self.model.phase: raise RuntimeError('Phase changed during collection')
+        if not row['adaptive_alpha'].eq(self.model.adaptive_alpha).all(): raise RuntimeError('Alpha changed during collection')
         if set(fields) & set(row): raise ValueError('Outcome cannot overwrite issued-action fields')
         self.storage.add(dict(row, **fields), phase)
         self.pending = None
@@ -71,6 +84,7 @@ class PPOMULE:
     def policy_objective(self, batch, owner):
         if owner not in self.active_owners or batch['phase'] != self.model.phase:
             raise RuntimeError('Inactive/mismatched PPO phase')
+        if not batch['adaptive_alpha'].eq(self.model.adaptive_alpha).all(): raise RuntimeError('Applied alpha differs during PPO replay')
         i = 0 if owner == 'nominal' else 1
         context = RolloutContext(batch['context_velocity'], batch['context_latent'])
         dist = getattr(self.model.distributions(batch['observations'], batch['adaptive_history'], context), owner)
@@ -148,25 +162,42 @@ class PPOMULE:
             aux_steps += 1; valid_count += losses.valid_count
             log('auxiliary', {k: getattr(losses, k) for k in ('total', 'velocity_mse', 'reconstruction_mse', 'latent_kl')}, losses.valid_count)
         result = {k: totals[k]/counts[k] for k in totals}
-        result.update(auxiliary_steps=aux_steps, auxiliary_valid_samples=valid_count)
+        alpha=self.model.adaptive_alpha
+        correction=self.storage.data['adaptive_raw']*self.storage.data['adaptive_alpha'][...,None]
+        result.update(auxiliary_steps=aux_steps, auxiliary_valid_samples=valid_count,
+            adaptive_alpha=alpha,adaptive_correction_rms=float(correction.square().mean().sqrt()),
+            adaptive_raw_std=float(self.model.adaptive_actor.std.clamp(self.model.adaptive_actor.std_lower,self.model.adaptive_actor.std_upper).mean()),
+            adaptive_effective_std=float(self.model.adaptive_actor.std.clamp(self.model.adaptive_actor.std_lower,self.model.adaptive_actor.std_upper).mean())*alpha)
         if not valid_count:
             result.update({f'auxiliary/{k}': 0. for k in ('total', 'velocity_mse', 'reconstruction_mse', 'latent_kl')})
         self.iteration += 1
+        self.introduction.finish(self.iteration)
         self.storage.clear()
         return result
 
     def state_dict(self):
         self.require_boundary()
-        return deepcopy(dict(version=1, model=self.model.state_dict(), config=self.config.resolved(),
+        return deepcopy(dict(version=2, introduction=self.introduction.state_dict(), model=self.model.state_dict(), config=self.config.resolved(),
             learning_contract=self.config.learning_contract(), optimizers={k: o.state_dict() for k, o in self.optimizers.items()},
             schedulers=self.schedulers, phase=self.model.phase, iteration=self.iteration))
 
     def validate_state_dict(self, state):
-        if state.get('version') != 1 or state.get('learning_contract') != self.config.learning_contract():
-            raise ValueError('Incompatible MULE learning contract (only budget/save/log overrides are supported)')
+        if state.get('version') != 2 or state.get('learning_contract') != self.config.learning_contract():
+            raise ValueError('Incompatible MULE learning contract: legacy abrupt-action checkpoints require explicit conversion; start fresh (only budget/save/log overrides supported)')
+        self.introduction.validate(state.get('introduction'))
+        if state['introduction']['alpha']!=state['model']['_extra_state'].get('adaptive_alpha'):
+            raise ValueError('Conflicting introduction/model alpha')
         self.model.validate_state_dict(state['model'])
         if state['phase'] != state['model']['_extra_state']['phase']: raise ValueError('Conflicting saved phases')
         if not isinstance(state['iteration'], int) or state['iteration'] < 0: raise ValueError('Invalid iteration')
+        intro=state['introduction'];start=intro['start_iteration'];iteration=state['iteration']
+        if intro['applied_iteration'] not in (iteration,iteration-1):
+            raise ValueError('Introduction clock differs from completed updates')
+        expected=0. if start is None else 1. if intro['duration']==0 else min(1.,max(0,iteration-start)/intro['duration'])
+        if intro['progress']!=expected or (start is not None and start>iteration):
+            raise ValueError('Introduction progress differs from completed updates')
+        if (start is None)!=(state['phase']=='nominal_only'):
+            raise ValueError('Introduction start differs from phase')
         if set(state['optimizers']) != set(self.optimizers) or set(state['schedulers']) != set(self.schedulers):
             raise ValueError('Missing optimizer/scheduler state')
         for owner, optimizer in self.optimizers.items():
@@ -193,3 +224,4 @@ class PPOMULE:
         for key, optimizer in self.optimizers.items(): optimizer.load_state_dict(state['optimizers'][key])
         self.schedulers = deepcopy(state['schedulers'])
         self.iteration = state['iteration']
+        self.introduction.load_state_dict(state['introduction'])

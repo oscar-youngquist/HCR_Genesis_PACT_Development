@@ -66,15 +66,24 @@ matching sphere inertia, and restarts the periodic timer. This is independent
 of persistent material/robot-property cadence. The initial fresh-resume reset
 alone retains explicitly saved masses/timers; the next episode resamples.
 
-Optimization defaults to ``nominal_only``. The existing
-``auto_joint_adaptation`` hook requests the forward phase transition at a
-completed-update boundary once rolling payload progress is positive. Both PPO
-owners then train, with no copying/reinitialization. Physical progression does
-not require this hook: ``--no-auto-joint-adaptation`` disables it independently.
-``--optimization-phase joint_adaptation`` selects a fresh optimization phase.
-``--payload-mode nominal`` creates no spheres and is a fixed scene choice, not
-the recommended initial stage of sequential rolling training. Keep the default
-``rolling`` scene to progress from inactive to active payloads without rebuilding.
+Optimization starts in ``nominal_only``. After the configured nominal warmup
+(default 6,000 completed updates), adaptation starts independently of payload
+progress. A cosine ramp introduces the entire adaptive sample over 2,000
+completed updates. At ramp onset, disturbance progress rises to 0.20 (without
+lowering a higher saved severity), then holds through the ramp, 1,000 settling
+updates and the separate disturbance warmup. Tracking AND survival gated
+progression then continues from that level. Payloads realize new bounds at
+eligible resets. --adaptive-blend-severity configures this fresh-run setting.
+The adaptive final mean layer starts at zero with independent std bounds
+(initial 0.10, minimum 0.02, maximum 0.30). Nominal settings are unchanged.
+``--no-auto-joint-adaptation`` keeps nominal diagnostics from automatically
+starting the ramp; disturbance progression then waits for explicit introduction.
+``--optimization-phase joint_adaptation`` starts the ramp immediately, without
+skipping it. See ``mule_adaptive_introduction.rst`` for schedules, gate units,
+checkpoint compatibility, validation and commands.
+
+``--payload-mode nominal`` creates no spheres and is a fixed scene choice.
+Keep the default ``rolling`` scene for reset-boundary payload activation.
 
 Fresh fixed-load experiments can explicitly use
 ``--no-follow-disturbance-curriculum --payload-severity 0.5``. Those options do
