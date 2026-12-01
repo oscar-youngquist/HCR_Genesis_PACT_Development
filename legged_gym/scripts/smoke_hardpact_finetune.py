@@ -8,7 +8,6 @@ import torch
 
 
 def configure(args,env,train,liquid):
-    if args.state_checkpoint:raise ValueError('Smoke constructs its own small test checkpoint; no user policy is altered')
     args.num_envs=2
     env.terrain.num_rows=env.terrain.num_cols=2;env.terrain.max_init_terrain_level=1
     train.runner.resume=False;train.policy.pretrained_path=None
@@ -21,8 +20,68 @@ def configure(args,env,train,liquid):
     liquid.mass_increment_kg=3.;liquid.mass_step_iterations=1
 
 
+def run_checkpoint(env,runner,state,source):
+    """Small-batch learning smoke, not a production full-state stage transfer."""
+    import hashlib
+    from rsl_rl.utils import training_checkpoint as tc
+    from rsl_rl.algorithms.hard_pact_qp_curriculum import QPCurriculum
+    assert tc.ownership(runner)==state['contract']['optimizer_ownership']
+    # Strict weights-only preflight already ran in the normal loader. Retain
+    # named optimizer state, but intentionally use fresh small-batch episodes.
+    tc.restore_learning(runner,state)
+    runner.qp_curriculum=QPCurriculum(runner.alg.qp_config,runner.alg.actor_physics_warmup_iterations)
+    runner.qp_curriculum.load_state_dict(state['qp_curriculum'])
+    env.liquid.origin_iteration=runner.current_learning_iteration
+    runner._set_hard_pact_qp_iteration(runner.current_learning_iteration)
+    for n,opt in tc.optimizers(runner).items():equal(opt.state_dict(),state['optimizers'][n])
+    report=dict(source=source,source_sha256=hashlib.sha256(Path(source).read_bytes()).hexdigest(),
+        source_iteration=runner.current_learning_iteration,num_envs=env.num_envs,
+        scope='test-only reduced batch/terrain/epochs; fresh physical and environment curriculum state; not exact stage-transfer validation',
+        optimizer_restored=True,losses=[])
+    peaks=torch.zeros(6,device=env.device);active=0;error=0.;applied=[]
+    original=env._apply_sustained_world_wrench
+    def audit(w):
+        applied.append(w.detach().clone());return original(w)
+    env._apply_sustained_world_wrench=audit
+    started=time.perf_counter();torch.cuda.reset_peak_memory_stats(env.device)
+    log=runner.log
+    def checked_log(values):
+        losses={k:float(v) for k,v in values.items() if 'loss' in k and isinstance(v,(int,float))}
+        assert all(torch.isfinite(torch.tensor(v)) for v in losses.values())
+        report['losses'].append(losses);log(values)
+    runner.log=checked_log
+    try:
+        with torch.inference_mode():
+            obs,hist,_,_=env.get_observations()
+            for _ in range(65):
+                applied.clear()
+                action=runner.alg.actor_critic.act_inference(obs,hist)
+                result=env.step(action)
+                obs,hist,_,_=env.get_observations()
+                actual=torch.stack(applied).mean(0)
+                label=env._pending_disturbance_transition['total_external_wrench_label_world']
+                error=max(error,(actual-label).abs().max().item())
+                peaks=torch.maximum(peaks,actual.abs().amax(0));active+=int(actual.abs().any())
+                assert torch.isfinite(obs).all()
+        assert active>0 and error<1e-5
+        env._apply_sustained_world_wrench=original
+        runner.learn(1,init_at_random_ep_len=False)
+        assert all(torch.isfinite(p).all() for m in tc.modules(runner).values() for p in m.parameters())
+        assert all(not p.requires_grad and p.grad is None for p in env.liquid.cache.model.parameters())
+        report.update(status='passed',active_control_steps=active,probe_control_steps=65,
+            applied_label_max_error=error,maximum_applied_components=peaks.tolist(),
+            next_iteration=runner.current_learning_iteration,frozen_tcn=True,
+            elapsed_seconds=time.perf_counter()-started,
+            peak_torch_allocated_bytes=torch.cuda.max_memory_allocated(env.device))
+        print('LIQUID_CHECKPOINT_SMOKE_PASS '+json.dumps(report),flush=True)
+    finally:
+        Path(runner.log_dir,'checkpoint_smoke.json').write_text(json.dumps(report,indent=2)+'\n')
+        if runner.writer:runner.writer.close()
+        env.simulator._app_launcher.app.close()
+
+
 def equal(a,b):
-    if torch.is_tensor(a):torch.testing.assert_close(a,b,rtol=0,atol=0)
+    if torch.is_tensor(a):torch.testing.assert_close(a,b.to(a.device),rtol=0,atol=0)
     elif isinstance(a,dict):
         assert a.keys()==b.keys()
         for k in a:equal(a[k],b[k])

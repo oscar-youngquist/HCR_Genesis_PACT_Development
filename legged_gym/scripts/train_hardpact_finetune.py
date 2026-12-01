@@ -39,7 +39,9 @@ def main():
         # still runs in hard_pact_checkpoint.load before any learning state moves.
         restore_configuration(env_cfg,state['resolved_config'])
         restore_configuration(train_cfg,state['resolved_training'])
-        if args.load_operation=='resume':config=LiquidConfig(**state['resolved_config']['liquid'])
+        if liquid_args.liquid_smoke:
+            args.load_operation='weights_only'
+        elif args.load_operation=='resume':config=LiquidConfig(**state['resolved_config']['liquid'])
         elif args.load_operation!='stage_transfer':raise ValueError('Use stage_transfer or resume to retain optimizer/progress')
     elif not liquid_args.liquid_smoke:
         raise ValueError('Finetuning requires --state-checkpoint (no implicit fresh policy training)')
@@ -52,7 +54,8 @@ def main():
     if liquid_args.liquid_smoke:
         from legged_gym.envs.go2.go2_hard_pact.ablation_configs import make_rss_hard_pact_configs
         Env, Train = make_rss_hard_pact_configs('coupled_ppo')
-        env_cfg, train_cfg = Env(), Train()
+        if not args.state_checkpoint:
+            env_cfg, train_cfg = Env(), Train()
         env_cfg.seed = train_cfg.seed = args.seed
         from smoke_hardpact_finetune import configure, run
         configure(args,env_cfg,train_cfg,config)
@@ -67,6 +70,9 @@ def main():
     runner,train_cfg=task_registry.make_alg_runner(env=env,name=args.task,args=args,train_cfg=train_cfg)
     save_hard_pact_resolved_config(runner.log_dir,args.task,env_cfg,train_cfg,effective_train_cfg=runner.train_cfg)
     if liquid_args.liquid_smoke:
+        if args.state_checkpoint:
+            from smoke_hardpact_finetune import run_checkpoint
+            run_checkpoint(env,runner,state,args.state_checkpoint);return
         run(env,runner,config);return
     remaining_updates=max(0,config.total_iterations-(runner.current_learning_iteration-env.liquid.origin_iteration))
     if args.additional_iterations is not None:remaining_updates=min(remaining_updates,args.additional_iterations)
