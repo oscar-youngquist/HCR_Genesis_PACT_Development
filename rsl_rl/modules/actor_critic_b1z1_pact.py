@@ -85,7 +85,7 @@ class FiLM(nn.Module):
     """Near-identity DreamFLEX-style modulation of the shared actor state."""
 
     def __init__(self, condition_dim: int, feature_dim: int, hidden_dim: int, activation: str, normalize_dim=None,
-                 base_error_soft_scale: float = 0.10, ee_error_soft_scale: float = 0.05):
+                 base_error_soft_scale: float = 0.10, ee_error_soft_scale: float = 0.05, profile_dim: int = 0):
         super().__init__()
         self.normalize_dim = normalize_dim
         if normalize_dim and normalize_dim % 2:
@@ -97,7 +97,8 @@ class FiLM(nn.Module):
             raise ValueError("FiLM soft scales must be finite and positive")
         # V02 normalizes base/EE errors independently and appends their two magnitudes.
         network_condition_dim = condition_dim + 2 * (condition_dim // normalize_dim) if normalize_dim else condition_dim
-        self.network = _mlp(network_condition_dim, [hidden_dim, hidden_dim], 2 * feature_dim, activation)
+        self.profile_dim = profile_dim
+        self.network = _mlp(network_condition_dim + profile_dim, [hidden_dim, hidden_dim], 2 * feature_dim, activation)
         if normalize_dim:
             # Normalize V02 hidden features, not the explicit direction/magnitude inputs.
             self.network.insert(1, nn.LayerNorm(hidden_dim))
@@ -114,8 +115,13 @@ class FiLM(nn.Module):
                                                    self.ee_error_soft_scale, self.normalize_dim)
         return condition
 
-    def forward(self, features: torch.Tensor, condition: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def forward(self, features: torch.Tensor, condition: torch.Tensor, profile=None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         condition = self.prepare_condition(condition)
+        if self.profile_dim:
+            if profile is None or profile.shape != (len(condition), self.profile_dim):
+                raise ValueError("Profile-conditioned FiLM requires the current 12 coefficients")
+            # Current deployable profile, after tracking preprocessing, not a new history.
+            condition = torch.cat((condition, profile.detach()), dim=-1)
         gamma, beta = self.network(condition).chunk(2, dim=-1)
         # gamma=0 and beta=0 are exactly the identity feature transform.
         identity_deviation = gamma.square().mean(dim=-1) + beta.square().mean(dim=-1)
@@ -166,6 +172,7 @@ class ActorCriticB1Z1PACT(nn.Module):
         film_history_steps: int = 5,
         film_base_error_soft_scale: float = 0.10,
         film_ee_error_soft_scale: float = 0.05,
+        film_profile_conditioning: bool = False,
     ):
         super().__init__()
         self.num_actions = num_actions
@@ -176,6 +183,9 @@ class ActorCriticB1Z1PACT(nn.Module):
             raise ValueError("concat_conditioning_version must be 2 (matched history) or explicit legacy 1")
         self.concat_conditioning_version = concat_conditioning_version
         self.film_v02_enabled = bool(film_v02_enabled and conditioning_mode == "film")
+        self.film_profile_conditioning = bool(film_profile_conditioning)
+        if self.film_profile_conditioning and (not self.film_v02_enabled or num_actor_obs != 93):
+            raise ValueError("Profile FiLM requires the V02 93-D differential-compliance observation contract")
         if film_history_steps < 1 or int(film_history_steps) != film_history_steps:
             raise ValueError("film_history_steps must be a positive integer")
         self.film_history_steps = int(film_history_steps)
@@ -213,7 +223,8 @@ class ActorCriticB1Z1PACT(nn.Module):
         self.film = FiLM(self.film_history_dim or condition_dim,
                          latent_dim if self.film_v02_enabled else actor_layers[-1],
                          film_hidden_dim, activation, condition_dim if self.film_v02_enabled else None,
-                         film_base_error_soft_scale, film_ee_error_soft_scale) if conditioning_mode == "film" else None
+                         film_base_error_soft_scale, film_ee_error_soft_scale,
+                         12 if self.film_profile_conditioning else 0) if conditioning_mode == "film" else None
 
         self.position_head = nn.Linear(actor_layers[-1], num_actions)
         self.torque_head = nn.Linear(actor_layers[-1], num_actions) if action_mode == "coupled" else None
@@ -319,7 +330,8 @@ class ActorCriticB1Z1PACT(nn.Module):
         if self.film_v02_enabled:
             # Only the policy sees modulated z; never mutate decoder/auxiliary context.
             history = actor_context["film_tracking_history"].detach()
-            z, magnitude, identity_deviation = self.film(actor_context["z"], history)
+            z, magnitude, identity_deviation = self.film(actor_context["z"], history,
+                obs[:, -18:-6] if self.film_profile_conditioning else None)
             actor_input, _ = self._actor_inputs(obs, {**actor_context, "z": z}, film_context)
         if self.conditioning_mode == "concat":
             if self.concat_conditioning_version == 2:

@@ -66,6 +66,7 @@ class B1Z1PACTRunner:
             film_history_steps=policy_cfg.get("film_history_steps", 5),
             film_base_error_soft_scale=policy_cfg.get("film_base_error_soft_scale", 0.10),
             film_ee_error_soft_scale=policy_cfg.get("film_ee_error_soft_scale", 0.05),
+            film_profile_conditioning=policy_cfg.get("film_profile_conditioning", False),
         ).to(device)
 
         self.privileged_decoder = B1Z1PACTDecoder(
@@ -446,6 +447,8 @@ class B1Z1PACTRunner:
             )
             self._update_in_progress = False
             self.current_learning_iteration = iteration + 1
+            if hasattr(self, "on_update_complete"):
+                self.on_update_complete(self.current_learning_iteration)
             if self.log_dir and iteration % self.save_interval == 0:
                 # Store the next PPO iteration so resumed schedules continue
                 # from the first iteration that has not yet been completed.
