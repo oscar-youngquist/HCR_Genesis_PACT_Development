@@ -467,7 +467,7 @@ class GO2HardPACTCfg(LeggedRobotCfg):
     class commands(LeggedRobotCfg.commands):
         curriculum = True
         curriculum_threshold = 0.8  # raw linear-tracking mean, not weighted reward
-        curriculum_patience_iterations = 50  # consecutive PPO rollouts; 0 = legacy reset-based updates
+        curriculum_patience_iterations = 2  # consecutive PPO rollouts; 0 = legacy reset-based updates
         max_curriculum = 1.2
         max_curriculum_lin_vel_x = 1.00    # Symmetric curriculum cap [m/s]; None uses max_curriculum.
         max_curriculum_lin_vel_y = 1.00    # Symmetric curriculum cap [m/s].

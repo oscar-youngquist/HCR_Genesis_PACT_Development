@@ -1,14 +1,27 @@
-"""Owned-gradient and storage regression checks for the coupled PPO ablation."""
+"""Owned-gradient/storage parity for the position-only and coupled RSS baselines."""
 from unittest.mock import patch
 
+import pytest
 import torch
 
-from test_hard_pact_auxiliary import make_algorithm, make_batch
+from test_hard_pact_auxiliary import make_algorithm, make_batch, make_modules
 from rsl_rl.hard_pact_ablations import resolve_hard_pact_features
 
 
-def test_single_loss_owned_gradient_parity():
-    algorithm = make_algorithm(ablation_variant="rss_coupled_ppo")
+@pytest.fixture(params=("pos_ppo", "coupled_ppo"))
+def variant(request):
+    return request.param
+
+
+def baseline_algorithm(variant, **kwargs):
+    feature = "rss_" + variant
+    with patch("test_hard_pact_auxiliary.make_modules",
+               side_effect=lambda: make_modules(ablation_features=feature)):
+        return make_algorithm(ablation_variant=feature, **kwargs)
+
+
+def test_single_loss_owned_gradient_parity(variant):
+    algorithm = baseline_algorithm(variant)
     parameters = algorithm.auxiliary_encoder_parameters
     with algorithm._frozen_auxiliary_decoders():
         torch.manual_seed(31)
@@ -23,8 +36,8 @@ def test_single_loss_owned_gradient_parity():
             torch.testing.assert_close(parameter.grad, gradient)
 
 
-def test_ppo_features_preserve_noise_and_owned_gradients():
-    algorithm = make_algorithm(ablation_variant="rss_coupled_ppo")
+def test_ppo_features_preserve_noise_and_owned_gradients(variant):
+    algorithm = baseline_algorithm(variant)
     actor = algorithm.actor_critic
     observation = torch.randn(5, 57)
     history = torch.randn(5, 1140)
@@ -50,9 +63,11 @@ def test_ppo_features_preserve_noise_and_owned_gradients():
             torch.testing.assert_close(first, second)
 
 
-def test_compact_storage():
-    algorithm = make_algorithm(ablation_variant="rss_coupled_ppo")
-    algorithm.init_storage(4, 2, [57], [95], [133], [1140], [24], [11], [12], [18])
+def test_compact_storage(variant):
+    algorithm = baseline_algorithm(variant)
+    width = 12 if variant == "pos_ppo" else 24
+    assert algorithm.actor_critic.num_policy_actions == width
+    algorithm.init_storage(4, 2, [57], [95], [133], [1140], [width], [11], [12], [18])
     storage = algorithm.storage
     for name in ("prev_obs", "prev_obs_hist", "pprev_obs", "pprev_obs_hist",
                  "wb_contact_forces", "wb_mass_mats", "wb_bias_vecs",
@@ -66,10 +81,12 @@ def test_compact_storage():
     assert not algorithm.compact_coupled_ppo
 
 
-def test_complete_update_skips_replay_and_steps_all_owners():
-    algorithm = make_algorithm(ablation_variant="rss_coupled_ppo",
+def test_complete_update_skips_replay_and_steps_all_owners(variant):
+    algorithm = baseline_algorithm(variant,
                                num_learning_epochs=1, num_mini_batches=1)
-    algorithm.init_storage(4, 2, [57], [95], [133], [1140], [24], [11], [12], [18])
+    width = 12 if variant == "pos_ppo" else 24
+    assert algorithm.actor_critic.num_policy_actions == width
+    algorithm.init_storage(4, 2, [57], [95], [133], [1140], [width], [11], [12], [18])
     storage = algorithm.storage
     storage.sigma.fill_(1)
     storage.advantages.normal_()
@@ -89,21 +106,22 @@ def test_complete_update_skips_replay_and_steps_all_owners():
         assert all(state["step"] == 1 for state in optimizer.state.values())
 
 
-def test_configuration_preserves_training_flags_and_overrides():
+def test_configuration_preserves_training_flags_and_overrides(variant):
     from legged_gym.envs.go2.go2_hard_pact.ablation_configs import make_rss_hard_pact_configs
     from legged_gym.envs.go2.go2_hard_pact.go2_hard_pact_config import GO2HardPACTCfg, GO2HardPACTCfgPPO
-    env, config = make_rss_hard_pact_configs("coupled_ppo")
+    env, config = make_rss_hard_pact_configs(variant)
     assert env.env.num_envs == GO2HardPACTCfg.env.num_envs == 4096
     assert config.runner.num_steps_per_env == GO2HardPACTCfgPPO.runner.num_steps_per_env
     assert config.algorithm.num_mini_batches == GO2HardPACTCfgPPO.algorithm.num_mini_batches
+    assert not env.store_legacy_history
     assert not config.algorithm.pcgrad_diagnostics_enabled
     assert not config.algorithm.ppo_latent_diagnostics_enabled
-    algorithm = make_algorithm(ablation_variant="rss_coupled_ppo",
+    algorithm = baseline_algorithm(variant,
                                pcgrad_diagnostics_enabled=True,
                                ppo_latent_diagnostics_enabled=True)
     assert algorithm.pcgrad_diagnostics_enabled
     assert algorithm.ppo_latent_diagnostics_enabled
-    assert algorithm.hard_pact_features.action_mode == "coupled"
+    assert algorithm.hard_pact_features.action_mode == ("position" if variant == "pos_ppo" else "coupled")
     for name in ("privileged_loss_weight", "explicit_loss_weight", "grf_loss_weight",
                  "active_wrench_loss_weight", "neutral_wrench_loss_weight"):
         assert getattr(algorithm, name) > 0

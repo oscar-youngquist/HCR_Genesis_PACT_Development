@@ -756,8 +756,13 @@ class PPO_HardPACT:
         
     @property
     def compact_coupled_ppo(self):
+        """Compact path shared by unguided position-only and coupled RSS PPO.
+
+        Keep the existing flag name for callers; neither baseline needs an
+        action/physics replay graph or encoder gradients from the PPO loss.
+        """
         return (
-            self.hard_pact_features.variant_id == "rss_coupled_ppo"
+            self.hard_pact_features.variant_id in ("rss_pos_ppo", "rss_coupled_ppo")
             and not self.hard_pact_features.needs_bard
             and not self.hard_pact_features.soft_constraint_penalty
             and self.actor_regularizers.lambda_fk == 0
