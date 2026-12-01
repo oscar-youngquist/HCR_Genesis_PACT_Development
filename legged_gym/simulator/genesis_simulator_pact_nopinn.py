@@ -942,6 +942,7 @@ class GenesisSimulator_PACT_NoPINN(Simulator):
                 batch_links_info=self._batch_dofs_links_info,
             ),
             show_viewer=not self._headless,
+            **getattr(self, "_payload_scene_options", lambda: {})(),
         )
 
         # add camera if needed
@@ -958,7 +959,7 @@ class GenesisSimulator_PACT_NoPINN(Simulator):
                     fixed=True)
                 )
         elif mesh_type == 'heightfield':
-            self._terrain = Terrain(self._cfg.terrain)
+            self._terrain = getattr(self, '_prepared_terrain', None) or Terrain(self._cfg.terrain)
             self._create_heightfield()
         elif mesh_type == 'trimesh':
             raise NotImplementedError("Trimesh terrain is not validated yet in Genesis, please use heightfield for now.")
@@ -1010,6 +1011,9 @@ class GenesisSimulator_PACT_NoPINN(Simulator):
             self._setup_depth_camera()
         
         # build
+        add_payload = getattr(self, "_add_payload", None)
+        if add_payload is not None:
+            add_payload()
         self._scene.build(n_envs=self._num_envs)
 
         self._get_env_origins()

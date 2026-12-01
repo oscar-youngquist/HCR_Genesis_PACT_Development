@@ -878,3 +878,5 @@ class GO2HardPACTCfgPPO(LeggedRobotCfgPPO):
 #   --num_envs 10
 
 # ~/Research/Genesis_Development/HCR_Genesis_PACT_Development/logs/hardpact_iclr/go2_pact_rough/Oct07_10-22-08_hard_pact_full_isaaclab
+
+# conda activate genesis_hardpact_qp
