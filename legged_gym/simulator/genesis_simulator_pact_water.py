@@ -597,13 +597,13 @@ class GenesisSimulator_PACT_Water(Simulator):
                 ),
                 vis_options=gs.options.VisOptions(
                     rendered_envs_idx= self._cfg.viewer.rendered_envs_idx,
-                    # ambient_light=(0.2, 0.2, 0.2),
+                    ambient_light=getattr(self._cfg.viewer, 'capture_ambient_light', (0.1, 0.1, 0.1)),
                     # background_color=(0.93,0.92,0.87)
                     background_color=(0.0,0.0,0.0),
                     shadow=True,
                     lights=[
                         {"type": "directional", "dir": (1, 1, -1), "color": (1.0, 1.0, 1.0), "intensity": 5.0},
-                    ],
+                    ] + getattr(self._cfg.viewer, "capture_fill_lights", []),
                 ),
                 rigid_options=gs.options.RigidOptions(
                     dt=self.sim_dt,

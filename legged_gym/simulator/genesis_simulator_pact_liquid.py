@@ -57,7 +57,7 @@ class GenesisSimulator_PACT_Liquid(GenesisSimulator_PACT_NoPINN):
         return dict(sph_options=gs.options.SPHOptions(**options))
 
     def _setup_camera(self):
-        self._floating_camera = self._scene.add_camera(res=(1280,960),
+        self._floating_camera = self._scene.add_camera(res=getattr(self._cfg.viewer, 'capture_resolution', (1280,960)),
             pos=tuple(self._cfg.viewer.pos),lookat=tuple(self._cfg.viewer.lookat),
             fov=40,GUI=not self._headless)
 

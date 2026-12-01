@@ -91,6 +91,8 @@ are immutable on resume. No large campaign is required to inspect the plan.
 
 ## Visual preview
 
+For sequential Go2 source-footage capture, see [media capture](liquid_media.md).
+
 ```bash
 # Two Go2 environments, new random payload each launch, translucent walls.
 bash legged_gym/scripts/visualize_liquid_collection.sh

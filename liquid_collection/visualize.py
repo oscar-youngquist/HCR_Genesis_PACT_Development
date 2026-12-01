@@ -24,10 +24,15 @@ def parser():
     p.add_argument('--headless', action='store_true')
     p.add_argument('--frame', type=Path, help='Save the final camera view as PNG (also works headless)')
     p.add_argument('--dry-run', action='store_true', help='Print sampled configuration without initializing Genesis')
+    from .media import arguments
+    arguments(p)
     return p
 
 
 def main(args):
+    if args.capture:
+        from .media import capture
+        return capture(args)
     if not 1 <= args.num_envs <= 8:
         raise ValueError('Visualization supports 1–8 environments')
     if not 0 <= args.follow_env < args.num_envs:

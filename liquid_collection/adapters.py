@@ -134,6 +134,9 @@ class DACTAdapter(PolicyAdapter):
                 cfg.terrain.mesh_type = 'plane'
                 cfg.terrain.selected = False
                 cfg.terrain.measure_heights = False  # flat preview has no heightfield for foot queries
+        if visualization is not None and visualization.get('media'):
+            from .media import configure
+            configure(cfg, visualization)
         if cfg.terrain.selected:
             allowed = {'terrain_utils.'+name for name in (
                 'random_uniform_terrain', 'pyramid_sloped_terrain', 'pyramid_stairs_terrain',
