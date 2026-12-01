@@ -21,6 +21,12 @@ def main():
     plt.rcParams.update({'font.family':'serif','font.serif':['Times New Roman','DejaVu Serif'],
         'font.size':9,'axes.titlesize':10,'axes.labelsize':9,'legend.fontsize':8,'pdf.fonttype':42})
     meta=json.loads((root/'metadata.json').read_text());c=meta['evaluation_config'];dt=meta['control_dt']
+    if meta.get('targeted'):
+        spec=importlib.util.spec_from_file_location('targeted_plots',ROOT/'legged_gym/utils/pilot_targeted_eval.py')
+        targeted=importlib.util.module_from_spec(spec);spec.loader.exec_module(targeted)
+        print(json.dumps(targeted.validate_recordings(root),indent=2))
+        targeted.plot(root)
+        return
     episodes=[e for e in json.loads((root/'episodes.json').read_text()) if e['condition'] in meta['conditions']]
     summary=u.aggregate(episodes)  # Calibration is exported separately, never pooled into the main eight.
     curves=[];representatives=[];steps=round(c['horizon_s']/dt);t=(np.arange(steps)+1)*dt
