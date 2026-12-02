@@ -10,15 +10,15 @@ from legged_gym.envs.go2.go2_hard_pact.ablation_configs import make_rss_hard_pac
 from legged_gym.envs.go2.go2_hardpact_finetune.go2_hardpact_finetune_config import (
     GO2HardPACTFinetuneCfg,GO2HardPACTFinetuneCfgPPO,LIQUID_DOMAIN_OVERRIDES)
 from rsl_rl.hard_pact_ablations import RSS_HARD_PACT_ABLATIONS
-from rsl_rl.liquid_surrogate import restore_configuration
+from rsl_rl.liquid_surrogate import configuration_from_saved
 from rsl_rl.utils.training_checkpoint import plain,structural,KEY
 
 
 def check(env,train):
     a,b=deepcopy(GO2HardPACTFinetuneCfg()),deepcopy(GO2HardPACTFinetuneCfgPPO())
-    restore_configuration(a,env);restore_configuration(b,train)
+    a=configuration_from_saved(a,env);b=configuration_from_saved(b,train)
     for k,v in LIQUID_DOMAIN_OVERRIDES.items():setattr(a.domain_rand,k,v)
-    restored=plain(a);restored.pop('liquid')
+    restored=plain(a);restored.pop('liquid',None)
     wanted=deepcopy(env)
     wanted['domain_rand'].update(LIQUID_DOMAIN_OVERRIDES)
     assert restored==wanted, 'Unexpected environment setting change'

@@ -23,4 +23,4 @@ class GO2HardPACTFinetuneCfgPPO(BasePPO):
     class runner(BasePPO.runner):
         experiment_name = 'go2_hardpact_finetune'
         run_name = 'go2_hardpact_finetune'
-        max_iterations = 5000
+        max_iterations = 8000

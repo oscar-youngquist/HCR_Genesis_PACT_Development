@@ -20,7 +20,7 @@ class LiquidConfig:
     fade_seconds: float = .15
     warmup_iterations: int = 500
     ramp_iterations: int = 3000
-    total_iterations: int = 5000
+    total_iterations: int = 8000
     warmup_gain: float = .1
     minimum_mass_kg: float = 2.
     maximum_mass_kg: float = 8.
@@ -68,6 +68,64 @@ def curriculum(config, iteration, supported_minimum):
                 mass_cap_kg=max(supported_minimum, cap))
 
 
+def remaining_liquid_iterations(config, next_iteration, origin_iteration):
+    """Absolute next-update counter, not the last collected schedule snapshot."""
+    if next_iteration < origin_iteration:
+        raise ValueError('Liquid origin is after the next training update')
+    return max(0, config.total_iterations - (next_iteration-origin_iteration))
+
+
+@torch.inference_mode()
+def initialize_liquid_episode_ages(env, enabled=True):
+    """Stagger fresh-physics timeouts once; never age the TCN's real history.
+
+    Called after checkpoint restoration/reset, before collection. The shared
+    runner deliberately skips random ages on full-state loads, so liquid's
+    fresh-physics entrypoint opts in here without changing resume globally.
+    This is startup policy, not restorable PhysX/episode state.
+    """
+    if hasattr(env, '_liquid_episode_startup'):
+        return dict(env._liquid_episode_startup)
+    maximum = int(env.max_episode_length)
+    if maximum <= 0:
+        raise ValueError('Liquid episode length must be positive')
+    if enabled:
+        env.episode_length_buf.copy_(torch.randint_like(env.episode_length_buf, high=maximum))
+    report = dict(randomized_initial_episode_age=bool(enabled),
+                  timeout_age_range_steps=[0, maximum-1] if enabled else [0, 0],
+                  tcn_age='fresh real physics steps; independent of timeout age',
+                  tcn_warmup_seconds=env.liquid.config.tcn_warmup_seconds,
+                  tcn_fade_seconds=env.liquid.config.fade_seconds)
+    env._liquid_episode_startup = report
+    return dict(report)
+
+
+def assert_full_liquid_qp(schedule, iteration, physics_dt, decimation):
+    """Fail closed; preserve restored schedules instead of silently replacing them.
+
+    RSS ablations do not call this full-method assertion. No sampling/RNG or
+    solver call is needed; begin() is the production iteration snapshot API.
+    """
+    from rsl_rl.algorithms.hard_pact_qp_curriculum import extra_intervention_strength
+    cfg, alpha = schedule.begin(iteration)
+    if decimation != 4 or abs(physics_dt-.005) > 1e-10:
+        raise ValueError('Full liquid finetuning requires four 5 ms physics substeps')
+    if not cfg.enabled or iteration < cfg.warmup_iterations or alpha != 1.:
+        raise ValueError('Full liquid finetuning requires active QP with execution alpha=1')
+    if cfg.qp_update_mode == 'curriculum_substeps':
+        probabilities = schedule.intervention.begin(iteration)
+        extra = extra_intervention_strength(cfg, schedule.intervention.snapshot_progress)
+        if tuple(probabilities) != (0., 0., 1.) or extra != 1.:
+            raise ValueError('Full liquid transfer requires completed intervention/strength ramps')
+    elif cfg.qp_update_mode == 'every_substep':
+        probabilities, extra = (0., 0., 1.), 1.
+    else:
+        raise ValueError('Full liquid transfer requires four solves per control interval')
+    return dict(mode=cfg.qp_update_mode, solves_per_interval=4,
+                baseline_alpha=alpha, additional_alpha=alpha*extra,
+                probabilities=list(probabilities), override=None)
+
+
 def validate_properties(bank):
     if bank.ndim != 2 or bank.shape[1] != 24 or not np.isfinite(bank).all() or len(bank)==0:
         raise ValueError('Expected a finite, nonempty 24-field property bank')
@@ -89,6 +147,26 @@ def restore_configuration(obj, values):
             restore_configuration(old, value)
         else:
             setattr(obj, key, value)
+
+
+def configuration_from_saved(template, values):
+    """Own the exact saved fields; don't leak newly inherited class defaults.
+
+    Use the existing template only to distinguish nested config objects from
+    dictionaries (e.g. controller gains). No semantic migration is performed.
+    Missing optional fields keep their code-level legacy behavior.
+    """
+    from copy import deepcopy
+    from types import SimpleNamespace
+    result = SimpleNamespace()
+    for key, value in values.items():
+        old = getattr(template, key, None)
+        if isinstance(value, dict) and old is not None and not isinstance(old, dict):
+            value = configuration_from_saved(old, value)
+        else:
+            value = deepcopy(value)
+        setattr(result, key, value)
+    return result
 
 
 class LiquidSurrogate:

@@ -33,6 +33,9 @@ def run_checkpoint(env,runner,state,source):
     runner.qp_curriculum.load_state_dict(state['qp_curriculum'])
     env.liquid.origin_iteration=runner.current_learning_iteration
     runner._set_hard_pact_qp_iteration(runner.current_learning_iteration)
+    from rsl_rl.liquid_surrogate import assert_full_liquid_qp
+    assert_full_liquid_qp(runner.qp_curriculum,runner.current_learning_iteration,
+                         env.cfg.sim.dt,env.cfg.control.decimation)
     for n,opt in tc.optimizers(runner).items():equal(opt.state_dict(),state['optimizers'][n])
     report=dict(source=source,source_sha256=hashlib.sha256(Path(source).read_bytes()).hexdigest(),
         source_iteration=runner.current_learning_iteration,num_envs=env.num_envs,
@@ -89,6 +92,117 @@ def equal(a,b):
         assert len(a)==len(b)
         for x,y in zip(a,b):equal(x,y)
     else:assert a==b,(a,b)
+
+
+def run_validation(env,runner,state,source,updates):
+    """Strict production-size stage transfer; bounded real PPO + fresh resume.
+
+    No hyperparameters, terrain, environment count, schedules or solver settings
+    are reduced here. Detailed validation is opt-in, never training logging.
+    """
+    import hashlib
+    from rsl_rl.utils import training_checkpoint as tc
+    from rsl_rl.liquid_surrogate import remaining_liquid_iterations, assert_full_liquid_qp
+    root=Path(runner.log_dir)
+    # The internal resume audit writes its own transfer report. Keep the initial
+    # production preflight/transfer record as well.
+    initial_report=root/'training_transfer_report.json'
+    if initial_report.exists():
+        (root/'validation_initial_transfer_report.json').write_text(initial_report.read_text())
+    report=dict(status='running',source=source,
+        source_sha256=hashlib.sha256(Path(source).read_bytes()).hexdigest(),
+        source_iteration=state['next_iteration'],num_envs=env.num_envs,
+        rollout_steps=runner.num_steps_per_env,updates=updates,
+        scope='strict production configuration and full training-state load; fresh physics',losses=[])
+    for name,model in tc.modules(runner).items():equal(model.state_dict(),state['models'][name])
+    for name,opt in tc.optimizers(runner).items():equal(opt.state_dict(),state['optimizers'][name])
+    for name,value in state['transferable_progress']['terrain'].items():equal(getattr(env.simulator,name),value)
+    equal(env.reward_scales,state['transferable_progress']['reward_scales'])
+    equal(env.command_curriculum_state_dict()['ranges'],state['transferable_progress']['commands']['ranges'])
+    report['learning_and_shared_progress_preserved']=True
+    report['tcn']=env.liquid.contract()
+    qp=runner.alg.hard_pact_qp
+    solve=qp.solve
+    counts={'rollout_rows':0,'ppo_rows':0,'differentiable_calls':0}
+    alpha_error=torch.zeros((),device=env.device)
+    grad_finite=torch.ones((),device=env.device,dtype=torch.bool)
+    grad_calls=[0]
+    def gradient(g):
+        grad_finite.logical_and_(torch.isfinite(g).all());grad_calls[0]+=1
+    hooks=[p.register_hook(gradient) for model in tc.modules(runner).values()
+           for p in model.parameters() if p.requires_grad]
+    def audited_solve(*a,**kw):
+        differentiable=kw.get('differentiable',True)
+        counts['ppo_rows' if differentiable else 'rollout_rows']+=kw['tau_nom'].shape[0]
+        counts['differentiable_calls']+=int(differentiable)
+        if not differentiable:
+            alpha_error.copy_(torch.maximum(alpha_error,(kw['execution_alpha']-1).abs().max()))
+        return solve(*a,**kw)
+    qp.solve=audited_solve
+    applied=[];apply=env._apply_sustained_world_wrench;step=env.step
+    label_error=torch.zeros((),device=env.device);active=torch.zeros_like(label_error)
+    def audited_apply(w):
+        applied.append(w.detach().clone());return apply(w)
+    def audited_step(*a,**kw):
+        applied.clear();out=step(*a,**kw)
+        assert len(applied)==4
+        actual=torch.stack(applied).mean(0)
+        label=env._pending_disturbance_transition['total_external_wrench_label_world']
+        label_error.copy_(torch.maximum(label_error,(actual-label).abs().max()))
+        active.add_(actual.abs().any(-1).sum())
+        return out
+    env._apply_sustained_world_wrench=audited_apply;env.step=audited_step
+    log=runner.log
+    def audited_log(values):
+        losses={k:float(v) for k,v in values.items() if 'loss' in k and isinstance(v,(int,float))}
+        assert all(torch.isfinite(torch.tensor(v)) for v in losses.values())
+        report['losses'].append(losses)
+        report.setdefault('timing',[]).append({k:float(values[k]) for k in ('collection_time','learn_time') if k in values})
+        return log(values)
+    runner.log=audited_log
+    torch.cuda.synchronize(env.device);torch.cuda.reset_peak_memory_stats(env.device);started=time.perf_counter()
+    try:
+        runner.learn(updates,init_at_random_ep_len=False)
+        torch.cuda.synchronize(env.device)
+        report.update(elapsed_seconds=time.perf_counter()-started,
+            peak_torch_allocated_bytes=torch.cuda.max_memory_allocated(env.device),
+            peak_torch_reserved_bytes=torch.cuda.max_memory_reserved(env.device),
+            memory_scope='PyTorch only; excludes simulator/cuPIQP driver allocations',**counts)
+        assert counts['rollout_rows']==updates*runner.num_steps_per_env*env.num_envs*4,counts
+        assert counts['ppo_rows']>0 and counts['differentiable_calls']>0
+        assert alpha_error.item()==0 and grad_calls[0]>0 and grad_finite.item()
+        assert label_error.item()<1e-5 and active.item()>0
+        assert all(not p.requires_grad and p.grad is None for p in env.liquid.cache.model.parameters())
+        assert all(torch.isfinite(p).all() for m in tc.modules(runner).values() for p in m.parameters())
+        # Nested destination protects original run and permits strict reload.
+        saved=root/'validation_resume'/'model.pt';saved.parent.mkdir()
+        runner.save(saved)
+        before=torch.load(saved,map_location=env.device,weights_only=False)[tc.KEY]
+        origin=env.liquid.origin_iteration
+        remaining=remaining_liquid_iterations(env.liquid.config,runner.current_learning_iteration,origin)
+        runner.load(saved,operation='resume')
+        for name,model in tc.modules(runner).items():equal(model.state_dict(),before['models'][name])
+        for name,opt in tc.optimizers(runner).items():equal(opt.state_dict(),before['optimizers'][name])
+        assert env.liquid.origin_iteration==origin
+        assert remaining_liquid_iterations(env.liquid.config,runner.current_learning_iteration,origin)==remaining
+        assert not env.liquid.steps.any() and not env.liquid.last_wrench.any()
+        execution=assert_full_liquid_qp(runner.qp_curriculum,runner.current_learning_iteration,env.cfg.sim.dt,4)
+        report.update(status='passed',execution=execution,applied_label_max_error=label_error.item(),
+            active_environment_intervals=int(active.item()),finite_gradient_hooks=grad_calls[0],
+            frozen_tcn=True,resume_preserved=True,reset_warmup_cleared=True,
+            remaining_iterations=remaining,next_iteration=runner.current_learning_iteration)
+        print('LIQUID_PRODUCTION_VALIDATION_PASS '+json.dumps(report),flush=True)
+    except Exception as error:
+        report.update(status='failed',error=repr(error))
+        raise
+    finally:
+        for h in hooks:h.remove()
+        qp.solve=solve;env.step=step;env._apply_sustained_world_wrench=apply;runner.log=log
+        (root/'production_validation.json').write_text(json.dumps(report,indent=2)+'\n')
+        if runner.writer:runner.writer.close()
+        try:env.simulator._app_launcher.app.close()
+        except SystemExit:
+            if report['status']!='passed':raise SystemExit(1)
 
 
 def run(env,runner,config):
