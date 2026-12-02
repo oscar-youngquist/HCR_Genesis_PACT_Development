@@ -91,6 +91,9 @@ resources/terrains/*.stl
 !/deployments/**/*.md
 /deployments/**/archive/
 /deployments/**/__pycache__/
+/deployments/nov29/artifacts/
+/deployments/nov29/artifacts_14000/
+/deployments/nov29/handoff_14000/
 
 # Portable runtime/source archives are generated artifacts, not source code.
 /container_exports/
