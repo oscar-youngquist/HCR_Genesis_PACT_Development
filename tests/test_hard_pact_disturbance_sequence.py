@@ -140,3 +140,59 @@ def test_realized_gravity_is_detached_batched_and_recomputed():
     torch.testing.assert_close(g[1,3:5],torch.tensor([-5.3955,-5.3955]))
     g2=nominal_support_gravity(dynamics,q,{'added_base_mass':mass+1,'base_com_shift':r})
     assert not torch.equal(g,g2) and mass.grad is None and r.grad is None
+
+
+@pytest.mark.parametrize("variant", [
+    "baseline", "soft", "soft_penalty", "inverse", "rollout",
+    "rss_pos_ppo", "rss_coupled_ppo", "rss_guided_no_qp",
+])
+def test_non_qp_collects_after_warmup_and_freezes_at_ramp(variant):
+    cfg = config()
+    cfg.ablation_variant = variant
+    cfg.domain_rand.push_warmup = 10
+    cfg.domain_rand.reward_ema_alpha = 1.
+    c = HardPACTDomainRandCurriculum(cfg)
+    for i in range(11):
+        assert not advance(c, i, score=1.)
+        assert c.sequence.tracking_reference is None
+        assert c.sequence.window_iterations == 0
+    assert not advance(c, 11, score=.6)
+    resumed = HardPACTDomainRandCurriculum(cfg)
+    resumed.load_state_dict(c.state_dict())
+    for current in (c, resumed):
+        assert not advance(current, 12, score=.6)
+        assert current.sequence.tracking_reference == pytest.approx(.6)
+        assert advance(current, 13, score=.6)
+        reference = current.sequence.tracking_reference
+        failure_reference = current.sequence.failure_reference
+        for i in range(14, 20):
+            advance(current, i, score=1., failures=0)
+        assert current.sequence.tracking_reference == reference
+        assert current.sequence.failure_reference <= failure_reference
+    assert c.sequence.state_dict() == resumed.sequence.state_dict()
+
+
+def test_non_qp_settling_and_legacy_checkpoint_migration():
+    cfg = config()
+    cfg.ablation_variant = "rss_pos_ppo"
+    c = HardPACTDomainRandCurriculum(cfg)
+    for i in range(4):
+        assert not advance(c, i)
+        assert c.sequence.tracking_reference is None
+    assert not advance(c, 4)
+    assert not advance(c, 5)
+    saved = c.state_dict()
+    saved.pop("reference_policy_version")
+    resumed = HardPACTDomainRandCurriculum(cfg)
+    resumed.load_state_dict(saved)
+    assert resumed.sequence.tracking_reference is None
+    assert resumed.sequence.completion_iteration == 0
+    assert not advance(resumed, 6)
+    assert not advance(resumed, 7)
+    assert advance(resumed, 8)
+    ramping = resumed.state_dict()
+    ramping.pop("reference_policy_version")
+    restored = HardPACTDomainRandCurriculum(cfg)
+    restored.load_state_dict(ramping)
+    assert restored.progress == resumed.progress
+    assert restored.sequence.tracking_reference == resumed.sequence.tracking_reference

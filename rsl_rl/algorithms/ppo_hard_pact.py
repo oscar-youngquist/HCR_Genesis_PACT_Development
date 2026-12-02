@@ -769,11 +769,22 @@ class PPO_HardPACT:
             and self.actor_regularizers.lambda_load == 0
         )
 
+    @property
+    def compact_no_qp(self):
+        """RSS paths whose auxiliary objectives have independent graphs."""
+        return self.compact_coupled_ppo or (
+            self.hard_pact_features.variant_id == "rss_guided_no_qp"
+            and not self.hard_pact_features.needs_bard
+            and not self.hard_pact_features.soft_constraint_penalty
+        )
+
     def init_storage(self, num_envs, num_transitions_per_env, actor_obs_shape, critic_obs_shape, priv_obs_shape, obs_hist_shape, action_shape, torso_velo_shape, grf_shape, wb_shape):
         self.storage = RolloutStoragePACT(num_envs, num_transitions_per_env, actor_obs_shape, critic_obs_shape, priv_obs_shape, obs_hist_shape, \
                                               action_shape, torso_velo_shape, grf_shape, wb_shape, self.device,
                                               store_legacy_pinn_dynamics=False,
-                                              store_legacy_history=not self.compact_coupled_ppo,
+                                              # HardPACT consumes canonical named mechanics and
+                                              # current history; legacy PINN buffers are unused.
+                                              store_legacy_history=False,
                                               latent_noise_dim=(
                                                   self.actor_critic.context_encoder.ce_out_mean.out_features
                                               ))
@@ -861,7 +872,7 @@ class PPO_HardPACT:
 
         self.transition.explicit_labels = explicit_labels
         self.transition.hard_pact = infos.get("hard_pact_transition")
-        if self.compact_coupled_ppo and self.transition.hard_pact is not None:
+        if self.compact_no_qp and self.transition.hard_pact is not None:
             required = {
                 "previous_executed_torque", "total_external_wrench_label_yaw_normalized",
                 "sustained_wrench_active_mask", "push_event_mask", "reset_mask",
@@ -871,11 +882,31 @@ class PPO_HardPACT:
                 required.update(("pre_q", "pre_v", "control_kp", "control_kd",
                                  "control_motor_strength", "control_feedback_weight",
                                  "control_feedforward_weight"))
+            if not self.compact_coupled_ppo:
+                required.update((
+                    "sampled_action_delay", "delayed_action_source_valid",
+                    "pre_q", "pre_v", "actor_fk_stance", "actor_fk_next_feet_body",
+                    "total_external_wrench_label_world", "realized_added_mass",
+                    "realized_com_shift_body", "control_kp", "control_kd",
+                    "control_motor_strength", "control_feedback_weight",
+                    "control_feedforward_weight", "control_torque_limits",
+                ))
             self.transition.hard_pact = {
                 name: value for name, value in self.transition.hard_pact.items()
                 if name in required
             }
         
+        if (self.transition.hard_pact is not None
+                and not (self.bard_inverse_enabled or self.bard_rollout_enabled)):
+            # Only representation PINNs consume post-step velocity and actual
+            # passive-joint mechanics. QP replay uses nominal/sample mechanics.
+            unused = {"post_v", "joint_armature", "joint_friction",
+                      "joint_stiffness", "joint_damping", "interval_executed_torque"}
+            self.transition.hard_pact = {
+                name: value for name, value in self.transition.hard_pact.items()
+                if name not in unused
+            }
+
         # Bootstrapping on time outs
         if 'time_outs' in infos:
             self.transition.rewards += self.gamma * torch.squeeze(self.transition.values * infos['time_outs'].unsqueeze(1).to(self.device), 1)
@@ -1507,7 +1538,11 @@ class PPO_HardPACT:
             mean_surrogate_loss += surrogate_loss.detach()
 
 
-            if self.compact_coupled_ppo:
+            if self.compact_no_qp:
+                replay = None
+                actor_regularization = None
+                fk = None
+                actor_total = None
                 del ppo_loss, surrogate_loss, value_loss, current_actions, policy_features
                 ppo_losses.clear()
                 self.actor_critic.distribution = None
@@ -1592,7 +1627,7 @@ class PPO_HardPACT:
                 self.encoder_pcgrad.zero_grad()
                 self.decoder_pcgrad.zero_grad()
                 decoder_inputs = aux.pop("decoder_inputs")
-                if self.compact_coupled_ppo:
+                if self.compact_no_qp:
                     aux = {name: value.detach() for name, value in aux.items()}
                 decoder_aux = self._compute_auxiliary_decoder_loss(
                     **decoder_inputs
@@ -1775,7 +1810,7 @@ class PPO_HardPACT:
         self.actor_critic.act(
             obs_batch, obs_hist_batch, latent_noise=latent_noise.detach(),
             latent_boot_mask=latent_boot_mask,
-            feature_grad_enabled=not self.compact_coupled_ppo,
+            feature_grad_enabled=not self.compact_no_qp,
         )
 
         # Pull out the current actions for use later
@@ -1999,15 +2034,24 @@ class PPO_HardPACT:
         callers; new task configs select conflict-only independent of weight sign.
         Loss magnitudes, warmup schedules and optimizer ownership stay unchanged.
         """
+        optimizer.retain_graph = not self.compact_no_qp
         audit = getattr(self,"_pcgrad_audit_ran",False)
         mode = getattr(self, "pinn_projection_mode", "legacy")
         if mode not in ("legacy", "conflict_only"):
             raise ValueError("pinn_projection_mode must be legacy or conflict_only")
-        if len(losses) == 1 and self.compact_coupled_ppo:
+        if len(losses) == 1 and (self.compact_no_qp or not audit):
             optimizer.zero_grad()
             parameters = [p for group in optimizer.optimizer.param_groups
                           for p in group["params"] if p.requires_grad]
-            gradients = torch.autograd.grad(losses[0], parameters, allow_unused=True)
+            # QP owners can share this graph with subsequent encoder and
+            # decoder VJPs. Preserve their original graph lifetime.
+            gradients = torch.autograd.grad(
+                losses[0], parameters, allow_unused=True,
+                retain_graph=not self.compact_no_qp,
+            )
+            optimizer.last_objective_grads = None
+            optimizer.last_merged_grad = None
+            optimizer.last_has_grads = None
             for parameter, gradient in zip(parameters, gradients):
                 parameter.grad = gradient
         elif len(losses) == 1:
@@ -2507,15 +2551,16 @@ class PPO_HardPACT:
         """
         if latent_noise is None or latent_boot_mask is None:
             raise RuntimeError("Delayed HardPACT replay requires stored latent noise and boot mask")
-        mean, logvar, features = (
-            self.actor_critic.context_encoder.encode_with_features(history)
-        )
-        latent = self.actor_critic.context_encoder.reparameterization_trick(
-            mean, logvar, latent_noise.detach()
-        )
-        explicit = self.actor_critic.explicit_estimator(
-            features
-        ).explicit_for_policy
+        with torch.set_grad_enabled(torch.is_grad_enabled() and not self.compact_no_qp):
+            mean, logvar, features = (
+                self.actor_critic.context_encoder.encode_with_features(history)
+            )
+            latent = self.actor_critic.context_encoder.reparameterization_trick(
+                mean, logvar, latent_noise.detach()
+            )
+            explicit = self.actor_critic.explicit_estimator(
+                features
+            ).explicit_for_policy
         context = torch.cat((latent, explicit), dim=-1)
         conditioning = torch.cat((observation, torch.where(
             latent_boot_mask.bool(), context, torch.zeros_like(context),

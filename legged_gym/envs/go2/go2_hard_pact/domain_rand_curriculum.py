@@ -15,6 +15,8 @@ from typing import Dict, Mapping, Tuple
 
 import torch
 
+from rsl_rl.hard_pact_ablations import resolve_hard_pact_features
+
 
 Range = Tuple[float, float]
 
@@ -82,8 +84,9 @@ def go2_pact_domain_rand_schema(cfg) -> Mapping[str, DomainRandFeature]:
 class PostInterventionDisturbanceGate:
     """HardPACT-only completion latch, settling and best-window survival gate.
 
-    Uses the DR tracking EMA/quantile convention, but references only improve
-    after initialization. Decisions affect subsequent rollouts; no reset clock.
+    Uses the DR tracking EMA/quantile convention. Non-QP callers delay evidence
+    until warmup/settling and freeze the tracking reference at ramp onset. QP callers keep
+    improving references after initialization. Decisions affect subsequent rollouts.
     """
     WAIT_QP, SETTLING, EVIDENCE, TRACKING, FAILURE, OPEN, WARMUP, INTERVAL, COMPLETE = range(9)
 
@@ -116,7 +119,8 @@ class PostInterventionDisturbanceGate:
         self.gate = False
         self.reason = self.WAIT_QP
 
-    def finish(self, iteration, qp_complete, ema, count, failures, exposure):
+    def finish(self, iteration, qp_complete, ema, count, failures, exposure, *,
+               evidence_after=None, freeze_reference=False):
         consecutive = self.last_iteration < 0 or iteration == self.last_iteration + 1
         self.last_iteration = iteration
         if self.completion_iteration is None:
@@ -126,6 +130,13 @@ class PostInterventionDisturbanceGate:
             self.completion_iteration = iteration
             self.reason = self.SETTLING
             return False  # evidence starts AFTER the completing rollout
+        if evidence_after is not None:
+            if iteration <= evidence_after:
+                self.reason = self.WARMUP
+                return False
+            if iteration - self.completion_iteration < self.settling:
+                self.reason = self.SETTLING
+                return False
         valid = (consecutive and all(v is not None and math.isfinite(v)
                  for v in (ema, count, failures, exposure))
                  and count > 0 and exposure > 0 and failures >= 0)
@@ -145,8 +156,9 @@ class PostInterventionDisturbanceGate:
         if self.window_iterations >= self.window:
             if self.window_valid and self.exposure >= self.min_exposure:
                 reference = sorted(self.history)[int(self.quantile*(len(self.history)-1))]
-                self.tracking_reference = (reference if self.tracking_reference is None
-                                           else max(self.tracking_reference, reference))
+                if not freeze_reference or self.tracking_reference is None:
+                    self.tracking_reference = (reference if self.tracking_reference is None
+                                               else max(self.tracking_reference, reference))
                 self.failure_rate = self.failures/self.exposure
                 self.failure_reference = (self.failure_rate if self.failure_reference is None
                                           else min(self.failure_reference, self.failure_rate))
@@ -191,6 +203,9 @@ class HardPACTDomainRandCurriculum:
 
     def __init__(self, cfg, seed: int = 0):
         self.cfg = cfg
+        self.non_qp_reference = not resolve_hard_pact_features(
+            getattr(cfg, "ablation_variant", None)
+        ).execution_qp
         self.schema = go2_pact_domain_rand_schema(cfg)
         d = cfg.domain_rand
         self.progress = {phase: 0.0 for phase in self.phases}
@@ -267,7 +282,9 @@ class HardPACTDomainRandCurriculum:
         if self.sequence is not None:
             can_step = self.sequence.finish(iteration, qp_complete,
                 self.reward_ema if mean_reward is not None and math.isfinite(float(mean_reward)) else None,
-                tracking_count, failures, exposure)
+                tracking_count, failures, exposure,
+                evidence_after=int(d.push_warmup) if self.non_qp_reference else None,
+                freeze_reference=self.non_qp_reference and self.progress["disturbance"] > 0)
             self.required_reward = (self.sequence.tracking_threshold
                                     if self.sequence.tracking_threshold is not None else 0.)
         if iteration <= int(d.push_warmup) or not can_step:
@@ -286,6 +303,7 @@ class HardPACTDomainRandCurriculum:
 
     def state_dict(self):
         return {
+            "reference_policy_version": 2,
             "progress": dict(self.progress), "phase_index": self.phase_index,
             "last_iteration": self.last_iteration,
             "last_step_iteration": self.last_step_iteration,
@@ -319,6 +337,18 @@ class HardPACTDomainRandCurriculum:
         self.generator.set_state(state["generator_state"].cpu())
         if self.sequence is not None and state.get('sequence') is not None:
             self.sequence.load_state_dict(state['sequence'])
+            if self.non_qp_reference and state.get("reference_policy_version", 1) < 2:
+                if self.progress["disturbance"] == 0:
+                    # Old pre-ramp evidence includes warmup. Rebuild from new
+                    # eligible windows while preserving the completion clock.
+                    completion = self.sequence.completion_iteration
+                    self.sequence = PostInterventionDisturbanceGate(self.cfg.domain_rand)
+                    self.sequence.completion_iteration = completion
+                    self.sequence.last_iteration = self.last_iteration
+                    self.required_reward = 0.
+                # Already-ramping checkpoints keep their attained progress and
+                # freeze the saved baseline; historical pre-ramp data is absent.
+
 
     def report(self, capabilities: Mapping[str, bool]):
         effective = self.effective_ranges()
