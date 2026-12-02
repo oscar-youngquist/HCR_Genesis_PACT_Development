@@ -2,7 +2,6 @@
 import argparse
 import copy
 import hashlib
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -11,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import traceback
+from types import SimpleNamespace
 
 ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT))
@@ -49,10 +49,12 @@ def randomized_readback(env):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--variant',type=int,choices=[6,7,8,9,10,11,15],default=11)
+    p.add_argument('--manifest',type=Path,default=ROOT/'containers/isaaclab/pilot_profile_finetune_manifest.json')
     p.add_argument('--checkpoint',type=Path,default=ROOT/'logs/b1z1/b1z1_pact_lab/Nov26_10-36-04_b1z1_pact_improved/model_23200.pt')
     p.add_argument('--resume',type=Path,help='Resume a migrated full-state checkpoint; schedule is restored')
     p.add_argument('--iterations',type=int,required=True,help='Total continuation budget, not additional updates on resume')
-    p.add_argument('--num-envs',type=int,default=4096);p.add_argument('--gpu',default='cuda:1')
+    p.add_argument('--num-envs','--num_envs',type=int,default=4096);p.add_argument('--gpu',default='cuda:1')
     p.add_argument('--output-dir',type=Path,required=True);p.add_argument('--smoke',action='store_true')
     p.add_argument('--freeze-updates',type=int,default=1000);p.add_argument('--mixture-updates',type=int,default=1000)
     p.add_argument('--sigma-updates',type=int,default=1500);p.add_argument('--preflight-only',action='store_true')
@@ -60,18 +62,24 @@ def main():
     if args.iterations<1 or args.num_envs<1:p.error('Positive budgets required')
     if args.smoke and (args.iterations>20 or not 64<=args.num_envs<=128):p.error('Smoke requires <=20 updates and 64--128 robots')
     if args.output_dir.exists():raise FileExistsError('Use a new output directory')
-    args.output_dir.mkdir(parents=True)
     os.environ['SIMULATOR']='isaaclab_b1z1_pact'
     os.environ.setdefault('TORCHINDUCTOR_COMPILE_THREADS','1')
     import torch
     from rsl_rl.utils.pilot_profile_finetune import Schedule,migrate,FrozenColumns,state_metadata,validate_resume,WEIGHT
+    from rsl_rl.utils.pilot_finetune_manifest import manifest_entry,validate_method
     from legged_gym.scripts.train_pilot_continuation import resize_progress,differences
     from legged_gym.scripts.eval_b1z1_pilot_compliance import restore_sections
     from legged_gym.scripts.eval_b1z1_exp1 import util as shared
     from legged_gym.envs.b1z1.pilot_profile_finetune import environment_class
     from legged_gym.utils.helpers import class_to_dict,set_seed
+    from legged_gym.utils.task_registry import task_registry
     path=(args.resume or args.checkpoint).resolve()
+    if not path.is_file():raise FileNotFoundError('Checkpoint unavailable: '+str(path))
+    if args.output_dir.resolve().is_relative_to(path.parent):
+        raise ValueError('Continuation output must not be inside the source run')
     state=torch.load(path,map_location='cpu',weights_only=False)
+    entry=manifest_entry(args.variant,args.manifest)
+    method=validate_method(state,entry,path,resume=bool(args.resume))
     saved=copy.deepcopy(state['training_state']['contract'])
     if args.resume:
         previous,schedule=validate_resume(state)
@@ -82,16 +90,15 @@ def main():
         if args.smoke!=saved['environment']['profile_finetune']['smoke']:
             raise ValueError('Cannot interchange smoke and production continuations')
     else:
-        if path.name!='model_23200.pt' or path.parent.name!='Nov26_10-36-04_b1z1_pact_improved':
-            raise ValueError('Initial migration is restricted to the requested run/checkpoint')
-        if hashlib.sha256(path.read_bytes()).hexdigest()!='1936f7beea095a77704297a38877b7589b140ae8e93eaf3a3b875ac438ac43f4':
-            raise ValueError('Source checkpoint identity differs')
         state=migrate(state);origin=state['iteration'];completed=0
         schedule=Schedule(1,2,2) if args.smoke else Schedule(args.freeze_updates,args.mixture_updates,args.sigma_updates)
     if args.iterations<=completed:raise ValueError('Requested total budget already completed')
-    spec=importlib.util.spec_from_file_location('finetune_archive',path.parent/'b1z1_pact_config.py')
-    archive=importlib.util.module_from_spec(spec);spec.loader.exec_module(archive)
-    cfg=shared.materialize(archive.B1Z1PACTCfg());train=shared.materialize(archive.B1Z1PACTCfgPPO())
+    # Materialize nested sections; never mutate registry classes or shared dictionaries.
+    cfg=shared.materialize(task_registry.env_cfgs[entry['task']])
+    train=shared.materialize(task_registry.train_cfgs[entry['task']])
+    parent=task_registry.task_classes[entry['task']]
+    expected_parent='B1Z1PPOPos' if method['action_mode']=='position' else 'B1Z1PACT'
+    if parent.__name__!=expected_parent:raise ValueError('Unexpected registered physical task')
     from legged_gym.envs.b1z1.pilot_interactions import prepare_restore
     prepare_restore(cfg,saved['environment'])
     restore_sections(cfg,saved['environment']);restore_sections(train,saved['training'])
@@ -105,20 +112,35 @@ def main():
             onset_s=1.5 if args.smoke else cfg.pilot_interactions.onset_s,
             settling_timeout_s=2.5 if args.smoke else 10.,schedule=state_metadata(origin,0,schedule)['schedule'])
     train.runner.max_iterations=origin+args.iterations;train.runner.save_interval=250
-    train.runner.resume=False;train.runner.experiment_name='pilot_profile_finetune';train.runner.run_name='profile_film_v1'
+    train.runner.resume=False;train.runner.experiment_name=entry['task']+'_profile_finetune';train.runner.run_name='profile_film_v1'
     train.policy.pretrained_path=None
     config=class_to_dict(train)
+    # Strict network/Adam preflight before constructing a simulator or dynamics backend.
+    from legged_gym.scripts.eval_b1z1_exp1 import build_actor
+    from rsl_rl.utils.pilot_finetune_manifest import validate_optimizer_shapes
+    dimensions=cfg.env
+    actor=build_actor(SimpleNamespace(num_obs=dimensions.num_observations,
+        num_privileged_obs=dimensions.num_privileged_obs,num_crit_obs_stack=dimensions.num_priv_stack,
+        num_actions=dimensions.num_actions,num_obs_hist=dimensions.num_obs_hist,
+        num_exp_labels=dimensions.num_explicit_recon_obs,device='cpu'),train,state)
+    validate_optimizer_shapes(state,actor)
+    del actor
+    args.output_dir.mkdir(parents=True)
     report=dict(status='preflight',command=[sys.executable,*sys.argv],checkpoint=str(path),
-        sha256=hashlib.sha256(path.read_bytes()).hexdigest(),origin_iteration=origin,
+        sha256=shared.file_hash(path),origin_iteration=origin,method=method,manifest_entry=entry,
+        schedule=state_metadata(origin,completed,schedule,method),
         source_revision=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip(),
         requested_total_updates=args.iterations,already_completed=completed,
         saved_num_envs=old_count,num_envs=args.num_envs,smoke=args.smoke,
         normalization='Saved observation scales and all network buffers retained; no running observation normalizer exists in this actor.',
         unavailable_restore=['PhysX/episode state, action-delay queue and FiLM history restart in fresh episodes; not exact simulation replay.'])
+    method['source_sha256']=(previous.get('method',{}).get('source_sha256') if args.resume else report['sha256'])
+    print(json.dumps(dict(method=method,checkpoint=str(path),sha256=report['sha256'],
+        schedule=report['schedule'],output=str(args.output_dir)),indent=2),flush=True)
     dump(args.output_dir/'report.json',report)
     dump(args.output_dir/'resolved_environment.json',class_to_dict(cfg));dump(args.output_dir/'resolved_training.json',config)
     sources=['rsl_rl/modules/actor_critic_b1z1_pact.py','rsl_rl/runners/b1z1_pact_runner.py',
-        'rsl_rl/utils/pilot_profile_finetune.py','legged_gym/envs/b1z1/pilot_profile_finetune.py',
+        'rsl_rl/utils/pilot_profile_finetune.py','rsl_rl/utils/pilot_finetune_manifest.py','legged_gym/envs/b1z1/pilot_profile_finetune.py',
         'legged_gym/scripts/train_pilot_profile_finetune.py']
     code=args.output_dir/'source';code.mkdir()
     for name in sources:
@@ -129,16 +151,20 @@ def main():
         if subprocess.run(['git','ls-files','--error-unmatch',name],cwd=ROOT,capture_output=True).returncode:
             patch+=subprocess.run(['git','diff','--no-index','/dev/null',name],cwd=ROOT,capture_output=True).stdout
     (args.output_dir/'source.diff').write_bytes(patch)
-    shutil.copy2(path.parent/'b1z1_pact_config.py',args.output_dir/'b1z1_pact_config.py')
+    shutil.copy2(args.manifest,args.output_dir/'checkpoint_manifest.json')
+    # Resolved contracts inside the checkpoint, not arbitrary imported archive code,
+    # are authoritative. Preserve nearby configuration files for provenance only.
+    for archive in path.parent.glob('*config*.py'):
+        shutil.copy2(archive,code/archive.name)
+    dump(args.output_dir/'report.json',report)
     if args.preflight_only:return
     env=None
     try:
-        from legged_gym.envs.b1z1.b1z1_pact.b1z1_pact import B1Z1PACT
         from legged_gym.envs.b1z1.pilot_profile_finetune import environment_class
         from rsl_rl.runners.b1z1_pact_runner import B1Z1PACTRunner
         from rsl_rl.utils.b1z1_training_checkpoint import atomic_save
         set_seed(train.seed)
-        env=environment_class(B1Z1PACT)(cfg,class_to_dict(cfg.sim),args.gpu,True)
+        env=environment_class(parent)(cfg,class_to_dict(cfg.sim),args.gpu,True)
         class Runner(B1Z1PACTRunner):
             def save(self,path,iteration=None):
                 # Do not publish a checkpoint lacking continuation metadata,
@@ -147,7 +173,7 @@ def main():
                     native=Path(tmp)/'native.pt'
                     super().save(native,iteration)
                     record=torch.load(native,map_location='cpu',weights_only=False)
-                record['pilot_profile_finetune']=state_metadata(origin,record['iteration']-origin,schedule)
+                record['pilot_profile_finetune']=state_metadata(origin,record['iteration']-origin,schedule,method)
                 record['pilot_profile_finetune']['sampler_counters']=env.interactions.counters.cpu()
                 atomic_save(record,path)
 

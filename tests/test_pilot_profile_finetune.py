@@ -195,7 +195,7 @@ def test_final_checkpoint_publication_includes_metadata_atomically(tmp_path):
     class Native:
         def save(self,path,iteration=None):torch.save({'iteration':iteration},path)
     context=dict(B1Z1PACTRunner=Native,torch=torch,Path=Path,tempfile=tempfile,args=NS(output_dir=tmp_path),
-        atomic_save=atomic_save,state_metadata=state_metadata,origin=100,schedule=Schedule(),
+        atomic_save=atomic_save,state_metadata=state_metadata,origin=100,schedule=Schedule(),method=None,
         env=NS(interactions=NS(counters=torch.arange(5))))
     exec(compile(ast.Module(body=[node],type_ignores=[]),str(source),'exec'),context)
     runner=context['Runner']();path=tmp_path/'final.pt';runner.save(path,102)

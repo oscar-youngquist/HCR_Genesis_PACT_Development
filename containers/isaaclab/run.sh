@@ -24,7 +24,7 @@ if [[ "$mode" == script ]]; then
     case "$entry" in
         b1z1_unifp_unity.sh|b1z1_unifp_original_unity.sh|b1z1_unifp_reject_unity.sh)
             simulator=isaaclab_b1z1_unifp ;;
-        b1z1_pact_unity.sh|b1z1_pact_continue_unity.sh|b1z1_ppo_pos_unity.sh|b1z1_pact_ab*_unity.sh|b1z1_facet_unity.sh)
+        b1z1_pact_unity.sh|b1z1_pact_continue_unity.sh|b1z1_pilot_profile_finetune_unity.sh|b1z1_ppo_pos_unity.sh|b1z1_pact_ab*_unity.sh|b1z1_facet_unity.sh)
             simulator=isaaclab_b1z1_pact ;;
         b1z1_pact_pos_unity.sh) simulator=isaaclab_b1z1_pact_pos ;;
         go2_hard_pact_unity.sh) simulator=isaaclab ;;
@@ -57,6 +57,24 @@ REPO=$(realpath "$REPO")
 [[ -f "$IMAGE" && -f "$REPO/legged_gym/scripts/$entry" ]] || {
     echo "Missing image or task entrypoint in selected checkout." >&2; exit 2;
 }
+# Validate before mkdir: an invalid output must not even create a directory in
+# a source run. These mounts are opt-in and never affect existing task scripts.
+continuation_binds=()
+if [[ "$mode" == script && "$entry" == b1z1_pilot_profile_finetune_unity.sh ]]; then
+    : "${PILOT_SOURCE_RUN:?Set PILOT_SOURCE_RUN to the manifest source run directory}"
+    output=$(realpath -m "$RUN_DIR")
+    for kind in SOURCE RESUME; do
+        variable="PILOT_${kind}_RUN"
+        source_run=${!variable:-}
+        [[ -n "$source_run" ]] || continue
+        [[ -d "$source_run" ]] || { echo "Missing $variable: $source_run" >&2; exit 2; }
+        source_run=$(realpath "$source_run")
+        [[ "$source_run" != *:* && "$source_run" != *,* ]] || { echo "Unsupported bind path" >&2; exit 2; }
+        [[ "$output/" != "$source_run/"* ]] || { echo "Output cannot be inside source run" >&2; exit 2; }
+        destination="/pilot_${kind,,}/$(basename "$source_run")"
+        continuation_binds+=(--bind "$source_run:$destination:ro")
+    done
+fi
 mkdir -p "$RUN_DIR" "$REPO/logs"
 RUN_DIR=$(realpath "$RUN_DIR")
 runtime=${RUNTIME_DIR:-$RUN_DIR/runtime}
@@ -83,6 +101,7 @@ options=(exec --nv --cleanenv --containall
     --bind "$RUN_DIR:/output" --bind "$RUN_DIR/logs:/workspace/repo/logs"
     --bind "$runtime/kit-cache:$kit/cache" --bind "$runtime/kit-data:$kit/data"
     --bind "$runtime/kit-logs:$kit/logs" --pwd /workspace/repo/legged_gym/scripts)
+options+=("${continuation_binds[@]}")
 # --nv supplies driver libraries; some installations also need the host ICD JSON.
 if [[ -n ${NVIDIA_ICD_FILE:-} ]]; then
     [[ -f "$NVIDIA_ICD_FILE" ]] || { echo "Missing NVIDIA_ICD_FILE" >&2; exit 2; }

@@ -102,11 +102,15 @@ class FrozenColumns:
         if self.frozen:self.clear()
 
 
-def state_metadata(origin, completed, schedule):
-    return dict(version=VERSION,origin_iteration=origin,completed_updates=completed,
+def state_metadata(origin, completed, schedule, method=None):
+    result = dict(version=VERSION,origin_iteration=origin,completed_updates=completed,
                 schedule=asdict(schedule),film_input='40 preprocessed tracking + 12 current profile',
                 profile_order='EE[-x,+x,-y,+y,-z,+z], base[-x,+x,-y,+y,-yaw,+yaw]',
                 observation_dim=93,history_frames=32,tracking_history_frames=5)
+    if method is not None:
+        result.update(method=deepcopy(method), observation_dim=method['observation_dim'],
+                      history_frames=method['history_frames'], action_dim=method['action_dim'])
+    return result
 
 
 def validate_resume(checkpoint):

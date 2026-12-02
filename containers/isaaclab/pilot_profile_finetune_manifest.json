@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "root": "/scratch/workspace/oyoungquist_umass_edu-hcr-b1z1-pact-training/training_runs",
+  "methods": {
+    "10": {"label": "b1z1-pact-actpinn-isaaclab_v02", "checkpoint": "2294660/logs/b1z1/b1z1_pact_ab10_actor/Nov26_13-52-46_b1z1_pact_ab10_actor/model_22000.pt"},
+    "15": {"label": "b1z1-pact-ab15-no-channel-physics-isaaclab_v02", "checkpoint": "2294652/logs/b1z1/b1z1_pact_ab15_no_channel_physics/Nov26_13-25-00_b1z1_pact_ab15_no_channel_physics/model_22000.pt"},
+    "7": {"label": "b1z1-pact-pos-pinn-isaaclab_v02", "checkpoint": "2294651/logs/b1z1/b1z1_pact_ab7_position_full/Nov26_11-36-20_b1z1_pact_ab7_position_full/model_22000.pt"},
+    "11": {"label": "b1z1-pact-isaaclab_v02", "checkpoint": "2294643/logs/b1z1/b1z1_pact_lab/Nov26_10-36-04_b1z1_pact_improved/model_23200.pt"},
+    "9": {"label": "b1z1-pact_encpinn-isaaclab_v02", "checkpoint": "2294657/logs/b1z1/b1z1_pact_ab9_representation/Nov26_13-52-53_b1z1_pact_ab9_representation/model_22000.pt"},
+    "8": {"label": "b1z1-pact-nopinn-isaaclab_v02", "checkpoint": "2294661/logs/b1z1/b1z1_pact_ab8_coupled_film/Nov26_14-02-10_b1z1_pact_ab8_coupled_film/model_22000.pt"},
+    "6": {"label": "b1z1-pact-pos-nopinn-isaaclab_v02", "checkpoint": "2294663/logs/b1z1/b1z1_pact_ab6_position_film/Nov26_14-02-16_b1z1_pact_ab6_position_film/model_22000.pt"}
+  }
+}

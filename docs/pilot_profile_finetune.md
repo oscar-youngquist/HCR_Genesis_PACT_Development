@@ -11,6 +11,14 @@ Source: `Nov26_10-36-04_b1z1_pact_improved/model_23200.pt`, SHA256
 Its next PPO update is 23201. The mature force curriculum has beta=1 and the
 saved adaptive learning rate is approximately 5.0625e-5.
 
+This original source is now manifest entry 11, not a hard-coded filename/hash
+restriction. Entries 6, 7, 8, 9, 10 and 15 support the same continuation. See
+[Unity launch and validation instructions](pilot_profile_finetune_unity.md).
+Each saved contract must match its explicit entry; source and resume hashes are
+recorded. Configurations are independently materialized from the task registry,
+then restored from the saved resolved contract. Archived Python files are copied
+for provenance, not executed to select the environment.
+
 `policy.film_profile_conditioning=True` appends the current 12 coefficients
 from observation slots `[-18:-6]` after the existing five-frame tracking
 preprocessing. The first FiLM linear changes from 64x40 to 64x52. Observations
