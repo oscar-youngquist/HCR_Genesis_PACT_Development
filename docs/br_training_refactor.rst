@@ -124,7 +124,7 @@ shell-only ``--dry-run`` preview)::
     RUN_DIR="$PWD/runs/br-config" bash containers/isaaclab/comparisons.sh br train --config-dry-run
 
 Bounded two-phase smoke: two environments, four control steps per rollout,
-one teacher update and one student update, default nonzero 0.2--0.4 kg payload::
+one teacher update and one student update, default 1 kg payload::
 
     RUN_DIR="$PWD/runs/br-smoke" bash containers/isaaclab/comparisons.sh br smoke
 
@@ -196,3 +196,32 @@ Review order: BR-owned helper copies and explicit reward state first; then
 ``br_input_transform.py`` and history/model contracts; then BR config/PPO/runner,
 physical adapter/gate and checkpoint dispatch; finally launchers and tests.
 All changes are left local and uncommitted for review.
+
+
+Configuration precedence for fresh launches
+------------------------------------------
+
+Standard lab, Unity and Apptainer launchers resolve shared training settings from
+live HardPACT, then apply explicit method-file overrides, then CLI overrides.
+Do not use the earlier shell helper that exported every dataclass default through
+--training-overrides: that defeats inheritance.
+
+Each training config class has a hardpact_override_fields tuple. For a shared
+setting, add its name to that tuple and edit its existing field default in the
+same class. Removing the name restores HardPACT inheritance. Unlisted shared
+field defaults are for low-level standalone construction, not production overrides.
+Method-owned settings (BR student budget, MULE adaptive std and ramp) already come
+from their method config and need no tuple entry. Environment sizing, observation
+schema and control settings continue through their existing environment resolver.
+
+BR explicitly selects learning_rate, desired_kl, entropy_coef and
+adaptive_ent_bounds. This preserves its 1e-4 actor LR, 0.01 desired KL, and the
+edited entropy coefficient 0.005 / adaptive bounds [0.001, 0.01]. MULE currently
+selects no shared training overrides; nominal std/entropy remain inherited.
+Neither method overrides the shared 16,000 iteration budget. BR resolves a 14,000
+teacher / 2,000 student recipe. To override the total in a file, add
+max_iterations to that method's hardpact_override_fields and edit its field value.
+
+Resolved manifests and --config-dry-run include file_training_overrides. Ordinary
+resume uses the saved configuration; edits only affect fresh runs, not running
+jobs or checkpoint contracts. No HardPACT config is mutated by these overrides.

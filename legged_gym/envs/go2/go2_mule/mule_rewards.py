@@ -16,7 +16,7 @@ VERSION = 3
 PAPER = 'https://arxiv.org/html/2505.00488v1#S2.T1'
 # Explicit zeros are part of the contract, not absent/default inherited terms.
 NATIVE = {
-    'tracking_lin_vel': (1., 0.), 'tracking_ang_vel': (.5, 0.),
+    'tracking_lin_vel': (1., 0.5), 'tracking_ang_vel': (.5, 0.25),
     'lin_vel_z': (-2., -2.), 'ang_vel_xy': (-.05, -.05),
     'orientation': (-.2, -.2), 'dof_acc': (-2.5e-7, -2.5e-7),
     'joint_power': (-2e-5, 0.), 'base_height': (-2., -2.),
@@ -57,6 +57,7 @@ def resolve_reward_spec(shared, dt, overrides=None):
     overrides=deepcopy(overrides or {})
     if set(overrides)-{'additional_coefficients','curriculum'}: raise ValueError('Unknown MULE reward setting')
     coefficients={k:float(getattr(shared.scales,k,0.)) for k in ADDITIONS}
+    coefficients['alive_bonus']=.1  # Nominal-only MULE default; preserve HardPACT's coefficient.
     changes=overrides.get('additional_coefficients',{})
     if set(changes)-ADDITIONS.keys(): raise ValueError('Native MULE terms/zeros are protected')
     coefficients.update(changes)

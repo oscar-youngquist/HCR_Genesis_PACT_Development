@@ -21,15 +21,14 @@ ORIGINAL = {
     'ang_vel_xy': (-.05, 'sum(omega_B_xy^2)', 'body angular velocity', 'rad^2/s^2'),
     'dof_acc': (-2.5e-7, 'sum(((dq-dq_previous)/control_dt)^2)', 'current/previous joint velocity', 'rad^2/s^4'),
     'joint_power': (-2e-5, 'sum(abs(tau_executed*dq))', 'executed torque, joint velocity', 'W'),
-    'torques': (-1e-5, 'sum(tau_executed^2)', 'executed torque', 'Nm^2'),
     'base_height': (-1.2, '(mean(base_z-terrain_samples)-height_target)^2', 'terrain-relative height', 'm^2'),
-    'action_rate': (-.02, 'sum((a-a_previous)^2)', 'clipped issued position actions before delay', 'normalized action^2'),
-    'action_smoothness': (-.001, 'sum((a-2*a_previous+a_previous2)^2)', 'two issued action histories', 'normalized action^2'),
+    'action_rate': (-.01, 'sum((a-a_previous)^2)', 'clipped issued position actions before delay', 'normalized action^2'),
+    'action_smoothness': (-.01, 'sum((a-2*a_previous+a_previous2)^2)', 'two issued action histories', 'normalized action^2'),
     'collision': (-1., 'count(norm(ground_force)>0.1 N)', 'penalized non-foot links including tray', 'count'),
     'dof_pos_limits': (-2., 'sum((q<soft_lower) OR (q>soft_upper))', 'canonical joint positions and simulator soft limits', 'joint count'),
     'feet_air_time': (1., 'sum((air_time-0.5)*first_filtered_contact)*I(norm(command_xy)>0.1)', 'ground contacts and air-time history', 's'),
     'feet_contact_forces': (-2., 'sum(relu(norm(ground_foot_force)-max_contact_force))', 'ground-only foot forces', 'N'),
-    'load_motion': (2., '1/(1+norm(load_relative_velocity_B))', 'ground-truth derivative of body-relative load CoM', '1'),
+    'load_motion': (1., '1/(1+norm(load_relative_velocity_B))', 'ground-truth derivative of body-relative load CoM', '1'),
 }
 # Explicit allowlist; zero coefficients remain disabled. Helpers are audited below.
 ADDITIONS = {
@@ -75,11 +74,15 @@ NATIVE_CURRICULUM = frozenset(('lin_vel_z', 'ang_vel_xy'))
 def resolve_reward_spec(shared, dt, overrides=None):
     """Inherit HardPACT penalties while protecting method-specific rewards."""
     overrides=deepcopy(overrides or {})
-    if set(overrides)-{'mode','additional_coefficients','curriculum'}:
+    if set(overrides)-{'mode','additional_coefficients','curriculum','load_motion_warmup_iterations'}:
         raise ValueError('Unknown BR reward override')
+    load_warmup=overrides.get('load_motion_warmup_iterations',6000)
+    if isinstance(load_warmup,bool) or not isinstance(load_warmup,int) or load_warmup<0:
+        raise ValueError('load_motion_warmup_iterations must be a nonnegative integer')
     mode=overrides.get('mode','merged')
     if mode not in ('merged','smoke_tracking'): raise ValueError('Unknown BR reward mode')
     coefficients={k:float(getattr(shared.scales,k,0.)) for k in ADDITIONS}
+    coefficients['alive_bonus']=.5  # BR default; explicit reward overrides below still win.
     changes=overrides.get('additional_coefficients',{})
     if set(changes)-ADDITIONS.keys(): raise ValueError('Only allowlisted BR additions may override coefficients')
     coefficients.update(changes)
@@ -108,9 +111,10 @@ def resolve_reward_spec(shared, dt, overrides=None):
     excluded={k:('BR owns this quantity' if k in ORIGINAL else 'channel-specific, duplicate, or not allowlisted')
         for k in dir(shared.scales) if not k.startswith('_') and k not in ADDITIONS}
     return dict(version=VERSION,mode=mode,control_dt=dt,terms=terms,curriculum=schedule,
+        load_motion_warmup_iterations=load_warmup,
         excluded_shared=excluded,protected_source_curriculum_ignored=[k for k in inherited_keys if k in ORIGINAL and k not in NATIVE_CURRICULUM],
         assumptions={
-            'reward_curriculum':'Live HardPACT cosine schedule includes native lin_vel_z and ang_vel_xy penalties; other native coefficients remain fixed. Stored term coefficients are the disabled-curriculum defaults.',
+            'reward_curriculum':'Live HardPACT cosine schedule includes native lin_vel_z and ang_vel_xy penalties. Independently, load_motion ramps from zero to its stored coefficient using 0.5*(1-cos(pi*clamp(iteration/load_motion_warmup_iterations,0,1))); duration zero disables this ramp. Other native coefficients remain fixed.',
             'load_motion':'Author paper/project page do not specify scalar reduction. Use 1/(1+L2 norm(dr_B/dt)) in m/s; not verified author implementation.',
             'air_time':'Calls HardPACT inherited feet_air_time helper: Fz>1 N, current OR previous contact; landing event sum(air_time-0.5 s), planar command norm>0.1 m/s. Reset contacts initialize filter.',
             'contact_force':'Calls HardPACT inherited feet_contact_forces helper: sum force-norm excess above inherited max_contact_force (N), not squared.',
@@ -162,6 +166,12 @@ class BRRewards:
             ramp=.5*(1-math.cos(math.pi*p))
             for k,(lo,hi) in c['bounds'].items():
                 if values[k]!=0: values[k]=lo+(hi-lo)*ramp
+        # Independent BR schedule: zero at iteration 0, full weight at the
+        # configured completed-update count. Legacy saved specs retain no ramp.
+        duration=self.spec.get('load_motion_warmup_iterations',0)
+        if duration:
+            progress=min(1.,max(0.,self.iteration/duration))
+            values['load_motion']*=.5*(1-math.cos(math.pi*progress))
         return values
 
     @torch.no_grad()

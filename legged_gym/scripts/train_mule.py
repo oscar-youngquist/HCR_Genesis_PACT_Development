@@ -197,7 +197,9 @@ def main(argv=None):
     if args.dry_run:
         print(json.dumps(dict(task=args.task,start_iteration=start,total_iterations=c.training.max_iterations,
             training=c.training.resolved(),payload=asdict(c.payload),performance_gate=c.manifest['performance_gate'],
-            adaptive_introduction=c.manifest['adaptive_introduction'],approved_changes=changes,simulator_initialized=False),indent=2))
+            adaptive_introduction=c.manifest['adaptive_introduction'],
+            file_training_overrides=c.manifest.get('file_training_overrides',{}),
+            approved_changes=changes,simulator_initialized=False),indent=2))
         return
     log_dir=(args.log_dir or ROOT/'logs'/'mule'/datetime.now().strftime('%b%d_%H-%M-%S_mule')).resolve()
     if args.checkpoint and log_dir==args.checkpoint.resolve().parent: raise ValueError('Source run directory is protected')

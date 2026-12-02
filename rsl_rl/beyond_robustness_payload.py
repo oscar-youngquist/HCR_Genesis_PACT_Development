@@ -20,10 +20,10 @@ class SlidingPayloadConfig:
     box_size_min: tuple = (.10, .08, .06)
     box_size_max: tuple = (.14, .12, .10)
     size_bank_count: int = 16
-    mass_initial: tuple = (.20, .40)
-    mass_final: tuple = (1., 3.)
-    friction_range: tuple = (.10, .60)
-    friction_initial: tuple = (.8, 1.)  # Stage 1; Stage 2 interpolates to friction_range
+    mass_initial: tuple = (1., 1.)
+    mass_final: tuple = (1., 8.)
+    friction_range: tuple = (.001, .20)
+    friction_initial: tuple = (.001, .20)  # Same friction range throughout the curriculum
     displacement_initial: float = .01
     displacement_final: float = .10  # per-axis, limited by usable footprint
     velocity_initial: float = .0

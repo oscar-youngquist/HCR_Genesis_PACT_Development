@@ -37,10 +37,10 @@ def raw(e,k): return e.last_raw[k].mean()
 
 
 def test_configured_coefficients_exclusions_and_single_dt():
-    weights=[1,.5,-2,-.05,-2.5e-7,-2e-5,-1e-5,-1.2,-.02,-.001,-1,-2,1,-2,2]
+    weights=[1,.5,-2,-.05,-2.5e-7,-2e-5,-1.2,-.01,-.01,-1,-2,1,-2,1]
     assert [v[0] for v in ORIGINAL.values()]==weights
     e,s=fixture(); a=evaluate(e,s)
-    torch.testing.assert_close(a,torch.full((3,),3.5*.02))
+    torch.testing.assert_close(a,torch.full((3,),1.5*.02))  # Load warmup starts at zero.
     e2,s2=fixture(dt=.04); torch.testing.assert_close(evaluate(e2,s2),a*2)
     assert not any(k in ADDITIONS for k in ('pos_action_rate','tau_action_smoothness','torque_cancellation','feedback_torques'))
     assert e.spec['terms']['dof_pos_limits']['units']=='joint count'
@@ -53,7 +53,7 @@ def test_original_formulas_limit_count_and_endpoint_torque():
     s.base_pos[:,2]+=.2; s.link_contact_forces[:,2,0]=1
     evaluate(e,s)
     expected=dict(tracking_lin_vel=torch.exp(torch.tensor(-20.)),tracking_ang_vel=torch.exp(torch.tensor(-64.)),
-        lin_vel_z=9.,ang_vel_xy=13.,dof_acc=120000.,joint_power=72.,torques=108.,base_height=.04,collision=1.,dof_pos_limits=1.)
+        lin_vel_z=9.,ang_vel_xy=13.,dof_acc=120000.,joint_power=72.,base_height=.04,collision=1.,dof_pos_limits=1.)
     for k,v in expected.items(): torch.testing.assert_close(raw(e,k),torch.as_tensor(v),rtol=1e-5,atol=1e-6)
 
 
@@ -63,12 +63,42 @@ def test_fixed_tracking_and_load_symmetry_monotonicity():
     s.base_lin_vel=velocity; s.base_ang_vel=omega
     evaluate(e,s,load=torch.tensor([[0.,0.,0.],[1.,2.,3.],[-1.,-2.,-3.]]))
     torch.testing.assert_close(raw(e,'tracking_lin_vel'),lin.mean()); torch.testing.assert_close(raw(e,'tracking_ang_vel'),yaw.mean())
-    e2,s2=fixture(); e2.cfg.rewards.dynamic_tracking_sigma_enabled=True
+    e2,s2=fixture(); e2.begin_iteration(6000); e2.cfg.rewards.dynamic_tracking_sigma_enabled=True
     s2.base_lin_vel=velocity; s2.base_ang_vel=omega
     out=evaluate(e2,s2,load=torch.tensor([[0.,0.,0.],[1.,2.,3.],[-1.,-2.,-3.]]))
     torch.testing.assert_close(raw(e2,'tracking_lin_vel'),lin.mean())
     torch.testing.assert_close(raw(e2,'tracking_ang_vel'),yaw.mean())
     assert out[0]>out[1] and out[1]==out[2]
+
+
+def test_load_motion_cosine_warmup_and_resume():
+    e,s=fixture()
+    target=e.spec['terms']['load_motion']['coefficient']
+    assert e.spec['load_motion_warmup_iterations']==6000
+    for iteration,fraction in ((0,0.),(3000,.5),(6000,1.),(7500,1.)):
+        e.begin_iteration(iteration)
+        assert e.coefficients()['load_motion']==pytest.approx(target*fraction)
+        evaluate(e,s)
+        if fraction:
+            torch.testing.assert_close(e.last_weighted['load_motion'],torch.full((3,),target*fraction*e.dt))
+        else:
+            assert 'load_motion' not in e.last_weighted
+    e.begin_iteration(1234)
+    restored,_=fixture(); restored.load_state_dict(e.state_dict())
+    assert restored.coefficients()==e.coefficients()
+    restored.spec['curriculum']['enabled']=False
+    assert restored.coefficients()['load_motion']==e.coefficients()['load_motion']
+    restored.spec.pop('load_motion_warmup_iterations')
+    assert restored.coefficients()['load_motion']==target  # Legacy saved recipe.
+
+
+def test_load_motion_warmup_override_validation():
+    for invalid in (-1,1.5,True):
+        with pytest.raises(ValueError,match='load_motion_warmup_iterations'):
+            resolve_beyond_robustness(reward_overrides={'load_motion_warmup_iterations':invalid})
+    c=resolve_beyond_robustness(reward_overrides={'load_motion_warmup_iterations':0})
+    e=BRRewards(c.environment.br_reward,c.environment,1,'cpu')
+    assert e.coefficients()['load_motion']==e.spec['terms']['load_motion']['coefficient']
 
 
 def test_action_histories_separate_from_delay_and_partial_reset():

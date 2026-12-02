@@ -62,7 +62,7 @@ class AuxiliaryLoss:
 
 
 class MULEContextEstimator(nn.Module):
-    """3-D deterministic velocity + 16-D Gaussian latent. Decoder uses [v,z].
+    """3-D deterministic velocity + configurable Gaussian latent. Decoder uses [v,z].
 
     [v,z] decoder input follows the combined CENet connection in MULE Fig.2;
     the exact split is not specified. DreamWaQ Fig.2 draws a latent-only decoder
@@ -136,7 +136,11 @@ class GaussianActor(nn.Module):
         self.register_buffer('std_lower', torch.tensor(getattr(config,prefix+'min_noise_std')))
         self.register_buffer('std_upper', torch.tensor(getattr(config,prefix+'max_noise_std')))
         if adaptive:
-            nn.init.zeros_(self.mean[-1].weight);nn.init.zeros_(self.mean[-1].bias)
+            # Fresh models only; checkpoint loading overwrites these parameters.
+            # Nonzero weights preserve gradients through both small-output layers.
+            for layer in (self.mean[-3], self.mean[-1]):
+                nn.init.normal_(layer.weight, mean=0., std=1e-3)
+                nn.init.zeros_(layer.bias)
 
     def forward(self, features):
         mean = self.mean(features)

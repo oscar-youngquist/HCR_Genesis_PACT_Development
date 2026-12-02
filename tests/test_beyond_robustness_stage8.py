@@ -132,11 +132,13 @@ def test_stage_ranges_and_reset_only_resampling():
     cadence.update_ranges(c.ranges(0.)); cadence.begin_reset(ids)
     for key in c.ranges(0.): assert cadence.select(key,ids).tolist()==[0,1,2]
     stage.update(44,.8); cadence.update_ranges(c.ranges(stage.payload_progress(.8)))
+    # Only changed ranges create a new generation; fixed friction retains its cadence.
     # Only the resetting row consumes the new generation; no active sample is changed.
     for key in c.ranges(.8):
-        assert cadence.select(key,ids[1:2]).tolist()==[1]
+        changed=c.ranges(.8)[key]!=c.ranges(0.)[key]
+        assert cadence.select(key,ids[1:2]).tolist()==([1] if changed else [])
         assert cadence.select(key,ids[1:2]).numel()==0
-        assert cadence.select(key,ids[:1]).tolist()==[0]
+        assert cadence.select(key,ids[:1]).tolist()==([0] if changed else [])
     assert c.ranges(1.)['friction']==pytest.approx(c.friction_range)
     assert stage.disturbance_scale==1 and BREnvironmentStages().light_disturbance_scale==.01
 

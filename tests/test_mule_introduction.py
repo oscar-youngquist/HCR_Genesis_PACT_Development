@@ -17,10 +17,18 @@ def threads():
     torch.set_num_threads(previous)
 
 
-def test_default_zero_mean_independent_noise_and_entire_sample_composition():
-    r=runner('joint_adaptation',adaptive_ramp_iterations=2)
+def test_default_small_mean_independent_noise_and_entire_sample_composition():
+    r=runner('joint_adaptation',adaptive_ramp_iterations=2,latent_dim=16)
     actor=r.alg.model.adaptive_actor
-    assert not actor.mean[-1].weight.count_nonzero() and not actor.mean[-1].bias.count_nonzero()
+    for layer in (actor.mean[-3], actor.mean[-1]):
+        assert layer.weight.std().item()==pytest.approx(.001,rel=.1)
+        assert not layer.bias.count_nonzero()
+    output=actor.mean(torch.randn(8,actor.mean[0].in_features))
+    assert output.abs().max()<.001
+    output.sum().backward()
+    for layer in (actor.mean[-3], actor.mean[-1]):
+        assert layer.weight.grad.abs().sum()>0
+    actor.zero_grad(set_to_none=True)
     torch.testing.assert_close(actor.std,torch.full((12,),.1))
     nominal=torch.randn(3,12);residual=.1*torch.randn(3,12)
     for alpha in (0.,.5,1.):
@@ -29,6 +37,20 @@ def test_default_zero_mean_independent_noise_and_entire_sample_composition():
         torch.testing.assert_close(command.combined_raw,nominal+alpha*residual)
         torch.testing.assert_close(command.position_target,r.standing_position+r.config.action_scale*command.combined_raw.clamp(-r.config.clip_actions,r.config.clip_actions))
         assert command.adaptive_raw is residual and command.adaptive_alpha==alpha
+
+
+def test_legacy_initialization_metadata_restores_trained_weights():
+    r=runner('joint_adaptation',latent_dim=16)
+    with torch.no_grad():
+        r.alg.model.adaptive_actor.mean[-3].weight.fill_(.15)
+        r.alg.model.adaptive_actor.mean[-1].weight.fill_(.25)
+    state=deepcopy(r.alg.model.state_dict())
+    state['_extra_state']['contract']['adaptive_initial_mean']='zero final layer'
+    restored=runner('joint_adaptation',latent_dim=16)
+    restored.alg.model.load_state_dict(state)
+    for index in (-3,-1):
+        torch.testing.assert_close(restored.alg.model.adaptive_actor.mean[index].weight,
+                                   r.alg.model.adaptive_actor.mean[index].weight)
 
 
 def test_cosine_completed_updates_roundtrip_and_fixed_rollout_alpha(tmp_path):

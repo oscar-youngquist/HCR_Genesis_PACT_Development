@@ -214,5 +214,5 @@ def test_preserved_production_knobs_and_cli_budgets():
     assert c.environment.br_reward['curriculum']['duration']==e.rewards.reward_curriculum.curr_steps
     c,_,_=resolve_run(parser().parse_args(['--smoke','--num-envs','2']))
     assert c.training.student_reinforcement_start_iteration==1 and c.training.max_iterations==2
-    assert c.payload.mass_initial==(.2,.4)
+    assert c.payload.mass_initial==(1.,1.)
     with pytest.raises(ValueError):resolve_run(parser().parse_args(['--max-iterations','2']))

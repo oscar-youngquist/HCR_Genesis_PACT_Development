@@ -5,7 +5,8 @@ Resolving configuration does not construct a simulator or register a task.
 See docs/mule_stage1.rst for source evidence and explicit reproduction choices.
 """
 from copy import deepcopy
-from dataclasses import asdict, dataclass, field
+from dataclasses import MISSING, asdict, dataclass, field, fields
+from typing import ClassVar
 import math
 from .mule_schema import MULESchema
 
@@ -23,10 +24,15 @@ def get(obj, key):
 
 @dataclass(frozen=True)
 class Go2MULECfgPPO:
+    # Production inherits HardPACT for shared settings. Only names listed here
+    # replace inherited values with the defaults declared below. CLI overrides win.
+    # Method-owned fields (e.g. student budget / adaptive ramp) need no entry.
+    hardpact_override_fields: ClassVar[tuple[str, ...]] = ()
+
     schema: MULESchema = field(default_factory=MULESchema)
     optimization_phase: str = 'nominal_only'
-    latent_dim: int = 16
-    beta: float = 1.  # Reproduction choice, NOT copied from HardPACT's VAE schedule.
+    latent_dim: int = 32
+    beta: float = 0.001  # Reproduction choice, NOT copied from HardPACT's VAE schedule.
     logvar_bounds: tuple = (-10., 10.)  # Numerical safeguard; explicit assumption.
     action_scale: float = .25
     clip_actions: float = 100.
@@ -35,9 +41,9 @@ class Go2MULECfgPPO:
     max_noise_std: tuple = (2.,)*12
     adaptive_init_noise_std: tuple = (.10,)*12
     adaptive_min_noise_std: tuple = (.02,)*12
-    adaptive_max_noise_std: tuple = (.60,)*12
-    nominal_warmup_iterations: int = 6000
-    adaptive_ramp_iterations: int = 2000
+    adaptive_max_noise_std: tuple = (.30,)*12
+    nominal_warmup_iterations: int = 7000
+    adaptive_ramp_iterations: int = 1000
     learning_rate: float = 3e-4
     auxiliary_learning_rate: float = 2e-4
     num_learning_epochs: int = 5
@@ -62,13 +68,14 @@ class Go2MULECfgPPO:
     adaptive_ent_ter_threshold: float = 6.
     adaptive_ent_softmax_temp: float = 2.
     seed: int = 1
-    max_iterations: int = 20000
+    max_iterations: int = 16000
     save_interval: int = 500
 
     def __post_init__(self):
         if isinstance(self.schema, dict): object.__setattr__(self, 'schema', MULESchema(**self.schema))
         if self.optimization_phase not in PHASES: raise ValueError('Unknown MULE optimization phase')
-        if self.latent_dim != 16: raise ValueError('MULE v1 uses the audited 16-D context')
+        if isinstance(self.latent_dim, bool) or not isinstance(self.latent_dim, int) or self.latent_dim < 1:
+            raise ValueError('latent_dim must be a positive integer')
         for name in ('init_noise_std', 'min_noise_std', 'max_noise_std', 'adaptive_init_noise_std','adaptive_min_noise_std','adaptive_max_noise_std'):
             x = getattr(self, name)
             x = (float(x),)*12 if isinstance(x, (float, int)) else tuple(x)
@@ -108,6 +115,17 @@ class Go2MULECfgPPO:
             raise ValueError('More minibatches than rollout rows')
 
     @classmethod
+    def file_training_overrides(cls):
+        """Explicit opt-ins only; never treat all diagnostic defaults as overrides."""
+        declared={f.name:f for f in fields(cls)}
+        result={}
+        for name in cls.hardpact_override_fields:
+            if name not in declared or declared[name].default is MISSING:
+                raise ValueError('Invalid HardPACT override field: '+str(name))
+            result[name]=deepcopy(getattr(cls,name))
+        return result
+
+    @classmethod
     def from_shared(cls, env_cfg, train_cfg, **overrides):
         env, terrain, control = (get(env_cfg, k) for k in ('env', 'terrain', 'control'))
         alg, policy, runner = (get(train_cfg, k) for k in ('algorithm', 'policy', 'runner'))
@@ -133,6 +151,7 @@ class Go2MULECfgPPO:
                 x = tuple(x[:12])
             values[key] = x
         # MULE introduction timing is independent of the shared disturbance warmup.
+        values.update(cls.file_training_overrides())
         values.update(overrides)
         return cls(**values)
 
@@ -142,7 +161,7 @@ class Go2MULECfgPPO:
         result = {k: self.resolved()[k] for k in ('schema', 'latent_dim', 'logvar_bounds',
             'action_scale', 'clip_actions', 'min_noise_std', 'max_noise_std',
             'adaptive_init_noise_std','adaptive_min_noise_std','adaptive_max_noise_std','adaptive_ramp_iterations','nominal_warmup_iterations')}
-        return dict(version=3, config=result, adaptive_composition="nominal_raw + alpha * adaptive_raw; clip then scale", adaptive_initial_mean="zero final layer", schema=self.schema.contract(),
+        return dict(version=3, config=result, adaptive_composition="nominal_raw + alpha * adaptive_raw; clip then scale", adaptive_initial_mean="last two linear layers: normal std=0.001 weights, zero biases", schema=self.schema.contract(),
                     actor_critic_widths=(512,256,128), encoder_widths=(128,64), decoder_widths=(64,128),
                     activation='ELU', decoder_input='estimated velocity_B * linear_velocity_scale, sampled z',
                     routing='auxiliary-only context; detached shared rollout context for both actors')
@@ -157,6 +176,11 @@ class Go2MULECfgPPO:
                 if k not in ('optimization_phase', 'max_iterations', 'save_interval')}
 
     def accepts_model_contract(self, contract):
+        if not isinstance(contract, dict): return False
+        contract = dict(contract)
+        # Initialization metadata does not change the semantics of saved weights.
+        if contract.get('adaptive_initial_mean') == 'zero final layer':
+            contract['adaptive_initial_mean'] = self.contract()['adaptive_initial_mean']
         return contract == self.contract()
 
 
@@ -254,10 +278,14 @@ def resolve_go2_mule(env_cfg=None, train_cfg=None, *, environment_overrides=None
             or not math.isfinite(cfg.mule.nominal_push_scale) or not 0<=cfg.mule.nominal_push_scale<=1
             or not math.isfinite(cfg.mule.adaptive_blend_severity) or not 0<=cfg.mule.adaptive_blend_severity<=1):
         raise ValueError('Invalid MULE curriculum settings')
-    cfg.seed=int((training_overrides or {}).get('seed',get(train_cfg,'seed')))
+    cfg.seed=int((training_overrides or {}).get('seed',
+        Go2MULECfgPPO.file_training_overrides().get('seed',get(train_cfg,'seed'))))
     cfg.env.num_actions=12; cfg.env.num_observations=45
     cfg.control.control_type='P'; cfg.control.use_tradeoff_curriculum=False; cfg.control.randomize_pact_weights=False
     cfg.sensor.add_depth=False
+    # MULE-specific nominal gains; explicit runtime environment overrides win.
+    cfg.control.stiffness = {'joint': 20.0}
+    cfg.control.damping = {'joint': 0.5}
     overrides=deepcopy(environment_overrides or {})
     for path,value in overrides.items():
         parts=path.split('.'); node=cfg
@@ -303,6 +331,9 @@ def resolve_go2_mule(env_cfg=None, train_cfg=None, *, environment_overrides=None
     return ResolvedGo2MULE(environment,training,cfg,payload,dict(version=2,
         inherited_sections=sections,inherited_fields=allow,shared=settings_dict(cfg),
         source='live Go2 HardPACT Isaac Lab physical/optimization settings only',
+        training_precedence=['HardPACT','method file explicit overrides','runtime overrides'],
+        file_training_overrides=Go2MULECfgPPO.file_training_overrides(),
+        file_control_overrides={'stiffness': {'joint': 20.0}, 'damping': {'joint': 0.5}},
         overrides=dict(environment=overrides,training=training_overrides or {},payload=payload_overrides or {},
             rewards=reward_overrides or {},curriculum=curriculum_overrides or {}),
         reward=deepcopy(cfg.mule_reward),

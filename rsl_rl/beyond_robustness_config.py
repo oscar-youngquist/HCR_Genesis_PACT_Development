@@ -16,7 +16,8 @@ learning phase. Production dispatch: train_beyond_robustness.py, registered task
 go2_beyond_robustness_isaaclab; this learning configuration stays simulator-neutral.
 """
 from copy import deepcopy
-from dataclasses import asdict, dataclass, field
+from dataclasses import MISSING, asdict, dataclass, field, fields
+from typing import ClassVar
 import math
 from rsl_rl.beyond_robustness_schema import BeyondRobustnessInputSchema
 from types import SimpleNamespace
@@ -28,6 +29,11 @@ PHASES = ("teacher_student", "student_reinforcement")
 
 @dataclass(frozen=True)
 class BeyondRobustnessConfig:
+    # Production inherits HardPACT for shared settings. Only names listed here
+    # replace inherited values with the defaults declared below. CLI overrides win.
+    # Method-owned fields (e.g. student budget / adaptive ramp) need no entry.
+    hardpact_override_fields: ClassVar[tuple[str, ...]] = ('learning_rate', 'desired_kl', 'entropy_coef', 'adaptive_ent_bounds')
+
     input_schema: BeyondRobustnessInputSchema = field(default_factory=BeyondRobustnessInputSchema)
     # H means exactly H frames, oldest first, including the current observation.
     history_length: int = 20
@@ -61,9 +67,9 @@ class BeyondRobustnessConfig:
     gamma: float = 0.99
     lam: float = 0.95
     value_loss_coef: float = 1.0
-    entropy_coef: float = 0.01
+    entropy_coef: float = 0.001
     use_adaptive_entropy: bool = True
-    adaptive_ent_bounds: tuple = (0.005, 0.01)
+    adaptive_ent_bounds: tuple = (0.0005, 0.005)
     adaptive_ent_lin_threshold: float = 0.75
     adaptive_ent_ang_threshold: float = 0.35
     adaptive_ent_ter_threshold: float = 6.0
@@ -76,7 +82,7 @@ class BeyondRobustnessConfig:
     min_noise_std: tuple = (0.15, 0.25, 0.25) * 4
     max_noise_std: float = 1.10
     seed: int = 1
-    max_iterations: int = 20000
+    max_iterations: int = 16000
     save_interval: int = 500
 
     def __post_init__(self):
@@ -125,6 +131,17 @@ class BeyondRobustnessConfig:
                 raise ValueError(f'{key} must be a nonnegative integer')
 
     @classmethod
+    def file_training_overrides(cls):
+        """Explicit opt-ins only; never treat all diagnostic defaults as overrides."""
+        declared={f.name:f for f in fields(cls)}
+        result={}
+        for name in cls.hardpact_override_fields:
+            if name not in declared or declared[name].default is MISSING:
+                raise ValueError('Invalid HardPACT override field: '+str(name))
+            result[name]=deepcopy(getattr(cls,name))
+        return result
+
+    @classmethod
     def from_hardpact(cls, env_cfg, train_cfg, **overrides):
         """Explicit allowlist: inherit current settings, not HardPACT architectures/losses.
 
@@ -158,13 +175,13 @@ class BeyondRobustnessConfig:
             values[key] = value
         from rsl_rl.modules.br_input_transform import from_environment
         if hasattr(env_cfg,'normalization'): values['input_transform']=from_environment(env_cfg)
-        # Intentional BR overrides; never mutate the inherited algorithms.
-        values.update(learning_rate=1e-4,desired_kl=.01,phase_recipe='two_phase')
-        values.update(overrides)
         for key, source in (("seed", train_cfg), ("max_iterations", runner), ("save_interval", runner)):
-            if key not in overrides:
-                value = source.get(key) if isinstance(source, dict) else getattr(source, key, None)
-                if value is not None: values[key] = value
+            value = source.get(key) if isinstance(source, dict) else getattr(source, key, None)
+            if value is not None: values[key] = value
+        # Production recipe remains two-phase; low-level construction is diagnostic.
+        values['phase_recipe']='two_phase'
+        values.update(cls.file_training_overrides())
+        values.update(overrides)
         return cls(**values)
 
     def resolved(self):
@@ -233,11 +250,15 @@ def resolve_beyond_robustness(env_cfg=None, train_cfg=None, *, environment_overr
     cfg.env.num_actions=12; cfg.env.num_observations=45
     cfg.sensor.add_depth=False  # BR actor is proprioceptive; no depth/TCN path.
     cfg.control.control_type='P'; cfg.control.use_tradeoff_curriculum=False
+    # BR-specific nominal gains; explicit runtime environment overrides win.
+    cfg.control.stiffness = {'joint': 20.0}
+    cfg.control.damping = {'joint': 0.5}
     cfg.control.randomize_pact_weights=False
     # Independent payload bodies need more broadphase memory at 4096 envs.
     # Capacity only: solver iterations/tolerances remain inherited unchanged.
     cfg.sim.physx.gpu_total_aggregate_pairs_capacity=getattr(cfg.sim.physx,'gpu_total_aggregate_pairs_capacity',2**22)
-    cfg.seed=int((training_overrides or {}).get('seed',getattr(train_cfg,'seed',1)))
+    cfg.seed=int((training_overrides or {}).get('seed',
+        BeyondRobustnessConfig.file_training_overrides().get('seed',getattr(train_cfg,'seed',1))))
     # BR readiness has no QP latch. Evidence begins after iteration zero.
     cfg.domain_rand.br_gate_ready_iteration=0
     cfg.domain_rand.disturbance_settling_iterations=0
@@ -303,6 +324,9 @@ def resolve_beyond_robustness(env_cfg=None, train_cfg=None, *, environment_overr
     stages=BREnvironmentStages(**(stage_overrides or {}))
     if payload.seed!=cfg.seed: raise ValueError('Payload seed must match resolved run seed')
     manifest=dict(version=3,source='live Go2 HardPACT Isaac Lab',inherited_sections=sections,
+        training_precedence=['HardPACT','method file explicit overrides','runtime overrides'],
+        file_training_overrides=BeyondRobustnessConfig.file_training_overrides(),
+        file_control_overrides={'stiffness': {'joint': 20.0}, 'damping': {'joint': 0.5}},
         inherited_fields=dict(env=env_fields,control=control_fields,physical_limits=reward_fields),
         br_specific=dict(actor='45 SI channels; absolute joint angles; cached sensor noise',
             privileged='clean unclipped simulator truth',actions='12 position offsets, clipped before delay',

@@ -300,7 +300,7 @@ def test_adaptive_entropy_inheritance_formula_and_resume(tmp_path):
     for name in ("use_adaptive_entropy", "adaptive_ent_lin_threshold", "adaptive_ent_ang_threshold",
                  "adaptive_ent_ter_threshold", "adaptive_ent_softmax_temp"):
         assert getattr(inherited, name) == getattr(alg, name)
-    assert inherited.adaptive_ent_bounds == tuple(alg.adaptive_ent_bounds)
+    assert inherited.adaptive_ent_bounds == Config.adaptive_ent_bounds  # Explicit BR file override.
     for metrics in ({}, dict(lin_vel_tracking=.4, ang_vel_tracking=.1, terrain_level=2.),
                     dict(lin_vel_tracking=1., ang_vel_tracking=1., terrain_level=10.)):
         thresholds = (.75, .35, 6.)

@@ -16,7 +16,9 @@ physical ranges, payload physics and auxiliary objectives retain their settings.
 * Applied alpha = 0.5 * (1 - cos(pi * completed_ramp_updates / ramp_iterations)),
   with progress bounded to [0,1]. Zero duration explicitly requests immediate
   introduction for diagnostics. Full alpha first collects rollout index 8,000.
-* Adaptive mean output: zero final layer at fresh model creation only.
+* Adaptive mean output: final two linear layers use normal weights with standard
+  deviation 0.001 and zero biases at fresh model creation only. Saved weights
+  are restored unchanged on resume; adaptive exploration std is independent.
   Adaptive std: initial 0.10, minimum 0.02, maximum 0.30, independently configurable
   per channel or through scalar CLI overrides. Nominal std remains inherited.
 * Settling: 1,000 updates at full adaptive strength and fixed disturbance bounds.
@@ -174,3 +176,32 @@ The larger post-settling increments here are smoke-only (production remains
 .0025). Resume configuration preserved .20 and rejected an override. Existing
 higher severity, explicit fixed-severity experiments and saved legacy settings
 without the new field are covered by focused tests.
+
+
+Configuration precedence for fresh launches
+------------------------------------------
+
+Standard lab, Unity and Apptainer launchers resolve shared training settings from
+live HardPACT, then apply explicit method-file overrides, then CLI overrides.
+Do not use the earlier shell helper that exported every dataclass default through
+--training-overrides: that defeats inheritance.
+
+Each training config class has a hardpact_override_fields tuple. For a shared
+setting, add its name to that tuple and edit its existing field default in the
+same class. Removing the name restores HardPACT inheritance. Unlisted shared
+field defaults are for low-level standalone construction, not production overrides.
+Method-owned settings (BR student budget, MULE adaptive std and ramp) already come
+from their method config and need no tuple entry. Environment sizing, observation
+schema and control settings continue through their existing environment resolver.
+
+BR explicitly selects learning_rate, desired_kl, entropy_coef and
+adaptive_ent_bounds. This preserves its 1e-4 actor LR, 0.01 desired KL, and the
+edited entropy coefficient 0.005 / adaptive bounds [0.001, 0.01]. MULE currently
+selects no shared training overrides; nominal std/entropy remain inherited.
+Neither method overrides the shared 16,000 iteration budget. BR resolves a 14,000
+teacher / 2,000 student recipe. To override the total in a file, add
+max_iterations to that method's hardpact_override_fields and edit its field value.
+
+Resolved manifests and --config-dry-run include file_training_overrides. Ordinary
+resume uses the saved configuration; edits only affect fresh runs, not running
+jobs or checkpoint contracts. No HardPACT config is mutated by these overrides.

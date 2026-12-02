@@ -174,6 +174,7 @@ def main(argv=None):
     if args.dry_run:
         print(json.dumps(dict(task=args.task,device=args.device,start_iteration=start,
             total_iterations=c.training.max_iterations,training=c.training.resolved(),stages=asdict(c.stages),
+            file_training_overrides=c.manifest.get('file_training_overrides',{}),
             approved_changes=changes,simulator_initialized=False),indent=2)); return
     log_dir=(args.log_dir or ROOT/'logs'/'beyond_robustness'/datetime.now().strftime('%b%d_%H-%M-%S_br')).resolve()
     if args.checkpoint and log_dir==args.checkpoint.resolve().parent:
