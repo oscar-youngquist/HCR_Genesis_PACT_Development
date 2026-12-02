@@ -1,5 +1,68 @@
 # Seven-Method Continuation Validation
 
+## Original-Scale Unity Launchers (2026-12-01)
+
+Base HEAD `07d4c442b5eb912fba15a17a483bd70894a9556f`, plus the current working
+changes. **170 focused tests passed**, including bash syntax for all seven
+renamed Job Composer scripts, complete mocked production/smoke dispatch,
+read-only source/resume mounts, scheduler GPU visibility, early path rejection,
+five-second monitor cleanup, and propagation of simulated training exit code 37.
+No production jobs submitted and no new GPU training launched in this revision.
+
+The user-supplied original ablation-9 Slurm script confirms 10,240 robots,
+five-day walltime, and BEGIN/END/FAIL email to `oyoungquist@umass.edu`.
+The documented original launch command also uses 10,240. The actual local PILOT
+checkpoint agrees; the prior fine-tuning defaults 4096/5000 did not. All new
+production scripts request 10240/10000, and saved-count mismatches fail preflight.
+The six remote ablation checkpoints cannot be inspected locally. Their source
+paths are unchanged; all seven architectures/loss configurations are checked by
+synthetic migration tests, not claimed as real remote-checkpoint verification.
+
+Real PILOT **CPU-only production preflight** completed with the unchanged source
+SHA256 `1936f7beea095a77704297a38877b7589b140ae8e93eaf3a3b875ac438ac43f4`.
+Files: `analysis/pilot_profile_finetune/unity_10000_preflight/report.json`,
+`resolved_environment.json`, `resolved_training.json`, and
+`configuration_comparison.json`. No simulator was initialized.
+
+| Contract Item | Saved Source vs Production Continuation |
+| --- | --- |
+| Environments | 10240 -> 10240; no progress-row downsampling |
+| PPO / optimization | Identical saved settings, including 24 steps, 5 epochs, 4 minibatches; saved optimizer/LR state remains authoritative |
+| Mechanics / controls | Identical full randomization, PD/action settings, gait clock and compliance bounds |
+| Physics / regularization | Identical per-method flags and weights; no loss re-enablement |
+| Network | Approved 40 -> 52 FiLM input with zero new columns/moments; action dimensions and all other weights retained |
+| Sampler | Only approved opt-in profile-finetune section added; families/bins and paired rejection unchanged |
+| Reward | Only agreed runtime sigma ramp, same reward weight |
+| Budget | 10000 additional updates from persisted origin; resume subtracts completed continuation updates |
+| Schedule | 1000 recovery / 1000 mixture ramp / 1500 sigma ramp / 6500 consolidation |
+| Runtime metadata | Separate output identity; next-update ceiling 33201 for PILOT; relative saves every 250 updates and boundaries; fresh simulator episodes on resume |
+
+The resolved configuration diff contains exactly `.environment.profile_finetune`
+and `.training.policy.film_profile_conditioning`. Original checkpoint fields are
+compared before simulation; runtime contract checks and optimizer-state checks
+remain in place. New continuation metadata stores the total budget explicitly.
+Missing budget metadata in older compatible continuations uses the documented
+10000-update contract; saved count/schedule/mode checks are not bypassed.
+
+Reproduce validation (no simulator):
+
+```bash
+SIMULATOR=isaaclab_b1z1_pact PYTHONPATH=. OMP_NUM_THREADS=1 \
+python -m pytest -q tests/test_pilot_finetune_variants.py \
+  tests/test_pilot_finetune_hardening.py tests/test_pilot_profile_finetune.py \
+  tests/test_isaaclab_container_launcher.py tests/test_b1z1_facet_launchers.py
+
+SIMULATOR=isaaclab_b1z1_pact PYTHONPATH=. OMP_NUM_THREADS=1 \
+python legged_gym/scripts/train_pilot_profile_finetune.py --variant 11 \
+  --iterations 10000 --num-envs 10240 --preflight-only \
+  --output-dir analysis/pilot_profile_finetune/unity_10000_preflight_new
+```
+
+The JUnit report and console log are retained under
+`analysis/pilot_profile_finetune/unity_10000_preflight/`. Real Slurm/Apptainer
+execution remains untested here. See the [launch instructions and full method/
+checkpoint table](pilot_profile_finetune_unity.md) for the renamed scripts.
+
 ## Launcher/Sampling/Resume Review (2026-12-01)
 
 Reviewed HEAD `eb3db87a54ea00ddba54f258f45a43fbdec4867c`, with the working

@@ -110,19 +110,20 @@ No reference or force-generator equations are changed.
 Activate the existing Isaac Lab environment and run from this worktree:
 
 ```bash
-CONTINUATION_UPDATES=5000
+CONTINUATION_UPDATES=10000
 SIMULATOR=isaaclab_b1z1_pact PYTHONPATH=. OMP_NUM_THREADS=1 \
 TORCHINDUCTOR_COMPILE_THREADS=1 \
 python -u legged_gym/scripts/train_pilot_profile_finetune.py \
   --checkpoint logs/b1z1/b1z1_pact_lab/Nov26_10-36-04_b1z1_pact_improved/model_23200.pt \
-  --iterations "$CONTINUATION_UPDATES" --num-envs 4096 --gpu cuda:1 \
+  --iterations "$CONTINUATION_UPDATES" --num-envs 10240 --gpu cuda:1 \
   --output-dir "logs/pilot_profile_finetune_$(date +%Y%m%d_%H%M%S)"
 ```
 
-`--freeze-updates`, `--mixture-updates`, and `--sigma-updates` configure a fresh
-continuation schedule. To resume, replace `--checkpoint` with
+Production retains 10,240 saved environments and the 1000/1000/1500 schedule.
+Reduced counts and compressed schedules require explicit `--smoke`. To resume,
+replace `--checkpoint` with
 `--resume RUN/continuation_002000.pt`; use a new output directory and the desired
-**total** continuation budget. The saved schedule and completed counter are
+**total** continuation budget of 10,000 updates. The saved schedule and completed counter are
 restored; conflicting explicit schedule overrides are rejected.
 
 ```bash

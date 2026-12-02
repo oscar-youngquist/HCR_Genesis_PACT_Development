@@ -28,13 +28,23 @@ done
 if [[ ${FINETUNE_SMOKE:-0} == 1 ]]; then
     updates=${CONTINUATION_UPDATES-12}; environments=${NUM_ENVS-64}
 else
-    updates=${CONTINUATION_UPDATES-5000}; environments=${NUM_ENVS-4096}
+    updates=${CONTINUATION_UPDATES-10000}; environments=${NUM_ENVS-10240}
 fi
 [[ "$updates" =~ ^[1-9][0-9]{0,8}$ && "$environments" =~ ^[1-9][0-9]{0,8}$ ]] || {
     echo "Positive integer continuation/environment budgets required" >&2; exit 2;
 }
 if [[ ${FINETUNE_SMOKE:-0} == 1 ]] && (( updates > 20 || environments < 64 || environments > 128 )); then
     echo "Smoke requires <=20 updates and 64--128 robots" >&2; exit 2
+fi
+if [[ ${FINETUNE_SMOKE:-0} != 1 ]]; then
+    [[ "$updates" == 10000 && "$environments" == 10240 ]] || {
+        echo "Production requires 10000 total continuation updates and 10240 saved environments; reductions require FINETUNE_SMOKE=1" >&2; exit 2;
+    }
+    for ((i=0; i<${#extra[@]}; i+=2)); do
+        expected=1000
+        [[ ${extra[i]} != --sigma-updates ]] || expected=1500
+        [[ ${extra[i+1]} == "$expected" ]] || { echo "Production schedule must remain 1000/1000/1500" >&2; exit 2; }
+    done
 fi
 PROJECT=${PROJECT:-/scratch/workspace/oyoungquist_umass_edu-hcr-b1z1-pact-training}
 export IMAGE=${IMAGE:-$PROJECT/containers/isaaclab-hcr-v2.sif}

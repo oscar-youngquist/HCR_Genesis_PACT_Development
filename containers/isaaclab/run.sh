@@ -62,6 +62,7 @@ REPO=$(realpath "$REPO")
 continuation_binds=()
 if [[ "$mode" == script && "$entry" == b1z1_pilot_profile_finetune_unity.sh ]]; then
     : "${PILOT_SOURCE_RUN:?Set PILOT_SOURCE_RUN to the manifest source run directory}"
+    [[ ! -e "$RUN_DIR" && ! -L "$RUN_DIR" ]] || { echo "Use a new job-specific RUN_DIR: $RUN_DIR" >&2; exit 2; }
     output=$(realpath -m "$RUN_DIR")
     runtime=$(realpath -m "${RUNTIME_DIR:-$RUN_DIR/runtime}")
     write_paths=("$output" "$runtime" "$REPO/logs" "$output/logs")
@@ -89,7 +90,13 @@ if [[ "$mode" == script && "$entry" == b1z1_pilot_profile_finetune_unity.sh ]]; 
         continuation_binds+=(--bind "$source_run:$destination:ro")
     done
 fi
-mkdir -p "$RUN_DIR" "$REPO/logs"
+if [[ "$mode" == script && "$entry" == b1z1_pilot_profile_finetune_unity.sh ]]; then
+    mkdir -p "$(dirname "$RUN_DIR")" "$REPO/logs"
+    # Atomically reserve the validated new directory, before any monitoring writes.
+    mkdir "$RUN_DIR"
+else
+    mkdir -p "$RUN_DIR" "$REPO/logs"
+fi
 RUN_DIR=$(realpath "$RUN_DIR")
 runtime=${RUNTIME_DIR:-$RUN_DIR/runtime}
 mkdir -p "$runtime" "$RUN_DIR/logs"
@@ -134,6 +141,39 @@ if [[ "$mode" == check ]]; then
     exec apptainer "${options[@]}" "$IMAGE" /opt/env/bin/python /opt/hcr-container/preflight.py "$task"
 fi
 if [[ "$mode" == script ]]; then
+    if [[ "$entry" == b1z1_pilot_profile_finetune_unity.sh ]]; then
+        # These diagnostics are shared by all seven jobs, only after path checks.
+        {
+            hostname; date
+            printf 'Launcher: %s\nRuntime: %s\n' "$REPO/containers/isaaclab/run.sh" "$runtime"
+            ls -ld "${PROJECT:-$REPO}" "$REPO" "$REPO/containers/isaaclab" "$RUN_DIR" "$runtime"
+            ls -l "$REPO/containers/isaaclab/run.sh"
+            findmnt -T "$REPO/containers/isaaclab" || true
+            findmnt -T "$runtime" || true
+            df -h "$runtime" "$RUN_DIR" || true
+            df -i "$runtime" "$RUN_DIR" || true
+        } | tee "$RUN_DIR/diagnostics.txt"
+        nvidia-smi --query-gpu=timestamp,index,uuid,utilization.gpu,memory.used,memory.total,power.draw \
+            --format=csv -l 5 > "$RUN_DIR/gpu_usage.csv" 2> "$RUN_DIR/gpu_monitor.err" &
+        monitor_pid=$!
+        cleanup() {
+            kill "$monitor_pid" 2>/dev/null || true
+            wait "$monitor_pid" 2>/dev/null || true
+        }
+        trap cleanup EXIT
+        apptainer "${options[@]}" "$IMAGE" /bin/bash "$entry" "$@" &
+        training_pid=$!
+        stop_training() {
+            kill -TERM "$training_pid" 2>/dev/null || true
+            wait "$training_pid" 2>/dev/null || true
+            exit "$1"
+        }
+        trap 'stop_training 130' INT
+        trap 'stop_training 143' TERM
+        status=0
+        wait "$training_pid" || status=$?
+        exit "$status"
+    fi
     exec apptainer "${options[@]}" "$IMAGE" /bin/bash "$entry" "$@"
 fi
 limits=()

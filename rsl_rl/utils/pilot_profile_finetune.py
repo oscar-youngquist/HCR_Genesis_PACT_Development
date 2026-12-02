@@ -144,7 +144,24 @@ class FrozenColumns:
         if self.frozen:self.clear()
 
 
-def state_metadata(origin, completed, schedule, method=None):
+def validate_execution(*, smoke, environments, saved_environments, updates, schedule, previous=None):
+    """Production preserves saved batch size and one fixed source-relative budget."""
+    for name,value in (('Environment count',environments),('Saved environment count',saved_environments),('Budget',updates)):
+        counter(value,name)
+        if value==0:raise ValueError(name+' must be positive')
+    if smoke:
+        if updates>20 or not 64<=environments<=128 or environments>saved_environments:
+            raise ValueError('Smoke requires <=20 updates and 64--128 robots, at most the saved count')
+    else:
+        if environments!=saved_environments:
+            raise ValueError(f'Production environment count {environments} differs from saved {saved_environments}; reductions require smoke mode')
+        if updates!=10000 or asdict(schedule)!=asdict(Schedule()):
+            raise ValueError('Production requires 10000 source-relative updates and the 1000/1000/1500 schedule')
+        if previous and previous.get('total_updates',10000)!=10000:
+            raise ValueError('Resume budget differs from the saved production budget')
+
+
+def state_metadata(origin, completed, schedule, method=None, total_updates=None):
     counter(origin,'Origin iteration');counter(completed,'Completed updates')
     result = dict(version=VERSION,origin_iteration=origin,completed_updates=completed,
                 schedule=asdict(schedule),film_input='40 preprocessed tracking + 12 current profile',
@@ -153,6 +170,10 @@ def state_metadata(origin, completed, schedule, method=None):
     if method is not None:
         result.update(method=deepcopy(method), observation_dim=method['observation_dim'],
                       history_frames=method['history_frames'], action_dim=method['action_dim'])
+    if total_updates is not None:
+        counter(total_updates,'Continuation budget')
+        if total_updates<completed:raise ValueError('Completed updates exceed budget')
+        result['total_updates']=total_updates
     return result
 
 
@@ -164,6 +185,9 @@ def validate_resume(checkpoint):
     if checkpoint['iteration']!=state['origin_iteration']+state['completed_updates']:
         raise ValueError('Continuation counters disagree')
     schedule=Schedule(**state['schedule'])
+    if 'total_updates' in state:
+        counter(state['total_updates'],'Continuation budget')
+        if state['total_updates']<state['completed_updates']:raise ValueError('Completed updates exceed budget')
     training=checkpoint['training_state'];policy=training['contract']['training']['policy']
     counter(training['next_iteration'],'Next iteration')
     if training['next_iteration']!=checkpoint['iteration']:raise ValueError('Continuation counters disagree')

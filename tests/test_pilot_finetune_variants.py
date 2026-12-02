@@ -120,7 +120,7 @@ def dispatch(tmp_path):
     tools.mkdir(parents=True);scripts.mkdir(parents=True)
     for name in ('run.sh','launch_pilot_profile_finetune.sh','pilot_profile_finetune_manifest.json'):
         shutil.copy2(ROOT/'containers/isaaclab'/name,tools/name)
-    for script in (ROOT/'containers/isaaclab').glob('profile_finetune_*.sbatch'):
+    for script in (ROOT/'containers/isaaclab').glob('*__finetune.sbatch'):
         shutil.copy2(script,tools/script.name)
     for name in ('b1z1_pilot_profile_finetune_unity.sh','train_pilot_profile_finetune.py'):
         shutil.copy2(ROOT/'legged_gym/scripts'/name,scripts/name)
@@ -129,6 +129,20 @@ def dispatch(tmp_path):
     fake.write_text('#!/bin/bash\n[[ "$*" == "load apptainer/latest" ]] || exit 2\necho MODULE_LOADED\n');fake.chmod(0o755)
     fake=tmp_path/'srun'
     fake.write_text('#!/bin/bash\n[[ "$SLURM_EXPORT_ENV" == ALL ]] || exit 2\necho SRUN_EXPORT_ALL\nexec "$@"\n');fake.chmod(0o755)
+    fake=tmp_path/'nvidia-smi'
+    fake.write_text(f'#!{sys.executable}\n'+'''
+import os,signal,sys,time
+from pathlib import Path
+p=Path(os.environ['RUN_DIR'])
+(p/'monitor.pid').write_text(str(os.getpid()))
+def stop(*args):
+    (p/'monitor.stopped').touch()
+    sys.exit(0)
+signal.signal(signal.SIGTERM,stop)
+assert sys.argv[-2:]==['-l','5']
+print('timestamp,index,uuid,utilization.gpu,memory.used,memory.total,power.draw',flush=True)
+while True:time.sleep(.05)
+''');fake.chmod(0o755)
     # Execute the real two shell dispatchers and real parser, mock only Apptainer/Python runtime.
     fake=tmp_path/'apptainer'
     fake.write_text(f'#!{sys.executable}\n'+'''
@@ -147,7 +161,7 @@ parse=argparse.ArgumentParser.parse_args
 def capture(self,*a,**kw):
     value=parse(self,*a,**kw)
     print(json.dumps(dict(parsed=vars(value),visibility=os.environ['CUDA_VISIBLE_DEVICES'],simulator=os.environ['SIMULATOR']),default=str))
-    raise SystemExit(0)
+    raise SystemExit(int(os.environ.get('MOCK_TRAIN_STATUS','0')))
 argparse.ArgumentParser.parse_args=capture
 runpy.run_path(sys.argv[0],run_name='__main__')
 ''');fake.chmod(0o755)
@@ -155,10 +169,11 @@ runpy.run_path(sys.argv[0],run_name='__main__')
         PROJECT=str(tmp_path/'project'),RUN_DIR=str(tmp_path/'new output'),CHECKPOINT_ROOT=str(tmp_path/'source runs'),
         RUNTIME_DIR=str(tmp_path/'runtime'),CUDA_VISIBLE_DEVICES='GPU-scheduler-uuid',
         NUM_ENVS='64',CONTINUATION_UPDATES='12',FINETUNE_SMOKE='1')
+    Path(env['PROJECT']).mkdir()
     for key in ('CONTINUATION_RESUME','PILOT_RESUME_RUN','PREFLIGHT_ONLY','NVIDIA_ICD_FILE'):
         env.pop(key,None)
     def run(variant,*args):
-        script=next(tools.glob(f'profile_finetune_ab{variant}_*.sbatch'))
+        script=next(tools.glob(f'*__ab{variant}-*__finetune.sbatch'))
         return subprocess.run(['bash',str(script),*args],
                               env=env,capture_output=True,text=True)
     return env,run
@@ -200,8 +215,52 @@ def test_missing_source_and_device_checks(dispatch):
 
 
 def test_all_shell_syntax():
-    scripts=list((ROOT/'containers/isaaclab').glob('profile_finetune_*.sbatch'))
+    scripts=list((ROOT/'containers/isaaclab').glob('*__finetune.sbatch'))
     assert len(scripts)==7
     scripts += [ROOT/'containers/isaaclab/run.sh',ROOT/'containers/isaaclab/launch_pilot_profile_finetune.sh',
                 ROOT/'legged_gym/scripts/b1z1_pilot_profile_finetune_unity.sh']
     for script in scripts:subprocess.run(['bash','-n',str(script)],check=True)
+
+
+@pytest.mark.parametrize('variant',IDS)
+def test_production_dispatch_preserves_original_count_and_budget(dispatch,variant):
+    env,run=dispatch;entry=manifest_entry(variant)
+    env.pop('NUM_ENVS');env.pop('CONTINUATION_UPDATES');env.pop('FINETUNE_SMOKE')
+    source=Path(env['CHECKPOINT_ROOT'])/entry['checkpoint'];source.parent.mkdir(parents=True);source.touch()
+    result=run(variant);assert result.returncode==0,result.stderr
+    parsed=[json.loads(line) for line in result.stdout.splitlines() if line.startswith('{')][-1]['parsed']
+    assert parsed['iterations']==10000 and parsed['num_envs']==10240 and not parsed['smoke']
+    assert (parsed['freeze_updates'],parsed['mixture_updates'],parsed['sigma_updates'])==(1000,1000,1500)
+    assert parsed['variant']==variant and parsed['gpu']=='cuda:0'
+    script=next((ROOT/'containers/isaaclab').glob(f'*__ab{variant}-*__finetune.sbatch'))
+    text=script.read_text()
+    assert script.name.startswith(entry['label']+'__') and '--job-name='+entry['label']+'__' in text
+    for setting in ('--time=5-00:00:00','--mail-user=oyoungquist@umass.edu','--mail-type=BEGIN,END,FAIL'):
+        assert setting in text
+
+
+@pytest.mark.parametrize('status',[0,37])
+def test_monitor_cleanup_and_training_exit_status(dispatch,status):
+    env,run=dispatch;source=Path(env['CHECKPOINT_ROOT'])/manifest_entry(11)['checkpoint']
+    source.parent.mkdir(parents=True);source.touch();env['MOCK_TRAIN_STATUS']=str(status)
+    result=run(11);assert result.returncode==status,result.stderr
+    output=Path(env['RUN_DIR'])
+    assert (output/'diagnostics.txt').is_file() and (output/'gpu_usage.csv').is_file()
+    assert (output/'monitor.stopped').is_file()
+    with pytest.raises(ProcessLookupError):os.kill(int((output/'monitor.pid').read_text()),0)
+
+
+@pytest.mark.parametrize('setting,value',[('NUM_ENVS','4096'),('NUM_ENVS','64'),('CONTINUATION_UPDATES','5000')])
+def test_production_rejects_smoke_sized_overrides(dispatch,setting,value):
+    env,run=dispatch;env.update(FINETUNE_SMOKE='0',NUM_ENVS='10240',CONTINUATION_UPDATES='10000')
+    env[setting]=value
+    result=run(11)
+    assert result.returncode!=0 and 'Production requires' in result.stderr
+    assert not Path(env['RUN_DIR']).exists() and not Path(env['RUNTIME_DIR']).exists()
+
+
+def test_production_rejects_compressed_schedule_before_launch(dispatch):
+    env,run=dispatch;env.update(FINETUNE_SMOKE='0',NUM_ENVS='10240',CONTINUATION_UPDATES='10000')
+    result=run(11,'--freeze-updates=1')
+    assert result.returncode!=0 and 'Production schedule' in result.stderr
+    assert not Path(env['RUN_DIR']).exists()

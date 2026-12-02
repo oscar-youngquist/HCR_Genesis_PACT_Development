@@ -63,18 +63,19 @@ def main():
     p.add_argument('--checkpoint',action=SingleValue,type=Path,default=ROOT/'logs/b1z1/b1z1_pact_lab/Nov26_10-36-04_b1z1_pact_improved/model_23200.pt')
     p.add_argument('--resume',action=SingleValue,type=Path,help='Resume a migrated full-state checkpoint; schedule is restored')
     p.add_argument('--iterations',action=SingleValue,type=int,required=True,help='Total continuation budget, not additional updates on resume')
-    p.add_argument('--num-envs','--num_envs',action=SingleValue,type=int,default=4096);p.add_argument('--gpu',action=SingleValue,default='cuda:1')
+    p.add_argument('--num-envs','--num_envs',action=SingleValue,type=int,default=None);p.add_argument('--gpu',action=SingleValue,default='cuda:1')
     p.add_argument('--output-dir',action=SingleValue,type=Path,required=True);p.add_argument('--smoke',action='store_true')
     p.add_argument('--freeze-updates',action=SingleValue,type=int,default=1000);p.add_argument('--mixture-updates',action=SingleValue,type=int,default=1000)
     p.add_argument('--sigma-updates',action=SingleValue,type=int,default=1500);p.add_argument('--preflight-only',action='store_true')
     args=p.parse_args()
+    if args.num_envs is None:args.num_envs=64 if args.smoke else 10240
     if args.iterations<1 or args.num_envs<1:p.error('Positive budgets required')
     if args.smoke and (args.iterations>20 or not 64<=args.num_envs<=128):p.error('Smoke requires <=20 updates and 64--128 robots')
     if args.output_dir.exists():raise FileExistsError('Use a new output directory')
     os.environ['SIMULATOR']='isaaclab_b1z1_pact'
     os.environ.setdefault('TORCHINDUCTOR_COMPILE_THREADS','1')
     import torch
-    from rsl_rl.utils.pilot_profile_finetune import Schedule,migrate,FrozenColumns,state_metadata,validate_resume,WEIGHT
+    from rsl_rl.utils.pilot_profile_finetune import Schedule,migrate,FrozenColumns,state_metadata,validate_resume,validate_execution,WEIGHT
     from rsl_rl.utils.pilot_finetune_manifest import manifest_entry,validate_method
     from legged_gym.scripts.train_pilot_continuation import resize_progress,differences
     from legged_gym.scripts.eval_b1z1_pilot_compliance import restore_sections
@@ -113,7 +114,8 @@ def main():
     restore_sections(cfg,saved['environment']);restore_sections(train,saved['training'])
     cfg._compliance_layout_added=True
     old_count=cfg.env.num_envs
-    if args.num_envs>old_count:raise ValueError('Use equal or reduced env count for stratified progress migration')
+    validate_execution(smoke=args.smoke,environments=args.num_envs,saved_environments=old_count,
+        updates=args.iterations,schedule=schedule,previous=previous if args.resume else None)
     cfg.env.num_envs=args.num_envs;train.policy.film_profile_conditioning=True
     if not args.resume:
         cfg.profile_finetune=dict(version=1,smoke=args.smoke,family_weights=[.3,.3,.2,.1,.1],
@@ -124,6 +126,17 @@ def main():
     train.runner.resume=False;train.runner.experiment_name=entry['task']+'_profile_finetune';train.runner.run_name='profile_film_v1'
     train.policy.pretrained_path=None
     config=class_to_dict(train)
+    # Compare the resolved saved contract before simulation, not just defaults.
+    from rsl_rl.utils.b1z1_training_checkpoint import RUNTIME
+    compared_training=copy.deepcopy(config)
+    compared_training['runner']={k:v for k,v in compared_training['runner'].items() if k not in RUNTIME}
+    config_changes=differences(dict(environment=saved['environment'],training=saved['training']),
+        dict(environment=class_to_dict(cfg),training=compared_training))
+    approved={'.training.policy.film_profile_conditioning'}
+    if args.smoke:approved.add('.environment.env.num_envs')
+    bad=[d for d in config_changes if d['path'] not in approved
+         and not (d['path']=='.environment.profile_finetune' and not args.resume)]
+    if bad:raise ValueError('Unapproved resolved configuration differences: '+json.dumps(bad))
     # Strict network/Adam preflight before constructing a simulator or dynamics backend.
     from legged_gym.scripts.eval_b1z1_exp1 import build_actor
     from rsl_rl.utils.pilot_finetune_manifest import validate_optimizer_shapes
@@ -137,7 +150,7 @@ def main():
     args.output_dir.mkdir(parents=True)
     report=dict(status='preflight',command=[sys.executable,*sys.argv],checkpoint=str(path),
         sha256=shared.file_hash(path),origin_iteration=origin,method=method,manifest_entry=entry,
-        schedule=state_metadata(origin,completed,schedule,method),
+        schedule=state_metadata(origin,completed,schedule,method,args.iterations),
         source_revision=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip(),
         requested_total_updates=args.iterations,already_completed=completed,
         saved_num_envs=old_count,num_envs=args.num_envs,smoke=args.smoke,
@@ -147,6 +160,13 @@ def main():
     print(json.dumps(dict(method=method,checkpoint=str(path),sha256=report['sha256'],
         schedule=report['schedule'],output=str(args.output_dir)),indent=2),flush=True)
     dump(args.output_dir/'report.json',report)
+    dump(args.output_dir/'configuration_comparison.json',dict(
+        saved_environment_count=old_count,resolved_environment_count=args.num_envs,
+        source_relative_budget=args.iterations,already_completed=completed,remaining_updates=args.iterations-completed,
+        differences=config_changes,runtime_changes=dict(experiment_name=train.runner.experiment_name,
+            run_name=train.runner.run_name,max_iterations=train.runner.max_iterations,
+            relative_save_interval=250,resume='full learning state, fresh physical episodes'),
+        schedule=state_metadata(origin,completed,schedule,method,args.iterations)))
     dump(args.output_dir/'resolved_environment.json',class_to_dict(cfg));dump(args.output_dir/'resolved_training.json',config)
     sources=['rsl_rl/modules/actor_critic_b1z1_pact.py','rsl_rl/runners/b1z1_pact_runner.py',
         'rsl_rl/utils/pilot_profile_finetune.py','rsl_rl/utils/pilot_finetune_manifest.py','legged_gym/envs/b1z1/pilot_profile_finetune.py',
@@ -182,7 +202,7 @@ def main():
                     native=Path(tmp)/'native.pt'
                     super().save(native,iteration)
                     record=torch.load(native,map_location='cpu',weights_only=False)
-                record['pilot_profile_finetune']=state_metadata(origin,record['iteration']-origin,schedule,method)
+                record['pilot_profile_finetune']=state_metadata(origin,record['iteration']-origin,schedule,method,args.iterations)
                 record['pilot_profile_finetune']['sampler_counters']=env.interactions.counters.cpu()
                 atomic_save(record,path)
 
@@ -211,7 +231,7 @@ def main():
         delta=differences(state['training_state']['contract'],actual)
         def allowed(d):
             if d['path'].startswith('.environment.profile_finetune'):return not args.resume
-            if d['path']=='.environment.env.num_envs':return True
+            if d['path']=='.environment.env.num_envs':return args.smoke
             if d['path'] in ('.grf_semantics.contact_capacity_total','.grf_semantics.sensor_count'):
                 return d['old']*args.num_envs==d['new']*old_count
             return False

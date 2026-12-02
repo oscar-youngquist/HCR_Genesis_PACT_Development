@@ -5,7 +5,7 @@ from types import SimpleNamespace as NS
 import pytest
 import torch
 from rsl_rl.modules.actor_critic_b1z1_pact import ActorCriticB1Z1PACT
-from rsl_rl.utils.pilot_profile_finetune import Schedule,migrate,FrozenColumns,WEIGHT,state_metadata,validate_resume
+from rsl_rl.utils.pilot_profile_finetune import Schedule,migrate,FrozenColumns,WEIGHT,state_metadata,validate_resume,validate_execution
 from legged_gym.envs.b1z1.pilot_profile_finetune import sample_poses,stratified_bins,TargetedInteractions
 
 
@@ -89,6 +89,27 @@ def test_schedule_boundaries(i,phase,fraction,sigma):
     result=Schedule().at(i)
     assert result['phase']==phase and result['targeted_fraction']==pytest.approx(fraction)
     assert result['tracking_ee_sigma']==pytest.approx(sigma)
+
+
+@pytest.mark.parametrize('completed',[0,999,1000,1999,2000,3499,3500,9999])
+def test_fixed_production_budget_survives_resume(completed):
+    meta=state_metadata(23201,completed,Schedule(),total_updates=10000)
+    validate_execution(smoke=False,environments=10240,saved_environments=10240,
+        updates=10000,schedule=Schedule(**meta['schedule']),previous=meta)
+    assert meta['total_updates']-completed==10000-completed
+    assert meta['origin_iteration']+meta['total_updates']==33201
+
+
+@pytest.mark.parametrize('change',[dict(environments=4096),dict(saved_environments=4096),
+    dict(updates=12000),dict(schedule=Schedule(1,2,2)),dict(previous={'total_updates':5000})])
+def test_production_cannot_reduce_count_restart_budget_or_compress_schedule(change):
+    args=dict(smoke=False,environments=10240,saved_environments=10240,updates=10000,schedule=Schedule())
+    args.update(change)
+    with pytest.raises(ValueError):validate_execution(**args)
+
+
+def test_reduced_smoke_count_and_compressed_schedule_are_explicit():
+    validate_execution(smoke=True,environments=64,saved_environments=10240,updates=12,schedule=Schedule(1,2,2))
 
 
 def test_bins_balance_partial_calls_and_reproducibility():
@@ -197,7 +218,7 @@ def test_final_checkpoint_publication_includes_metadata_atomically(tmp_path):
     node=next(n for n in ast.walk(ast.parse(source.read_text())) if isinstance(n,ast.ClassDef) and n.name=='Runner')
     class Native:
         def save(self,path,iteration=None):torch.save({'iteration':iteration},path)
-    context=dict(B1Z1PACTRunner=Native,torch=torch,Path=Path,tempfile=tempfile,args=NS(output_dir=tmp_path),
+    context=dict(B1Z1PACTRunner=Native,torch=torch,Path=Path,tempfile=tempfile,args=NS(output_dir=tmp_path,iterations=10000),
         atomic_save=atomic_save,state_metadata=state_metadata,origin=100,schedule=Schedule(),method=None,
         env=NS(interactions=NS(counters=torch.arange(5))))
     exec(compile(ast.Module(body=[node],type_ignores=[]),str(source),'exec'),context)
