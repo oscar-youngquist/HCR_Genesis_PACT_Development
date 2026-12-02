@@ -75,7 +75,7 @@ class RolloutStoragePACT:
             self.__init__()
 
     # We want all of the actions and associated data formatted in the Model kinematic definition - [FR, FL, RR, RL]
-    def __init__(self, num_envs, num_transitions_per_env, obs_shape, critic_obs_shape, sinle_critc_obs_shape, obs_hist_shape, actions_shape, explicit_shape, grf_shape, wb_shape, device="cpu", *, store_legacy_pinn_dynamics=True, latent_noise_dim=None):
+    def __init__(self, num_envs, num_transitions_per_env, obs_shape, critic_obs_shape, sinle_critc_obs_shape, obs_hist_shape, actions_shape, explicit_shape, grf_shape, wb_shape, device="cpu", *, store_legacy_pinn_dynamics=True, store_legacy_history=True, latent_noise_dim=None):
 
         self.device = device
 
@@ -111,14 +111,14 @@ class RolloutStoragePACT:
         self.num_envs = num_envs
 
         # PINN specific stuff
-        self.prev_obs       = torch.zeros(num_transitions_per_env, num_envs, *obs_shape, device=self.device)
-        self.prev_obs_hist  = torch.zeros(num_transitions_per_env, num_envs, *obs_hist_shape, device=self.device)
-        self.pprev_obs      = torch.zeros(num_transitions_per_env, num_envs, *obs_shape, device=self.device)
-        self.pprev_obs_hist = torch.zeros(num_transitions_per_env, num_envs, *obs_hist_shape, device=self.device)
+        self.prev_obs       = torch.zeros(num_transitions_per_env, num_envs, *obs_shape, device=self.device) if store_legacy_history else None
+        self.prev_obs_hist  = torch.zeros(num_transitions_per_env, num_envs, *obs_hist_shape, device=self.device) if store_legacy_history else None
+        self.pprev_obs      = torch.zeros(num_transitions_per_env, num_envs, *obs_shape, device=self.device) if store_legacy_history else None
+        self.pprev_obs_hist = torch.zeros(num_transitions_per_env, num_envs, *obs_hist_shape, device=self.device) if store_legacy_history else None
 
         self.wb_contact_forces = torch.zeros(
             num_transitions_per_env, num_envs, *wb_shape, device=self.device
-        )
+        ) if store_legacy_history else None
         # Legacy PACT consumes these Pinocchio tensors directly. HardPACT
         # reconstructs detached mechanics once per rollout update, so keeping
         # T x N copies would waste both VRAM and gather bandwidth.
@@ -238,13 +238,18 @@ class RolloutStoragePACT:
             self.latent_boot_mask[self.step].copy_(transition.latent_boot_mask)
 
         #  - PINN stuff
-        self.prev_obs[self.step].copy_(transition.prev_obs)
-        self.prev_obs_hist[self.step].copy_(transition.prev_obs_hist)
+        if self.prev_obs is not None:
+            self.prev_obs[self.step].copy_(transition.prev_obs)
+        if self.prev_obs_hist is not None:
+            self.prev_obs_hist[self.step].copy_(transition.prev_obs_hist)
 
-        self.pprev_obs[self.step].copy_(transition.pprev_obs)
-        self.pprev_obs_hist[self.step].copy_(transition.pprev_obs_hist)
+        if self.pprev_obs is not None:
+            self.pprev_obs[self.step].copy_(transition.pprev_obs)
+        if self.pprev_obs_hist is not None:
+            self.pprev_obs_hist[self.step].copy_(transition.pprev_obs_hist)
         
-        self.wb_contact_forces[self.step].copy_(transition.wb_contact_forces)
+        if self.wb_contact_forces is not None:
+            self.wb_contact_forces[self.step].copy_(transition.wb_contact_forces)
         if self.store_legacy_pinn_dynamics:
             self.wb_mass_mats[self.step].copy_(transition.wb_mass_mat)
             self.wb_bias_vecs[self.step].copy_(transition.wb_bias_vec)
@@ -413,12 +418,12 @@ class RolloutStoragePACT:
         dones = self.dones.flatten(0, 1)
 
         # PINN stuff
-        prev_obs      = self.prev_obs.flatten(0, 1)
-        prev_obs_hist = self.prev_obs_hist.flatten(0, 1)
-        pprev_obs      = self.pprev_obs.flatten(0, 1)
-        pprev_obs_hist = self.pprev_obs_hist.flatten(0, 1)
+        prev_obs      = self.prev_obs.flatten(0, 1) if self.prev_obs is not None else None
+        prev_obs_hist = self.prev_obs_hist.flatten(0, 1) if self.prev_obs_hist is not None else None
+        pprev_obs      = self.pprev_obs.flatten(0, 1) if self.pprev_obs is not None else None
+        pprev_obs_hist = self.pprev_obs_hist.flatten(0, 1) if self.pprev_obs_hist is not None else None
 
-        gt_forces     = self.wb_contact_forces.flatten(0,1)
+        gt_forces     = self.wb_contact_forces.flatten(0,1) if self.wb_contact_forces is not None else None
         wb_mass_mats = (
             self.wb_mass_mats.flatten(0, 1)
             if self.wb_mass_mats is not None else None
@@ -470,9 +475,9 @@ class RolloutStoragePACT:
 
 
                 # PINN stuff
-                prev_obs_batch      = prev_obs[batch_idx]
-                prev_obs_hist_batch = prev_obs_hist[batch_idx]
-                gt_forces_batch     = gt_forces[batch_idx]
+                prev_obs_batch      = prev_obs[batch_idx] if prev_obs is not None else None
+                prev_obs_hist_batch = prev_obs_hist[batch_idx] if prev_obs_hist is not None else None
+                gt_forces_batch     = gt_forces[batch_idx] if gt_forces is not None else None
                 mass_mat_batch = (
                     wb_mass_mats[batch_idx] if wb_mass_mats is not None else None
                 )
@@ -483,8 +488,8 @@ class RolloutStoragePACT:
                     torso_accs[batch_idx] if torso_accs is not None else None
                 )
 
-                pprev_obs_batch = pprev_obs[batch_idx]
-                pprev_obs_hist_batch = pprev_obs_hist[batch_idx]
+                pprev_obs_batch = pprev_obs[batch_idx] if pprev_obs is not None else None
+                pprev_obs_hist_batch = pprev_obs_hist[batch_idx] if pprev_obs_hist is not None else None
 
                 if self.hard_pact_fields is not None:
                     self.current_hard_pact_batch = {

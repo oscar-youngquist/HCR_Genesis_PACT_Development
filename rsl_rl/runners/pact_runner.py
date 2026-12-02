@@ -210,9 +210,11 @@ class OnPolicyRunnerPACT:
                               [reconstruction_dim], [self.env.num_obs_hist*self.env.num_obs], \
                               [getattr(actor_critic, "num_policy_actions", 2*self.env.num_actions)], [self.env.num_exp_labels], [self.cfg["grf_dim"]], [self.env.wb_dim])
         if self.is_hard_pact:
+            self.env._action_replay_required = not self.alg.compact_coupled_ppo
             delay_range = self.env.cfg.domain_rand.ctrl_delay_step_range
             self.env._actor_fk_enabled = self.alg.actor_regularizers.lambda_fk > 0
-            self.alg.storage.configure_action_replay(int(delay_range[1]))
+            if not self.alg.compact_coupled_ppo:
+                self.alg.storage.configure_action_replay(int(delay_range[1]))
             # Limits are backend properties, not learned transition data.
             # Bind them once so PPO minibatches carry only the previous torque
             # needed by the rate constraint, minimizing persistent GPU memory.
@@ -324,6 +326,9 @@ class OnPolicyRunnerPACT:
             if self.is_hard_pact: self._checkpoint_update_in_progress = True
             qp_profile = None
             if self.is_hard_pact:
+                if hasattr(self.env, "begin_finetune_iteration"):
+                    for key, value in self.env.begin_finetune_iteration(it).items():
+                        if self.writer is not None: self.writer.add_scalar(key, value, it)
                 self.env._terrain_curriculum_iteration = it
                 self._set_hard_pact_qp_iteration(it)
                 self.env.begin_command_curriculum_iteration()
@@ -350,9 +355,13 @@ class OnPolicyRunnerPACT:
                     # extract previous observations (obs_{t-1}) BEFORE running env.step()
                     #     as env.step() takes the obs_t (used below to get a_t) and sets obs_{t-1} = obs_t before computing obs_{t+1}
                     #     NOTE - tracking the last obs across episode resets is handled in the env class
-                    prev_obs, prev_obs_hist, pprev_obs, pprev_obs_hist = self.env.get_prev_obs()
-                    prev_obs, prev_obs_hist = prev_obs.to(self.device), prev_obs_hist.to(self.device)
-                    pprev_obs, pprev_obs_hist = pprev_obs.to(self.device), pprev_obs_hist.to(self.device)
+                    if self.alg.storage.prev_obs is None:
+                        prev_obs = prev_obs_hist = pprev_obs = pprev_obs_hist = None
+                    else:
+                        prev_obs, prev_obs_hist, pprev_obs, pprev_obs_hist = self.env.get_prev_obs()
+                        prev_obs, prev_obs_hist = prev_obs.to(self.device), prev_obs_hist.to(self.device)
+                        pprev_obs, pprev_obs_hist = pprev_obs.to(self.device), pprev_obs_hist.to(self.device)
+
 
                     # Call the algorithms act() method to store current transition data and predict actions
                     with torch.inference_mode(), torch.amp.autocast(
@@ -376,17 +385,20 @@ class OnPolicyRunnerPACT:
                     critic_obs = privileged_obs if privileged_obs is not None else obs
                     
                     # get the PINN specific data
-                    gt_forces, mass_mats, bias_vecs, torso_acc = self.env.get_pinn_wb_dynamics()
-                    gt_forces = gt_forces.to(self.device)
-                    if not self.is_hard_pact:
-                        mass_mats = mass_mats.to(self.device)
-                        bias_vecs = bias_vecs.to(self.device)
-                        torso_acc = torso_acc.to(self.device)
+                    if self.alg.storage.wb_contact_forces is None:
+                        gt_forces = mass_mats = bias_vecs = torso_acc = None
                     else:
-                        # HardPACT builds its own detached mechanics cache;
-                        # these legacy rollout tensors must not be copied or
-                        # transferred into storage.
-                        mass_mats = bias_vecs = torso_acc = None
+                        gt_forces, mass_mats, bias_vecs, torso_acc = self.env.get_pinn_wb_dynamics()
+                        gt_forces = gt_forces.to(self.device)
+                        if not self.is_hard_pact:
+                            mass_mats = mass_mats.to(self.device)
+                            bias_vecs = bias_vecs.to(self.device)
+                            torso_acc = torso_acc.to(self.device)
+                        else:
+                            # HardPACT builds its own detached mechanics cache;
+                            # these legacy rollout tensors must not be copied or
+                            # transferred into storage.
+                            mass_mats = bias_vecs = torso_acc = None
 
                     # move everything to the correct device
                     obs, critic_obs, obs_hist, exp_labels, rewards, dones, grfs = obs.to(self.device), critic_obs.to(self.device), \

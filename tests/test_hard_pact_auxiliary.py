@@ -26,11 +26,12 @@ from legged_gym.envs.go2.go2_hard_pact.deployment import calculate_physics_head_
 from legged_gym.envs.go2.go2_hard_pact.go2_hard_pact_config import GO2HardPACTCfg
 
 
-def make_modules():
+def make_modules(ablation_features="full"):
     torch.manual_seed(7)
     gains = calculate_physics_head_gains(GO2HardPACTCfg())
     actor = ActorCritic_HardPACT(
         num_actor_obs=57, num_critic_obs=95, num_actions=12,
+        ablation_features=ablation_features,
         actor_layers=[32, 16], critic_layers=[32, 16],
         cenet_in_dim=57 * 20, cenet_enc_layers=[32, 16],
         cenet_explicit_layers=[16, 16],

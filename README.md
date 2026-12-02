@@ -44,6 +44,12 @@ It covers obtaining/transferring the runtime and source bundle, GPU selection,
 preflight/smoke checks, full training, persistent host-side checkpoints and
 TensorBoard logs, and checkpoint resume. No host Conda environment is required.
 
+### HardPACT TorchScript and native-QP handoff
+
+See the [Nov29 deployment export guide](deployments/nov29/README.rst) for the
+scripted policy API, full-substep QP equations, native solver conformance vectors,
+and C++ integration example. Generated models/bundles are intentionally gitignored.
+
 The guide reuses the private `isaaclab-hcr-v2.sif` runtime; it does not download
 or build the image automatically. See [executed validation and limitations](containers/isaaclab/COMPARISONS_VALIDATION.md)
 for the tested versions and bounded GPU smoke results.

@@ -544,11 +544,13 @@ class ActorCritic_HardPACT(nn.Module):
 
     # method used during simulated training
     @torch.jit.ignore
-    def act(self, obs, obs_history, latent_noise=None, latent_boot_mask=None, **kwargs):
+    def act(self, obs, obs_history, latent_noise=None, latent_boot_mask=None, feature_grad_enabled=True, **kwargs):
         # Call the forward method of the context encoder
-        mean, logvar, z, torso_velo = self.cenet_enc_forward(
-            obs_history, latent_noise=latent_noise
-        )
+        with torch.set_grad_enabled(torch.is_grad_enabled() and feature_grad_enabled):
+            mean, logvar, z, torso_velo = self.cenet_enc_forward(
+                obs_history, latent_noise=latent_noise
+            )
+
         
         # Training uses the reparameterized content sample. The explicit
         # estimate is a sibling encoder branch and therefore does not depend
