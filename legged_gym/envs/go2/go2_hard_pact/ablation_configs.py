@@ -25,6 +25,7 @@ def make_hard_pact_variant_configs(variant_id: str | None, backend: str):
     class EnvCfg(GO2HardPACTCfg):
         ablation_variant = variant_id
         task_backend = backend
+        store_legacy_history = False
 
         if backend == "isaaclab":
             class sim(GO2HardPACTCfg.sim):
@@ -87,14 +88,14 @@ def make_rss_hard_pact_configs(variant):
     class EnvCfg(BaseEnv):
         ablation_variant = features.variant_id
         action_mode = features.action_mode
-        store_legacy_history = variant not in ("pos_ppo", "coupled_ppo")
+        store_legacy_history = False
 
     class PPOCfg(BasePPO):
         ablation_variant = features.variant_id
 
         class algorithm(BasePPO.algorithm):
             ablation_variant = features.variant_id
-            if variant in ("pos_ppo", "coupled_ppo"):
+            if variant in ("pos_ppo", "coupled_ppo", "guided_no_qp"):
                 pcgrad_diagnostics_enabled = False
                 ppo_latent_diagnostics_enabled = False
             bard_inverse_enabled = False

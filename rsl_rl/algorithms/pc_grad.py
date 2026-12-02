@@ -16,7 +16,7 @@ class PCGrad:
     cannot change them through momentum or weight decay.
     """
 
-    def __init__(self, optimizer, reduction="mean", *, owned_only=False):
+    def __init__(self, optimizer, reduction="mean", *, owned_only=False, retain_graph=True):
         if reduction not in ("mean", "sum"):
             raise ValueError("reduction must be 'mean' or 'sum'")
         self._optim = optimizer
@@ -24,6 +24,7 @@ class PCGrad:
         # Opt-in for disjoint optimizers sharing one graph. Legacy callers
         # retain backward() semantics; owned VJPs never overwrite peers' grads.
         self._owned_only = owned_only
+        self.retain_graph = retain_graph
         self.last_objective_grads = None
         self.last_merged_grad = None
         self.last_has_grads = None
@@ -165,15 +166,15 @@ class PCGrad:
 
     def _pack_grad(self, objectives):
         grads, shapes, has_grads, parameter_masks = [], [], [], []
-        for objective in objectives:
+        for index, objective in enumerate(objectives):
             self._optim.zero_grad(set_to_none=True)
             if self._owned_only:
                 parameters = [p for group in self._optim.param_groups for p in group["params"] if p.requires_grad]
-                gradients = torch.autograd.grad(objective, parameters, retain_graph=True, allow_unused=True)
+                gradients = torch.autograd.grad(objective, parameters, retain_graph=self.retain_graph or index < len(objectives)-1, allow_unused=True)
                 for parameter, gradient in zip(parameters, gradients):
                     parameter.grad = gradient
             else:
-                objective.backward(retain_graph=True)
+                objective.backward(retain_graph=self.retain_graph or index < len(objectives)-1)
             grad, shape, has_grad, parameter_has_grad = self._retrieve_grad()
             grads.append(self._flatten_grad(grad))
             shapes.append(shape)
