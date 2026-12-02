@@ -70,6 +70,62 @@ the one-time startup for its fresh physical episodes, not for restored histories
 
 ## Curriculum and checkpoint semantics
 
+### Reset inference optimization
+
+`LiquidSurrogate` defaults to tracked `rsl_rl/liquid_tcn_reset.py` for reset
+prefill. It processes the same R−1 repeated reset-motion samples through causal
+convolutions in parallel, writes convolution-input and post-FiLM attention rings
+at the existing cursor, and skips attention fusion/output heads during prefill.
+It does not skip the initial padding transients or synthesize real history.
+Property-bank embeddings/FiLM coefficients are encoded once; resets gather only
+selected rows. Input staging is reused and temporary sequence activations are
+bounded to 64 environments per chunk. Unselected cache rows/cursor remain intact.
+
+The exported bundle, weights, normalizations, real-step burn-in/fade, sampling RNG,
+checkpoint contracts and ordinary streaming inference are unchanged. This is
+mathematical/numerical parity, not bitwise float32 equivalence: sequence and
+streaming kernels use different reduction orders. Tests cover strict float64
+parity (1e-10), float32 physical-output bounds through a complete history flush,
+partial resets, different ring positions, frozen-model mutation rejection and
+unchanged sampling. A measured GPU fixture had maximum force/moment differences
+of 0.0233 N / 0.00282 Nm. Production precision settings are not changed.
+For a reference comparison, construct `LiquidSurrogate(..., fast_reset=False)`;
+`reset_chunk_size=64` is a performance-only constructor argument, not a training
+or payload contract change. Existing processes need a restart to use the code.
+
+Executed on physical GPU 0, RTX 4090 / Torch 2.7.0+cu128, with 4,096 environment
+cache rows, 2 warmups and 5 measured resets per size:
+
+| Reset environments | Sequential median | Batched median |
+|---:|---:|---:|
+| 4 | 230.80 ms | 1.11 ms |
+| 16 | 226.60 ms | 1.09 ms |
+| 64 | 233.97 ms | 1.16 ms |
+
+These are synchronized **reset-only** wall times, not measured collection/PPO
+speedups. No simulator or training run was started. The device also serves the
+desktop, so timings are not isolated hardware latency. Persistent Torch
+allocation increased by about 13.3 MiB for cached conditioning/staging; transient
+reset allocation was 1.43 MiB for four rows (formerly 16.3 MiB). Full simulator
+VRAM is not included. Results: `diagnostics/liquid_reset_optimization/reset_benchmark.json`.
+CPU regression run: 37 passed, 1 CUDA-dependent skip. GPU parity/warmup run:
+18 passed. Initial stricter float32 checks exposed reduction-order differences;
+the explicit physical tolerances and separate float64 checks document those
+differences rather than claiming exact float32 parity.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 PYTHONPATH="$PWD" \
+  /home/oyoungquist/.conda/envs/lr_lab_cupiqp/bin/python \
+  scripts/benchmark_liquid_reset.py --device cuda:0 --num-envs 4096 \
+  --reset-counts 4 16 64 --warmup 2 --repeats 5 \
+  --output diagnostics/liquid_reset_optimization/reset_benchmark.json
+SIMULATOR=isaaclab PYTHONPATH="$PWD" \
+  /home/oyoungquist/.conda/envs/lr_lab_cupiqp/bin/python -m pytest -q \
+  -p no:cacheprovider tests/test_liquid_tcn_reset.py tests/test_liquid_surrogate.py
+```
+
+### Liquid schedule
+
 Defaults: 500 warmup iterations at gain 0.1 and the minimum supported mass;
 3,000 ramp iterations to gain 1 and mass caps stepped by 1 kg every 500 iterations;
 8,000 total iterations: 500 warmup + 3,000 ramp + 4,500 settling at full gain and 2–8 kg.

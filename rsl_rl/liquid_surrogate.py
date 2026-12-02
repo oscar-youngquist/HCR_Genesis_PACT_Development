@@ -170,7 +170,8 @@ def configuration_from_saved(template, values):
 
 
 class LiquidSurrogate:
-    def __init__(self, config, environments, device, physics_dt, control_dt, seed=1):
+    def __init__(self, config, environments, device, physics_dt, control_dt, seed=1,
+                 *, fast_reset=True, reset_chunk_size=64):
         config.validate()
         self.config, self.device = config, torch.device(device)
         self.physics_dt, self.control_dt = float(physics_dt), float(control_dt)
@@ -191,6 +192,9 @@ class LiquidSurrogate:
         bank=bank[(bank[:,3]>=config.minimum_mass_kg)&(bank[:,3]<=config.maximum_mass_kg)]
         if len(bank)==0: raise ValueError('No training payloads in requested mass range')
         self.bank = torch.as_tensor(bank,device=device,dtype=torch.float32)
+        from rsl_rl.liquid_tcn_reset import BatchedLiquidReset
+        self.reset_prefill = (BatchedLiquidReset(self.cache,self.bank,reset_chunk_size)
+                             if fast_reset else None)
         self.minimum_mass=float(bank[:,3].min())
         self.rng=torch.Generator(device=device).manual_seed(seed)
         self.indices=torch.zeros(environments,device=device,dtype=torch.long)
@@ -248,10 +252,15 @@ class LiquidSurrogate:
     def reset(self,ids,q,velocity):
         if len(ids)==0:return
         self.indices[ids]=self.eligible[torch.randint(len(self.eligible),(len(ids),),generator=self.rng,device=self.device)]
-        self.cache.set_properties(self.bank,self.indices)
+        if self.reset_prefill is None:
+            self.cache.set_properties(self.bank,self.indices)
         self.anchor[ids]=velocity;self.held[ids]=0;self.steps[ids]=0
         self.valid[ids]=False;self.last_wrench[ids]=0;self.last_output[ids]=0
-        self.cache.initialize_reset(self.motion(q,velocity,ids),ids)
+        motion=self.motion(q,velocity,ids)
+        if self.reset_prefill is None:
+            self.cache.initialize_reset(motion,ids)
+        else:
+            self.reset_prefill.reset(ids,self.indices[ids],motion)
 
     @torch.inference_mode()
     def complete_control(self,velocity):
