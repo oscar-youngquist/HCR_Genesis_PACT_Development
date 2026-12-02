@@ -71,11 +71,14 @@ def test_frozen_columns_moments_release_and_roundtrip():
     frozen.set_update(s,2);opt.zero_grad();w.sum().backward()
     assert w.grad[:,40:].abs().sum()>0
     opt.step();assert w[:,40:].abs().sum()>0
-    payload=dict(model_state_dict=b.state_dict(),optimizer=opt.state_dict(),iteration=23204,
+    payload=dict(model_state_dict=b.state_dict(),actor_optimizer=opt.state_dict(),iteration=23204,
+        training_state=dict(next_iteration=23204,contract=dict(training=dict(policy=dict(
+            film_profile_conditioning=True,film_v02_enabled=True,film_history_steps=5,film_hidden_dim=8)),
+            ownership={'actor_optimizer':[['actor.'+n for n,p in b.named_parameters()]]})),
         pilot_profile_finetune=state_metadata(23201,3,s))
     f=io.BytesIO();torch.save(payload,f);f.seek(0);restored=torch.load(f,weights_only=False)
     state,s2=validate_resume(restored);assert s2.at(state['completed_updates'])==s.at(3)
-    c=model(True);c.load_state_dict(restored['model_state_dict']);opt2=torch.optim.Adam(c.parameters());opt2.load_state_dict(restored['optimizer'])
+    c=model(True);c.load_state_dict(restored['model_state_dict']);opt2=torch.optim.Adam(c.parameters());opt2.load_state_dict(restored['actor_optimizer'])
     torch.testing.assert_close(c.film.network[0].weight,w)
     torch.testing.assert_close(opt2.state[c.film.network[0].weight]['exp_avg'],opt.state[w]['exp_avg'])
 

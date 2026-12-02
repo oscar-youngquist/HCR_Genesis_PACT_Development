@@ -120,9 +120,15 @@ def dispatch(tmp_path):
     tools.mkdir(parents=True);scripts.mkdir(parents=True)
     for name in ('run.sh','launch_pilot_profile_finetune.sh','pilot_profile_finetune_manifest.json'):
         shutil.copy2(ROOT/'containers/isaaclab'/name,tools/name)
+    for script in (ROOT/'containers/isaaclab').glob('profile_finetune_*.sbatch'):
+        shutil.copy2(script,tools/script.name)
     for name in ('b1z1_pilot_profile_finetune_unity.sh','train_pilot_profile_finetune.py'):
         shutil.copy2(ROOT/'legged_gym/scripts'/name,scripts/name)
     image=tmp_path/'existing image.sif';image.touch()
+    fake=tmp_path/'module'
+    fake.write_text('#!/bin/bash\n[[ "$*" == "load apptainer/latest" ]] || exit 2\necho MODULE_LOADED\n');fake.chmod(0o755)
+    fake=tmp_path/'srun'
+    fake.write_text('#!/bin/bash\n[[ "$SLURM_EXPORT_ENV" == ALL ]] || exit 2\necho SRUN_EXPORT_ALL\nexec "$@"\n');fake.chmod(0o755)
     # Execute the real two shell dispatchers and real parser, mock only Apptainer/Python runtime.
     fake=tmp_path/'apptainer'
     fake.write_text(f'#!{sys.executable}\n'+'''
@@ -152,7 +158,8 @@ runpy.run_path(sys.argv[0],run_name='__main__')
     for key in ('CONTINUATION_RESUME','PILOT_RESUME_RUN','PREFLIGHT_ONLY','NVIDIA_ICD_FILE'):
         env.pop(key,None)
     def run(variant,*args):
-        return subprocess.run(['bash',str(tools/'launch_pilot_profile_finetune.sh'),str(variant),*args],
+        script=next(tools.glob(f'profile_finetune_ab{variant}_*.sbatch'))
+        return subprocess.run(['bash',str(script),*args],
                               env=env,capture_output=True,text=True)
     return env,run
 
@@ -160,11 +167,13 @@ runpy.run_path(sys.argv[0],run_name='__main__')
 @pytest.mark.parametrize('variant',IDS)
 def test_complete_dispatch_readonly_mounts_and_resume(dispatch,variant):
     env,run=dispatch;entry=manifest_entry(variant)
+    env.pop('NUM_ENVS');env.pop('CONTINUATION_UPDATES')  # Smoke defaults, not production defaults.
     source=Path(env['CHECKPOINT_ROOT'])/entry['checkpoint'];source.parent.mkdir(parents=True);source.touch()
     (source.parent/'saved_config.py').write_text('# fixture')
     resume=Path(env['PROJECT'])/'resume with spaces'/'continuation 250.pt';resume.parent.mkdir(parents=True);resume.touch()
     env['CONTINUATION_RESUME']=str(resume)
     result=run(variant);assert result.returncode==0,result.stderr
+    assert 'MODULE_LOADED' in result.stdout and 'SRUN_EXPORT_ALL' in result.stdout
     rows=[json.loads(line) for line in result.stdout.splitlines() if line.startswith('{')]
     container,parsed=rows[-2:];args=parsed['parsed']
     assert args['variant']==variant and args['iterations']==12 and args['num_envs']==64 and args['smoke']
@@ -186,7 +195,7 @@ def test_missing_source_and_device_checks(dispatch):
     result=run(6,'--gpu','cuda:1');assert result.returncode!=0 and 'managed by this launcher' in result.stderr
     env['RUN_DIR']=str(source.parent/'must not create')
     result=run(6)
-    assert result.returncode!=0 and 'Output cannot be inside source run' in result.stderr
+    assert result.returncode!=0 and 'overlaps source or resume run' in result.stderr
     assert not Path(env['RUN_DIR']).exists()
 
 

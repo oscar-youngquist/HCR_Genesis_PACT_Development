@@ -63,6 +63,15 @@ continuation_binds=()
 if [[ "$mode" == script && "$entry" == b1z1_pilot_profile_finetune_unity.sh ]]; then
     : "${PILOT_SOURCE_RUN:?Set PILOT_SOURCE_RUN to the manifest source run directory}"
     output=$(realpath -m "$RUN_DIR")
+    runtime=$(realpath -m "${RUNTIME_DIR:-$RUN_DIR/runtime}")
+    write_paths=("$output" "$runtime" "$REPO/logs" "$output/logs")
+    for child in home cache config data matplotlib numba torch_extensions kit-cache kit-data kit-logs tmp var-tmp; do
+        write_paths+=("$runtime/$child")
+    done
+    write_paths+=("${APPTAINER_CACHEDIR:-$runtime/apptainer-cache}" "${APPTAINER_TMPDIR:-$runtime/apptainer-tmp}")
+    for path in "$IMAGE" "$REPO" "${write_paths[@]}"; do
+        [[ "$path" != *:* && "$path" != *,* ]] || { echo "Unsupported bind path: $path" >&2; exit 2; }
+    done
     for kind in SOURCE RESUME; do
         variable="PILOT_${kind}_RUN"
         source_run=${!variable:-}
@@ -70,7 +79,12 @@ if [[ "$mode" == script && "$entry" == b1z1_pilot_profile_finetune_unity.sh ]]; 
         [[ -d "$source_run" ]] || { echo "Missing $variable: $source_run" >&2; exit 2; }
         source_run=$(realpath "$source_run")
         [[ "$source_run" != *:* && "$source_run" != *,* ]] || { echo "Unsupported bind path" >&2; exit 2; }
-        [[ "$output/" != "$source_run/"* ]] || { echo "Output cannot be inside source run" >&2; exit 2; }
+        for path in "${write_paths[@]}"; do
+            path=$(realpath -m "$path")
+            [[ "$path/" != "$source_run/"* && "$source_run/" != "$path/"* ]] || {
+                echo "Output/runtime path overlaps source or resume run: $path" >&2; exit 2;
+            }
+        done
         destination="/pilot_${kind,,}/$(basename "$source_run")"
         continuation_binds+=(--bind "$source_run:$destination:ro")
     done
@@ -83,6 +97,9 @@ runtime=$(realpath "$runtime")
 mkdir -p "$runtime"/{home,cache,config,data,matplotlib,numba,torch_extensions,kit-cache,kit-data,kit-logs}
 # USD conversion and extension downloads must not fill the contained /tmp.
 mkdir -p "$runtime"/{tmp,var-tmp}
+if [[ "$mode" == script && "$entry" == b1z1_pilot_profile_finetune_unity.sh ]]; then
+    mkdir -p "${APPTAINER_CACHEDIR:-$runtime/apptainer-cache}" "${APPTAINER_TMPDIR:-$runtime/apptainer-tmp}"
+fi
 # Bind syntax uses colon/comma separators; fail rather than mount the wrong path.
 for path in "$IMAGE" "$REPO" "$RUN_DIR" "$runtime"; do
     [[ "$path" != *:* && "$path" != *,* ]] || { echo "Unsupported bind path: $path" >&2; exit 2; }

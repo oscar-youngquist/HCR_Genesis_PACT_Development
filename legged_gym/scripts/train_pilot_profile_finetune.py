@@ -19,6 +19,15 @@ sys.path.insert(0,str(ROOT))
 def dump(path,value):path.write_text(json.dumps(value,indent=2,allow_nan=False))
 
 
+class SingleValue(argparse.Action):
+    """Do not silently replace identity/budget settings, including alias spellings."""
+    def __call__(self, parser, namespace, value, option_string=None):
+        if getattr(self, '_supplied', False):
+            parser.error('Duplicate argument: '+option_string)
+        self._supplied=True
+        setattr(namespace,self.dest,value)
+
+
 def randomized_readback(env):
     """Installed PhysX API readback; never replace randomized mechanics by midpoints."""
     import torch
@@ -48,16 +57,16 @@ def randomized_readback(env):
 
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--variant',type=int,choices=[6,7,8,9,10,11,15],default=11)
-    p.add_argument('--manifest',type=Path,default=ROOT/'containers/isaaclab/pilot_profile_finetune_manifest.json')
-    p.add_argument('--checkpoint',type=Path,default=ROOT/'logs/b1z1/b1z1_pact_lab/Nov26_10-36-04_b1z1_pact_improved/model_23200.pt')
-    p.add_argument('--resume',type=Path,help='Resume a migrated full-state checkpoint; schedule is restored')
-    p.add_argument('--iterations',type=int,required=True,help='Total continuation budget, not additional updates on resume')
-    p.add_argument('--num-envs','--num_envs',type=int,default=4096);p.add_argument('--gpu',default='cuda:1')
-    p.add_argument('--output-dir',type=Path,required=True);p.add_argument('--smoke',action='store_true')
-    p.add_argument('--freeze-updates',type=int,default=1000);p.add_argument('--mixture-updates',type=int,default=1000)
-    p.add_argument('--sigma-updates',type=int,default=1500);p.add_argument('--preflight-only',action='store_true')
+    p=argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
+    p.add_argument('--variant',action=SingleValue,type=int,choices=[6,7,8,9,10,11,15],default=11)
+    p.add_argument('--manifest',action=SingleValue,type=Path,default=ROOT/'containers/isaaclab/pilot_profile_finetune_manifest.json')
+    p.add_argument('--checkpoint',action=SingleValue,type=Path,default=ROOT/'logs/b1z1/b1z1_pact_lab/Nov26_10-36-04_b1z1_pact_improved/model_23200.pt')
+    p.add_argument('--resume',action=SingleValue,type=Path,help='Resume a migrated full-state checkpoint; schedule is restored')
+    p.add_argument('--iterations',action=SingleValue,type=int,required=True,help='Total continuation budget, not additional updates on resume')
+    p.add_argument('--num-envs','--num_envs',action=SingleValue,type=int,default=4096);p.add_argument('--gpu',action=SingleValue,default='cuda:1')
+    p.add_argument('--output-dir',action=SingleValue,type=Path,required=True);p.add_argument('--smoke',action='store_true')
+    p.add_argument('--freeze-updates',action=SingleValue,type=int,default=1000);p.add_argument('--mixture-updates',action=SingleValue,type=int,default=1000)
+    p.add_argument('--sigma-updates',action=SingleValue,type=int,default=1500);p.add_argument('--preflight-only',action='store_true')
     args=p.parse_args()
     if args.iterations<1 or args.num_envs<1:p.error('Positive budgets required')
     if args.smoke and (args.iterations>20 or not 64<=args.num_envs<=128):p.error('Smoke requires <=20 updates and 64--128 robots')

@@ -23,6 +23,48 @@ def sample_poses(bins, bounds):
     return low+unit*span
 
 
+def pair_all(values, pair_index, pair_count):
+    """Every present counterpart must pass; odd-sized resets have one singleton."""
+    failures=torch.zeros((pair_count,*values.shape[1:]),device=values.device,dtype=torch.long)
+    index=pair_index.reshape(-1,*([1]*(values.ndim-1))).expand_as(values)
+    failures.scatter_add_(0,index,(~values).long())
+    return failures[pair_index]==0
+
+
+def permitted_coefficients(direction, family, parity, coefficient):
+    """The exact signed coefficients assigned below, also used for pose checks."""
+    active=direction.abs()>0
+    value=active*coefficient[...,None]*(family!=1)[...,None]
+    first=active.long().argmax(-1);last=2-active.flip(-1).long().argmax(-1)
+    protected=torch.where(parity.bool(),first,last)
+    mask=(family==3)[...,None]&(torch.arange(3,device=direction.device)==protected[...,None])
+    return value.masked_fill(mask,0)
+
+
+def displacement_feasible(start, displacement, env):
+    """Reuse bounded spherical path probes and exact segment/box intersection.
+
+    Geometry/headroom only, not articulated IK certification. Ground is a half
+    space; checking endpoints is sufficient and included in the probes.
+    """
+    points=start[:,None,None]+torch.linspace(0,1,5,device=start.device)[None,None,:,None]*displacement[:,:,None]
+    sphere=spherical(points)
+    safe=((sphere>=env.compliance.bounds[:,0])&(sphere<=env.compliance.bounds[:,1])).all(-1).all(-1)
+    safe &= (points[...,2]>=env.underground_limit).all(-1)
+    # A thin forbidden box must not fall between the fixed spherical probes.
+    lo=env.collision_lower_limits-start[:,None];hi=env.collision_upper_limits-start[:,None]
+    moving=displacement.abs()>1e-12
+    denom=torch.where(moving,displacement,torch.ones_like(displacement))
+    a=lo/denom;b=hi/denom
+    inside=(lo<0)&(hi>0)
+    enter=torch.where(moving,torch.minimum(a,b),torch.where(inside,-torch.inf,torch.inf))
+    leave=torch.where(moving,torch.maximum(a,b),torch.where(inside,torch.inf,-torch.inf))
+    hit=enter.amax(-1).clamp_min(0)<leave.amin(-1).clamp_max(1)
+    # Include a stationary point inside the forbidden volume.
+    hit |= inside.all(-1)
+    return safe&~hit
+
+
 class TargetedInteractions:
     """Overlay a reset-time mixture; unselected rows retain the saved sampler."""
     def __init__(self, native):
@@ -40,6 +82,8 @@ class TargetedInteractions:
         self.rejections=self.accepted.clone();self.loaded=self.accepted.clone()
         self.recovery=self.accepted.clone();self.timeouts=self.accepted.clone()
         self.invalid=self.accepted.clone();self.active_offset_sum=self.accepted.clone()
+        self.loaded_episodes=self.accepted.clone()
+        self.ever_loaded=self.timed_out.clone()
         self.settling_timeout=e.cfg.profile_finetune['settling_timeout_s']
         self.max_attempts=e.cfg.profile_finetune['pose_attempts']
 
@@ -61,6 +105,7 @@ class TargetedInteractions:
     def reset(self,ids):
         self.native.reset(ids)
         self.target_family[ids]=-1;self.rejected[ids]=False;self.timed_out[ids]=False
+        self.ever_loaded[ids]=False
         self.onset[ids]=float('inf')
         e=self.env
         fraction=getattr(e,'finetune_schedule',{}).get('targeted_fraction',0.)
@@ -95,6 +140,8 @@ class TargetedInteractions:
         goals=pose[idx].clone();direction=torch.zeros(len(chosen),3,device=e.device)
         # Fixed-count, batched spherical/box path tests, not IK certification.
         axes=torch.cat((torch.eye(3,device=e.device),-torch.eye(3,device=e.device)))
+        second=(torch.arange(6,device=e.device)%3+1)%3
+        diagonals=(axes+torch.nn.functional.one_hot(second,3))/2**.5
         gains=torch.tensor(e.cfg.compliance.ee_gain,device=e.device)
         for attempt in range(self.max_attempts):
             if attempt:pose=sample_poses(bins,e.compliance.bounds)
@@ -102,25 +149,22 @@ class TargetedInteractions:
             path_ok=~e.collision_check(chosen)
             start=cartesian(candidate)
             demand=forces[idx,None,None]*coefficient[idx,None,None]*gains*axes[None]
-            points=start[:,None,None]+torch.linspace(0,1,5,device=e.device)[None,None,:,None]*demand[:,:,None]
-            sphere=spherical(points)
-            safe=((sphere>=e.compliance.bounds[:,0])&(sphere<=e.compliance.bounds[:,1])).all(-1)
-            safe &= ~((points>e.collision_lower_limits)&(points<e.collision_upper_limits)).all(-1)
-            safe &= points[...,2]>=e.underground_limit
-            ample=safe.all(-1)
+            ample=displacement_feasible(start,demand,e)
             restricted=~ample
             options=torch.where((family==2)[:,None],restricted,ample)
+            # Each mixed member yields along a different axis. Test its actual
+            # permitted displacement, not the full diagonal applied-force vector.
+            mixed_coeff=permitted_coefficients(diagonals[None],family[:,None],parity[mask,None],coefficient[idx,None])
+            mixed_demand=diagonals[None]*mixed_coeff*forces[idx,None,None]*gains
+            mixed_ok=displacement_feasible(start,mixed_demand,e)
+            options=torch.where((family==3)[:,None],mixed_ok,options)
+            options=pair_all(options,idx,pairs)
             # Shared random direction scores for corresponding pair members.
             scores=torch.rand(pairs,6,device=e.device)[idx].masked_fill(~options,-1)
             which=scores.argmax(-1);d=axes[which]
             mixed=family==3
-            second=(which%3+1)%3
-            d2=torch.nn.functional.one_hot(second,3).float()
-            d=torch.where(mixed[:,None],(d+d2)/2**.5,d)
-            end=start+d*forces[idx,None]*coefficient[idx,None]*gains
-            end_s=spherical(end)
-            mixed_ok=((end_s>=e.compliance.bounds[:,0])&(end_s<=e.compliance.bounds[:,1])).all(-1)
-            ok=path_ok&options.any(-1)&(~mixed|mixed_ok)
+            d=torch.where(mixed[:,None],diagonals[which],d)
+            ok=pair_all(path_ok&options.any(-1),idx,pairs)
             take=ok&~valid;goals[take]=candidate[take];direction[take]=d[take];valid|=ok
         self.rejected[chosen]=~valid
         # Rejected bins retain a safe native goal, but are explicitly setup
@@ -130,16 +174,10 @@ class TargetedInteractions:
         self.accepted.index_put_((family,self.bin[chosen]),valid.float(),accumulate=True)
         self.rejections.index_put_((family,self.bin[chosen]),(~valid).float(),accumulate=True)
         p=e.compliance.profile;p[chosen]=0
-        signs=(direction>0).long();active=direction.abs()>0
-        value=active*coefficient[idx,None]
-        value[family==1]=0
+        signs=(direction>0).long()
         # Diagonal forces with contrasting yielding/protected loaded axes.
         # Pair members swap which axis is protected, keeping the same force/pose.
-        mixed=family==3
-        first=active.long().argmax(-1)
-        last=2-active.flip(-1).long().argmax(-1)
-        protected_axis=torch.where(parity[mask].bool(),first,last)
-        value[mixed,protected_axis[mixed]]=0
+        value=permitted_coefficients(direction,family,parity[mask],coefficient[idx])
         p[chosen[:,None],2*torch.arange(3,device=e.device)[None]+signs]=value
         p[chosen,6:10]=self.cfg.base_coefficient
         p[chosen[(family==2)&parity[mask].bool()],6:]=0
@@ -183,6 +221,9 @@ class TargetedInteractions:
         if not len(ids):return
         key=(self.target_family[ids],self.bin[ids])
         active=e.ee_force_ext_world[ids].norm(dim=-1)>.5
+        first_load=active&~self.ever_loaded[ids]
+        self.loaded_episodes.index_put_(key,first_load.float(),accumulate=True)
+        self.ever_loaded[ids]|=active
         released=(e.episode_length_buf[ids]*e.dt>self.onset[ids]+2*self.cfg.ramp_s+self.plateau[ids])&~self.rejected[ids]
         invalid=e.compliance.reference.constraint_invalid[ids]
         for dest,value in ((self.loaded,active),(self.recovery,released),(self.invalid,invalid)):
@@ -190,11 +231,17 @@ class TargetedInteractions:
         self.active_offset_sum.index_put_(key,active*e.compliance.reference.delta[ids].norm(dim=-1),accumulate=True)
 
     def summary(self):
+        accepted=self.accepted.tolist();loaded=self.loaded_episodes.tolist()
         return dict(families=FAMILIES,bins='elevation index=floor(bin/2), radius index=bin%2',
             attempted=self.attempted.tolist(),accepted=self.accepted.tolist(),pose_rejected=self.rejections.tolist(),
             loaded_samples=self.loaded.tolist(),recovery_samples=self.recovery.tolist(),
             invalid_reference_samples=self.invalid.tolist(),active_offset_sum_m=self.active_offset_sum.tolist(),
             settling_timeouts=self.timeouts.tolist(),settling_timeout_count=int(self.timeouts.sum()),control_dt=self.env.dt,
+            loaded_episodes=loaded,
+            loaded_episode_fraction_of_pose_accepted=[[v/n if n else None for v,n in zip(row,denom)]
+                                                      for row,denom in zip(loaded,accepted)],
+            coverage_definition='Pose acceptance is paired; force onset/settling is independent per robot. '
+                'Loaded episodes count once at actual EE force norm >0.5 N; denominator is pose-accepted episodes per family/bin, including settling timeouts. Empty bins are null.',
             legacy_grouping=self.native.summary(),
             legacy_grouping_note='Legacy counters include overlaid rows; use target-family/bin tables above for the new population.')
 

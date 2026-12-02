@@ -34,6 +34,12 @@ is no independent per-column Adam age). While frozen, gradient masking plus
 optimizer pre/post hooks keep new weights and moments exactly zero even with
 PCGrad/weight decay. Existing parameters remain trainable.
 
+Ownership validation checks every optimizer group and parameter before migration:
+no truncated lists, duplicate names/IDs, orphan state, or FiLM weight owned by
+another optimizer. Resume requires nonnegative integer counters, a finite saved
+schedule and consistent 52-column FiLM metadata. Frozen checkpoint columns and
+their moments must already be zero; corrupt state is rejected, not repaired.
+
 The standard full-state loader restores all three optimizers, LR, entropy/KL
 controllers, force/physics gates, curriculum/progress counters, RNG and model
 buffers. Observation normalization uses saved scales, not a running normalizer.
@@ -77,10 +83,21 @@ collision rejection and directional geometric headroom. Ample cases need room
 for the requested displacement; recruitment cases select an outward restricted
 direction. These checks do not certify articulated IK reachability or future
 collision avoidance. Existing reference guards remain authoritative.
+Both members accept or reject a pose/direction candidate together, including
+their nominal approach checks. Mixed pairs check each member's actual signed,
+permitted displacement, not the full diagonal force vector. Spherical/ground
+probes and an analytic forbidden-box segment check cover that requested path.
 Failed setup bins are recorded and not force-loaded; their old safe command is
 retained explicitly as unavailable targeted exposure, not called a successful
 zero-elevation substitute. Consequently actual loaded proportions can differ
 from requested proportions; both are reported.
+
+Settling-triggered onset remains independent for each robot. Per-family/bin
+`loaded_episodes` counts a pose-accepted episode once when actual EE force exceeds
+0.5 N; `loaded_episode_fraction_of_pose_accepted` divides by pose-accepted episodes,
+including later settling timeouts. Empty cells are null, unloaded controls have
+zero force exposure by design. These are feasibility-conditioned coverage, not
+unconditional robustness or task-success rates.
 
 Loading waits for completed smooth approach and EE error below 8 cm, no earlier
 than the saved 8 s onset. At 10 s an unsettled setup is marked failed and left

@@ -86,25 +86,15 @@ def validate_method(checkpoint, entry, path, *, resume=False):
 
 def validate_optimizer_shapes(checkpoint, actor):
     """Validate saved ownership/moments without creating BARD or a simulator."""
-    import torch
+    from .pilot_profile_finetune import counter,optimizer_entries
     state = checkpoint['training_state']
     if state.get('version') != 1 or checkpoint.get('optimizer_partition_version') != 3:
         raise ValueError('Full continuation requires training state v1 / optimizer partition v3')
+    counter(state['next_iteration'],'Next iteration');counter(checkpoint['iteration'],'Checkpoint iteration')
     if state['next_iteration'] != checkpoint['iteration']:
         raise ValueError('Checkpoint iteration fields disagree')
     parameters = {'actor.'+name: p for name, p in actor.named_parameters()}
     parameters.update({'decoder.'+name: value for name, value in checkpoint['privileged_decoder_state_dict'].items()})
-    for key in ('actor_optimizer', 'auxiliary_optimizer', 'decoder_optimizer'):
-        optimizer = checkpoint[key]
-        owners = state['contract']['ownership'][key]
-        if len(owners) != len(optimizer['param_groups']):
-            raise ValueError('Optimizer group ownership differs: '+key)
-        for names, group in zip(owners, optimizer['param_groups']):
-            if len(names) != len(group['params']):
-                raise ValueError('Optimizer parameter ownership differs: '+key)
-            for name, index in zip(names, group['params']):
-                if name not in parameters:
-                    raise ValueError('Unknown optimizer parameter: '+name)
-                for moment, value in optimizer['state'].get(index, {}).items():
-                    if torch.is_tensor(value) and moment != 'step' and value.shape != parameters[name].shape:
-                        raise ValueError('Optimizer moment shape differs: '+name)
+    if set(state['contract']['ownership'])!={'actor_optimizer','auxiliary_optimizer','decoder_optimizer'}:
+        raise ValueError('Full continuation requires all three optimizer ownership sections')
+    optimizer_entries(checkpoint,parameters)

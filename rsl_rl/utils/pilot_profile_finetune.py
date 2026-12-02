@@ -1,10 +1,55 @@
 """Opt-in PILOT profile-FiLM migration and continuation-relative schedules."""
 from copy import deepcopy
 from dataclasses import dataclass, asdict
+import math
 import torch
 
 WEIGHT = 'film.network.0.weight'
 VERSION = 1
+
+
+def counter(value, name):
+    if type(value) is not int or value < 0:
+        raise ValueError(name+' must be a nonnegative integer')
+    return value
+
+
+def optimizer_entries(checkpoint, parameters=None):
+    """Validate the whole ownership graph before any zip or moment migration.
+
+    Parameter IDs are local to an optimizer; names are globally exclusive.
+    An unused Adam state entry is corruption, not a state to silently discard.
+    """
+    owners=checkpoint['training_state']['contract']['ownership']
+    keys={'actor_optimizer','auxiliary_optimizer','decoder_optimizer'}
+    if not owners or set(owners) != keys.intersection(checkpoint):
+        raise ValueError('Optimizer ownership keys differ')
+    weights={'actor.'+k:v for k,v in checkpoint['model_state_dict'].items()}
+    weights.update({'decoder.'+k:v for k,v in checkpoint.get('privileged_decoder_state_dict',{}).items()})
+    known=weights if parameters is None else parameters
+    entries=[];seen=set()
+    for key,groups in owners.items():
+        opt=checkpoint[key];indices=set()
+        if len(groups)!=len(opt['param_groups']):raise ValueError('Optimizer group ownership differs: '+key)
+        for names,group in zip(groups,opt['param_groups']):
+            if len(names)!=len(group['params']):raise ValueError('Optimizer parameter ownership differs: '+key)
+            for name,index in zip(names,group['params']):
+                if name in seen or index in indices:raise ValueError('Duplicate optimizer ownership: '+str(name))
+                if type(index) is not int or index<0 or name not in known:
+                    raise ValueError('Unknown optimizer ownership: '+str(name))
+                if name.startswith('actor.film.') and key!='actor_optimizer':
+                    raise ValueError('FiLM must belong to the actor optimizer')
+                seen.add(name);indices.add(index)
+                moments=opt['state'].get(index,{})
+                for moment,value in moments.items():
+                    if torch.is_tensor(value) and moment!='step' and value.shape!=known[name].shape:
+                        raise ValueError('Optimizer moment shape differs: '+name)
+                entries.append((key,name,index,moments))
+        if set(opt['state'])-indices:raise ValueError('Unowned optimizer state entries: '+key)
+    if 'actor.'+WEIGHT not in seen:raise ValueError('Unowned FiLM weight')
+    if parameters is not None and seen!=set(parameters):
+        raise ValueError('Unowned model parameters: '+', '.join(sorted(set(parameters)-seen)))
+    return entries
 
 
 @dataclass
@@ -20,6 +65,9 @@ class Schedule:
         if any(type(x) is not int or x < 1 for x in
                (self.freeze_updates, self.mixture_updates, self.sigma_updates)):
             raise ValueError('Schedule durations must be positive integer update counts')
+        if any(type(x) not in (int,float) or not math.isfinite(x) for x in
+               (self.target_fraction,self.sigma_start,self.sigma_final)):
+            raise ValueError('Schedule settings must be finite numbers')
         if not 0 <= self.target_fraction <= 1 or not 0 < self.sigma_final <= self.sigma_start:
             raise ValueError('Invalid mixture or reward-sigma schedule')
 
@@ -29,7 +77,7 @@ class Schedule:
                 self.freeze_updates+self.mixture_updates+self.sigma_updates)
 
     def at(self, completed):
-        if completed < 0:raise ValueError('Continuation counter cannot be negative')
+        counter(completed,'Continuation counter')
         a,b,c = self.boundaries
         ramp = min(1., max(0., (completed-a)/self.mixture_updates))
         sigma = min(1., max(0., (completed-b)/self.sigma_updates))
@@ -50,19 +98,13 @@ def migrate(checkpoint):
     old=result['model_state_dict'][WEIGHT]
     if old.shape != (policy['film_hidden_dim'],40):
         raise ValueError('Expected verified 40-feature first FiLM linear')
+    entries=optimizer_entries(result)
     result['model_state_dict'][WEIGHT]=torch.nn.functional.pad(old,(0,12))
-    found=0
-    for key,groups in contract['ownership'].items():
-        optimizer=result[key]
-        for names,group in zip(groups,optimizer['param_groups']):
-            for name,index in zip(names,group['params']):
-                if name != 'actor.'+WEIGHT:continue
-                found+=1
-                for k,value in optimizer['state'].get(index,{}).items():
-                    if torch.is_tensor(value) and k!='step':
-                        if value.shape != old.shape:raise ValueError('Incompatible FiLM optimizer moment')
-                        optimizer['state'][index][k]=torch.nn.functional.pad(value,(0,12))
-    if found!=1:raise ValueError('Expected exclusive actor-optimizer ownership of FiLM')
+    for key,name,index,moments in entries:
+        if name!='actor.'+WEIGHT:continue
+        for k,value in moments.items():
+            if torch.is_tensor(value) and k!='step':
+                result[key]['state'][index][k]=torch.nn.functional.pad(value,(0,12))
     policy['film_profile_conditioning']=True
     return result
 
@@ -103,6 +145,7 @@ class FrozenColumns:
 
 
 def state_metadata(origin, completed, schedule, method=None):
+    counter(origin,'Origin iteration');counter(completed,'Completed updates')
     result = dict(version=VERSION,origin_iteration=origin,completed_updates=completed,
                 schedule=asdict(schedule),film_input='40 preprocessed tracking + 12 current profile',
                 profile_order='EE[-x,+x,-y,+y,-z,+z], base[-x,+x,-y,+y,-yaw,+yaw]',
@@ -116,7 +159,26 @@ def state_metadata(origin, completed, schedule, method=None):
 def validate_resume(checkpoint):
     state=checkpoint.get('pilot_profile_finetune')
     if not state or state.get('version')!=VERSION:raise ValueError('Missing/unsupported fine-tuning contract')
+    for name,value in (('Origin iteration',state['origin_iteration']),('Completed updates',state['completed_updates']),
+                       ('Checkpoint iteration',checkpoint['iteration'])):counter(value,name)
     if checkpoint['iteration']!=state['origin_iteration']+state['completed_updates']:
         raise ValueError('Continuation counters disagree')
-    if checkpoint['model_state_dict'][WEIGHT].shape[1]!=52:raise ValueError('FiLM input contract differs')
-    return state,Schedule(**state['schedule'])
+    schedule=Schedule(**state['schedule'])
+    training=checkpoint['training_state'];policy=training['contract']['training']['policy']
+    counter(training['next_iteration'],'Next iteration')
+    if training['next_iteration']!=checkpoint['iteration']:raise ValueError('Continuation counters disagree')
+    weight=checkpoint['model_state_dict'][WEIGHT]
+    if (policy.get('conditioning_mode','film')!='film'
+            or not policy.get('film_profile_conditioning') or not policy.get('film_v02_enabled')
+            or policy.get('film_history_steps')!=5 or weight.shape!=(policy['film_hidden_dim'],52)
+            or not torch.isfinite(weight).all()):
+        raise ValueError('FiLM input contract differs')
+    entries=optimizer_entries(checkpoint)
+    # Reject corrupted frozen checkpoints instead of silently clearing learned state.
+    if state['completed_updates']<=schedule.freeze_updates:
+        if weight[:,40:].count_nonzero():raise ValueError('Frozen FiLM columns are nonzero')
+        for key,name,index,moments in entries:
+            if name!='actor.'+WEIGHT:continue
+            if any(torch.is_tensor(v) and k!='step' and v[:,40:].count_nonzero() for k,v in moments.items()):
+                raise ValueError('Frozen FiLM optimizer moments are nonzero')
+    return state,schedule

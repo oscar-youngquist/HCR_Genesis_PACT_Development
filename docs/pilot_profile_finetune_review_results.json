@@ -1,0 +1,70 @@
+{
+  "date": "2026-12-01",
+  "branch": "legged_manip_diff_comp",
+  "base_revision": "eb3db87a54ea00ddba54f258f45a43fbdec4867c",
+  "working_diff": true,
+  "protected_method_defaults_changed": false,
+  "production_jobs_submitted": false,
+  "focused_checks": {"passed": 143, "failed": 0},
+  "related_regressions": {
+    "passed": 86,
+    "failed": 1,
+    "known_unchanged_failure": "test_basic_ppo_matches_position_pact_with_unifp_gains: standalone Pos ablation ID 12 versus expected 6"
+  },
+  "mock_dispatch": {
+    "variants": [6, 7, 8, 9, 10, 11, 15],
+    "chain": ["sbatch script", "module load", "srun", "shared dispatcher", "run.sh", "Apptainer", "Unity shell entry", "Python argparse"],
+    "mocked": ["module", "srun", "Apptainer", "training execution after argument parsing"],
+    "real_unity_execution": false
+  },
+  "smoke": {
+    "variant": 11,
+    "backend": "Isaac Lab",
+    "device": "cuda:1",
+    "hardware": "NVIDIA GeForce RTX 4090",
+    "environments": 64,
+    "updates": 12,
+    "schedule_override": [1, 2, 2],
+    "production_schedule": [1000, 1000, 1500],
+    "optimizer_restored": true,
+    "force_beta": 1.0,
+    "initial_learning_rate": 0.000050625,
+    "nonfinite_gradient_elements": 0,
+    "invalid_reference_samples": 0,
+    "families": ["yielding", "protected", "recruitment", "mixed", "unloaded"],
+    "accepted_episodes": [12, 12, 8, 2, 4],
+    "loaded_episodes": [12, 12, 8, 2, 0],
+    "covered_family_bin_cells": 19,
+    "total_family_bin_cells": 30,
+    "setup_rejections": 0,
+    "settling_timeouts": 0,
+    "frozen_column_max_abs": 0.0,
+    "frozen_moment_max_abs": 0.0,
+    "released_column_max_abs": 0.002789879683405161,
+    "first_update_seconds": 21.56,
+    "subsequent_mean_seconds": 6.170909090909091,
+    "subsequent_range_seconds": [5.9, 6.69],
+    "other_gpu_jobs_active": true,
+    "report": "analysis/pilot_profile_finetune/review_smoke/report.json",
+    "source_checkpoint": "logs/b1z1/b1z1_pact_lab/Nov26_10-36-04_b1z1_pact_improved/model_23200.pt",
+    "source_sha256_before_and_after": "1936f7beea095a77704297a38877b7589b140ae8e93eaf3a3b875ac438ac43f4"
+  },
+  "fresh_process_resume": {
+    "from_completed_updates": 3,
+    "to_completed_updates": 5,
+    "live_contract_differences": [],
+    "learning_rate": 0.00001,
+    "force_beta": 1.0,
+    "targeted_fraction": 0.6,
+    "update_sigmas": [1.0, 0.75],
+    "nonfinite_gradient_elements": 0,
+    "report": "analysis/pilot_profile_finetune/review_resume/report.json"
+  },
+  "limitations": [
+    "Six Unity ablation source checkpoints unavailable locally; no real position-only continuation smoke.",
+    "Unity Slurm/Apptainer execution is mocked, not cluster validation.",
+    "Small machinery smoke is not learned task-performance or full-batch throughput evidence.",
+    "Geometric sampling checks do not certify articulated IK or all future collision-free motion.",
+    "Fresh episodes and histories on resume; no bitwise simulator replay."
+  ]
+}

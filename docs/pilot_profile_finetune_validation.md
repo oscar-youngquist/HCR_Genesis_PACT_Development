@@ -1,5 +1,61 @@
 # Seven-Method Continuation Validation
 
+## Launcher/Sampling/Resume Review (2026-12-01)
+
+Reviewed HEAD `eb3db87a54ea00ddba54f258f45a43fbdec4867c`, with the working
+changes described in [launch instructions](pilot_profile_finetune_unity.md).
+The original seven mappings, action interfaces, loss flags, mechanics and
+1000/1000/1500 production schedule are unchanged. No production jobs submitted.
+
+- **143 focused checks passed**, including all seven complete mocked
+  `.sbatch -> module/srun -> dispatcher -> run.sh -> Unity script -> argparse`
+  chains, shell syntax, GPU visibility, read-only mounts, paths with spaces,
+  smoke defaults/early rejection, managed-argument rejection, stale resume
+  handling, and output/runtime/symlink protection before directory creation.
+- Paired pose acceptance is atomic across retries. Regression fixtures force
+  opposite member failures on consecutive attempts. Mixed profiles test their
+  actual permitted paths against spherical, thin-box and ground restrictions.
+  Settling onset stays independent; episode exposure uses accepted-pose
+  denominators and null for empty family/bin groups.
+- Strict optimizer ownership, finite schedules, integer counters, FiLM contract
+  checks and direct projected-gradient writes are tested. Frozen columns and
+  moments remain zero; existing weights update and new columns learn on release.
+- **Related regressions: 86 passed, 1 known unchanged failure** in
+  `test_basic_ppo_matches_position_pact_with_unifp_gains` (standalone Pos ID 12
+  versus expected ID 6). The protected test and configurations were not edited.
+- Real Isaac Lab: **12 updates, 64 robots, cuda:1 / RTX 4090**, then a separate
+  two-update fresh-process resume from relative update 3 to 5. Saved optimizer,
+  full mechanics randomization and force beta 1 were restored. All exported
+  scalar values and final model parameters finite; zero nonfinite gradient
+  elements and recorded invalid references. All five sampler families present;
+  19/30 family/bin cells covered. No setup rejections or settling timeouts in this
+  small sample; adversarial CPU tests exercise these failure paths.
+- Accepted counts: yielding 12, protected 12, recruitment 8, mixed 2, unloaded 4.
+  Loaded episode counts: 12/12/8/2/0. All force-eligible accepted episodes loaded;
+  unloaded controls intentionally did not. This is conditional smoke coverage,
+  not a measured task-success rate or complete workspace validation.
+- Update-1 checkpoint's added columns/moments are exactly zero; final maximum
+  new weight magnitude is `0.002789879683405161`. Estimators updated. Resume
+  retained LR `1e-5`, fraction 0.6 and advanced sigma 1.0 to 0.75 with no live
+  contract differences. Source SHA256 remains the value recorded below.
+- First update 21.56 s; subsequent mean 6.17 s (5.90--6.69 s). Two unrelated GPU
+  jobs remained running. This is not a full-batch or isolated throughput test.
+
+New local artifacts: `analysis/pilot_profile_finetune/review_smoke/`,
+`review_resume/`, and `review_validation/` (JUnit and console logs). The compact
+tracked [JSON report](pilot_profile_finetune_review_results.json) identifies
+the tested revision and limitations. Reproduce with the commands below,
+substituting `review_smoke_new` / `review_resume_new` for the output directories;
+include `tests/test_pilot_finetune_hardening.py` in the focused test command.
+The last additional ownership/conditioning rejection guards were also checked
+against the actual frozen, released and resumed smoke checkpoints on CPU.
+
+The six remote ablation checkpoints and real Unity/Apptainer execution remain
+unavailable locally. Position-only migration/replay is tested with synthetic
+checkpoints, not claimed as a real position-only GPU continuation.
+
+## Original Seven-Method Validation
+
 Date: 2026-12-01. Branch: `legged_manip_diff_comp`; base HEAD
 `c3e8dbc6eb8d1354014c4308cabac998c8968b73` plus this working diff.
 No production jobs submitted. Existing GPU jobs were not stopped or modified.

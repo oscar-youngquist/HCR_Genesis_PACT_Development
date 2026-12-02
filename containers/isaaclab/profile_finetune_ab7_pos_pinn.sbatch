@@ -16,4 +16,5 @@ set -euo pipefail
 module load apptainer/latest
 export PROJECT=${PROJECT:-/scratch/workspace/oyoungquist_umass_edu-hcr-b1z1-pact-training}
 export REPO=${REPO:-$PROJECT/v02/HCR_Genesis_PACT_Development}
-exec /bin/bash "$REPO/containers/isaaclab/launch_pilot_profile_finetune.sh" 7 "$@"
+export SLURM_EXPORT_ENV=ALL
+exec srun /bin/bash "$REPO/containers/isaaclab/launch_pilot_profile_finetune.sh" 7 "$@"

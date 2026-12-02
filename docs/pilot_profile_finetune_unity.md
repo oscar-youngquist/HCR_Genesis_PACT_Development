@@ -41,14 +41,19 @@ of each `.sbatch` file are editable in Job Composer. Shell variables do not
 expand inside `#SBATCH`. Current request: one L40S, eight CPUs, 64 GB, one day;
 adjust the time request to your measured runtime and continuation budget.
 
-The shared dispatcher is `launch_pilot_profile_finetune.sh`; it calls existing
-`run.sh` script mode and `b1z1_pilot_profile_finetune_unity.sh`. Scheduler
+Each `.sbatch` loads `apptainer/latest`, exports `SLURM_EXPORT_ENV=ALL`, and
+executes the shared dispatcher through `srun`. The dispatcher is
+`launch_pilot_profile_finetune.sh`; it calls existing `run.sh` script mode and
+`b1z1_pilot_profile_finetune_unity.sh`. Scheduler
 `CUDA_VISIBLE_DEVICES` is preserved. Python uses the one visible `cuda:0`.
 The complete source run directory, including saved configuration files, is
 bound read-only at `/pilot_source/<run-name>`. Resume runs receive a separate
 read-only `/pilot_resume/<run-name>` bind. New outputs go to
 `$PROJECT/training_runs/${SLURM_JOB_ID}_profile_ab<ID>/continuation`.
-An existing `RUN_DIR` is rejected. No source run is overwritten.
+An existing `RUN_DIR` is rejected. Output/runtime/cache paths (including existing
+symlinks) are checked for overlap with source/resume runs before directories are
+created. Stale inherited resume-mount variables are cleared. No source run is
+overwritten; Kit, Apptainer and temporary caches remain on job-local storage.
 
 Set the following in Job Composer **before** the final shared-launch command:
 
@@ -66,7 +71,9 @@ To check configuration/weights/Adam state without simulator initialization:
 export PREFLIGHT_ONLY=1
 export CONTINUATION_UPDATES=5000 NUM_ENVS=4096
 # Use any of the seven scripts, or inside an existing one-GPU allocation:
-/bin/bash "$REPO/containers/isaaclab/launch_pilot_profile_finetune.sh" 7
+module load apptainer/latest
+export SLURM_EXPORT_ENV=ALL
+srun /bin/bash "$REPO/containers/isaaclab/launch_pilot_profile_finetune.sh" 7
 ```
 
 Bounded machinery smoke inside an existing one-GPU allocation:
@@ -74,9 +81,10 @@ Bounded machinery smoke inside an existing one-GPU allocation:
 ```bash
 module load apptainer/latest
 export REPO=/scratch/workspace/oyoungquist_umass_edu-hcr-b1z1-pact-training/v02/HCR_Genesis_PACT_Development
-export FINETUNE_SMOKE=1 CONTINUATION_UPDATES=12 NUM_ENVS=64
-unset PREFLIGHT_ONLY CONTINUATION_RESUME
-/bin/bash "$REPO/containers/isaaclab/launch_pilot_profile_finetune.sh" 7
+export FINETUNE_SMOKE=1 SLURM_EXPORT_ENV=ALL
+unset PREFLIGHT_ONLY CONTINUATION_RESUME CONTINUATION_UPDATES NUM_ENVS
+# Unset budgets default to 12 updates / 64 robots in smoke mode.
+srun /bin/bash "$REPO/containers/isaaclab/launch_pilot_profile_finetune.sh" 7
 ```
 
 For production, use the corresponding Job Composer file with `FINETUNE_SMOKE`
@@ -91,6 +99,16 @@ sbatch --export=ALL,CONTINUATION_UPDATES=5000,NUM_ENVS=4096 \
 resume. A resumed schedule is restored; conflicting duration overrides fail.
 Smoke uses compressed 1/2/2-update phases and the existing smoke-only timing/
 reset overrides. Smoke checkpoints cannot become production continuations.
+Smoke budgets must be positive, at most 20 updates, and 64--128 robots; invalid
+budgets fail before container launch. Empty budget variables are invalid, not
+defaults. Production defaults remain 5000 updates / 4096 robots.
+
+Set managed choices through the documented environment variables, not extra CLI
+arguments. Only `--freeze-updates`, `--mixture-updates`, and `--sigma-updates` may
+be passed through the dispatcher (once each). Duplicate/abbreviated method,
+checkpoint, resume, output, device or budget flags are rejected. The Python
+launcher also rejects duplicate value flags, aliases included, and disables
+argparse abbreviation. All prior checkpoint mappings are unchanged.
 For local ablations, pass `--variant ID --checkpoint /local/<exact-run>/model_N.pt`
 to `train_pilot_profile_finetune.py`; Unity directory prefixes need not exist
 locally, but run name, numeric iteration, saved identity and model must agree.
@@ -107,7 +125,8 @@ spaces, GPU visibility and missing-file failure. It is not actual Unity executio
 ```bash
 SIMULATOR=isaaclab_b1z1_pact PYTHONPATH=. OMP_NUM_THREADS=1 \
 python -m pytest -q tests/test_pilot_finetune_variants.py \
-  tests/test_pilot_profile_finetune.py tests/test_b1z1_pact_ablations.py \
+  tests/test_pilot_finetune_hardening.py tests/test_pilot_profile_finetune.py \
+  tests/test_b1z1_pact_ablations.py \
   tests/test_b1z1_training_checkpoint.py tests/test_isaaclab_container_launcher.py \
   tests/test_b1z1_facet_launchers.py
 ```

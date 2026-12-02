@@ -44,6 +44,7 @@ dist/
 *.json
 *.jsonl
 !docs/pilot_interaction_validation.json
+!docs/pilot_profile_finetune_review_results.json
 # JetBrains IDE
 .idea/
 
