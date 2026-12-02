@@ -46,6 +46,9 @@ TensorBoard logs, and checkpoint resume. No host Conda environment is required.
 
 ### HardPACT TorchScript and native-QP handoff
 
+For the separate patched Genesis/SPH runtime with live-checkout mounting, see
+the [Genesis Apptainer guide](containers/genesis/README.md).
+
 See the [Nov29 deployment export guide](deployments/nov29/README.rst) for the
 scripted policy API, full-substep QP equations, native solver conformance vectors,
 and C++ integration example. Generated models/bundles are intentionally gitignored.

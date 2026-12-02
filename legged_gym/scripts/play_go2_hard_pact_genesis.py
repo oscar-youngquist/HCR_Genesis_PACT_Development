@@ -162,8 +162,11 @@ def run(args):
     args.output.mkdir(parents=True)
     report = dict(status='initializing', checkpoint=str(args.checkpoint), checkpoint_sha256=checkpoint_hash,
         saved_config=str(args.config), config_sha256=config_hash,
-        hardpact_root=str(root), code_commit=subprocess.check_output(['git','rev-parse','HEAD'], text=True).strip(),
-        code_dirty=subprocess.check_output(['git','status','--porcelain'], text=True),
+        # A live worktree bind may not contain its external .git directory.
+        hardpact_root=str(root), code_commit=(os.environ['TRAINING_GIT_SHA'] if 'TRAINING_GIT_SHA' in os.environ
+            else subprocess.check_output(['git','rev-parse','HEAD'], text=True).strip()),
+        code_dirty=(os.environ['TRAINING_GIT_STATUS'] if 'TRAINING_GIT_STATUS' in os.environ
+            else subprocess.check_output(['git','status','--porcelain'], text=True)),
         script_sha256=sha(__file__), physical_gpu=selected, args={k:str(v) if isinstance(v,Path) else v for k,v in vars(args).items()},
         joint_dynamics=midpoints, resolved_environment=class_to_dict(cfg),
         scope='Genesis, no payload/disturbances; deterministic resets; saved observation noise; inference only')

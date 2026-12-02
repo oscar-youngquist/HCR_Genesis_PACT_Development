@@ -1,0 +1,34 @@
+Bootstrap: docker
+From: ubuntu:22.04
+
+%files
+    genesis-env.tar.gz /opt/build-inputs/genesis-env.tar.gz
+    source-manifest.json /opt/hcr/source-manifest.json
+
+%post
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y --no-install-recommends ca-certificates git build-essential ffmpeg \
+        libglib2.0-0 libgl1 libegl1 libglu1-mesa libvulkan1 libx11-6 libxext6 \
+        libxrender1 libxi6 libxrandr2 libxcursor1 libxinerama1 libsm6 libice6 libgomp1
+    mkdir -p /opt/env /workspace/repo /runtime /output /checkpoints /home/container
+    tar -xzf /opt/build-inputs/genesis-env.tar.gz -C /opt/env
+    export PATH=/opt/env/bin:$PATH
+    python /opt/env/bin/conda-unpack
+    # Remove only the host-checkout editable redirect, never reinstall Genesis.
+    python -m pip uninstall -y LeggedGym-Ex
+    python -m pip freeze > /opt/hcr/pip-freeze.txt
+    python -m pip check > /opt/hcr/pip-check.txt 2>&1 || true
+    rm /opt/build-inputs/genesis-env.tar.gz
+    apt-get clean
+
+%environment
+    export PATH=/opt/env/bin:$PATH
+    export PYTHONPATH=/workspace/repo
+    export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+    export XDG_CACHE_HOME=/runtime/cache MPLCONFIGDIR=/runtime/matplotlib
+    export NUMBA_CACHE_DIR=/runtime/numba TORCH_EXTENSIONS_DIR=/runtime/torch_extensions
+    export SIMULATOR=genesis_pact HARD_PACT_SKIP_CONDA_ACTIVATE=1
+
+%runscript
+    exec /opt/env/bin/python "$@"
