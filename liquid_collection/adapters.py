@@ -145,6 +145,8 @@ class DACTAdapter(PolicyAdapter):
             if not isinstance(cfg.terrain.terrain_kwargs, dict) or cfg.terrain.terrain_kwargs.get('type') not in allowed:
                 raise ValueError('Saved selected terrain must name a supported terrain_utils generator')
         apply_reset_termination(cfg)
+        from .long_trajectory import configure as configure_long_trajectory
+        configure_long_trajectory(cfg, job)
         # Explicit collection duration remains the user-selected episode cap.
         if job.get('episode_seconds') is not None:
             cfg.env.episode_length_s = job['episode_seconds']
@@ -165,6 +167,8 @@ class DACTAdapter(PolicyAdapter):
             command_scope='saved literal ranges; training command curriculum disabled')
         init_genesis(args, gs)
         self.env, _ = task_registry.make_env(args.task, args, env_cfg=cfg)
+        from .long_trajectory import initialize as initialize_long_trajectory
+        self.metadata['long_trajectory_realized_mass_kg'] = initialize_long_trajectory(self.env, job)
         if job.get('episodes_per_env') is not None and job.get('episode_seconds') is not None:
             from .budget import episode_steps
             # The legacy timeout uses >, one interval later than the requested

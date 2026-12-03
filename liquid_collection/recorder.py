@@ -100,7 +100,8 @@ class NativeRecorder:
                       inside_nominal_cavity=inside_cavity, max_wall_penetration_m=penetration,
                       all_active=active.all(-1), particle_min_B=local.amin(-2), particle_max_B=local.amax(-2),
                       particle_min_W=x.amin(-2), particle_max_W=x.amax(-2))
-        if getattr(self.sim._cfg.liquid, 'resample_terrain_on_reset', False) and self.sim.custom_origins:
+        if (getattr(self.sim._cfg.liquid, 'resample_terrain_on_reset', False)
+                or self.job.get('long_trajectory')) and self.sim.custom_origins:
             result.update(terrain_level=self.sim._terrain_levels.clone(),
                           terrain_type=self.sim._terrain_types.clone(),
                           terrain_origin_W=self.sim.env_origins.clone())
@@ -192,6 +193,11 @@ class NativeRecorder:
                    terminal=zero if terminal is None else terminal, forced_reset=zero if forced is None else forced,
                    interval_valid=zero | (interval is not None), instantaneous_wrench_valid=zero,
                    derivative_reconstruction_valid=zero)
+        if getattr(self, 'job', {}).get('long_trajectory'):
+            # Preserve original reset evidence before auto-reset clears buffers.
+            row['termination_timeout'] = row['terminal'] & self.env.time_out_buf
+            row['termination_physical'] = row['terminal'] & (self.env.fail_buf > 0)
+            row['terrain_boundary_crossing'] = self.sim._base_pos_out_of_bounds_buf.clone()
         target = getattr(self, 'episodes_per_env', None)
         row['episode_selected'] = ~zero if target is None else self.completed < target
         row['state_valid'] = state['finite'] & state['contained'] & state['all_active'] & ~state['domain_contact'] & state['attached']

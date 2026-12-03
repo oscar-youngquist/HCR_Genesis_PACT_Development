@@ -8,6 +8,9 @@ from scipy.spatial.transform import Rotation, RotationSpline
 
 
 def average_reactions(motion, replay):
+    if 'targets' in replay:
+        # Versioned endpoint labels are already averaged and shifted once.
+        return replay['time'][1:],replay['targets'][1:,0,:2].reshape(-1,6)
     t=motion['time']; x=motion['position'][:,0]
     pose=CubicHermiteSpline(t,x,motion['velocity_world'][:,0,:3])
     rot=RotationSpline(t,Rotation.from_quat(motion['quaternion_wxyz'][:,0,[1,2,3,0]]))

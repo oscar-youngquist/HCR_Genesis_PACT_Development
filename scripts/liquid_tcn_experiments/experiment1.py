@@ -81,7 +81,9 @@ def summarize(output, entries):
     fig, axes = plt.subplots(1, 5, figsize=(16, 4))
     heads = list(next(iter(reports.values()))['unique_intervals']['full']['heads'])
     variants = ('supervised', 'short', 'long', 'full')
-    for axis, head, unit in zip(axes, heads, ('N', 'Nm', 'm', 'm/s', 'kg m²/s')):
+    units = dict(force='N', moment='Nm', r_B='m', v_B='m/s', S_B='kg m²/s')
+    for axis, head in zip(axes, heads):
+        unit = units[head]
         for x, variant in enumerate(variants):
             values = [row['vector_rmse'] for row in rows
                 if row['mode'] == 'full' and row['head'] == head and row['variant'] == variant]
@@ -96,6 +98,7 @@ def summarize(output, entries):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--experiment', type=Path, required=True)
+    parser.add_argument('--output', type=Path, help='Separate collection/assessment root for a new protocol')
     parser.add_argument('--tcn-repo', type=Path, required=True)
     parser.add_argument('--tcn-python', type=Path, required=True)
     parser.add_argument('--assessment-only', action='store_true')
@@ -105,7 +108,8 @@ def main():
     args = parser.parse_args()
     experiment = args.experiment.resolve()
     specification = json.loads((experiment/'experiment.json').read_text())
-    output = experiment/'experiment1'; collection = output/'collection'
+    output = args.output.resolve() if args.output else experiment/'experiment1'
+    collection = output/'collection'
     output.mkdir(parents=True, exist_ok=True)
     # Prevent simultaneous assessors from writing the same prediction caches.
     lock = (output/'assessment.lock').open('a')

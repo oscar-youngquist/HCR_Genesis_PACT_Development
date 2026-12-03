@@ -1588,6 +1588,8 @@ class GenesisSimulator_PACT_NoPINN(Simulator):
         y_out_of_bound = (self._base_pos[:, 1] >= self._terrain_y_range[1]) | (
             self._base_pos[:, 1] <= self._terrain_y_range[0])
         self._base_pos_out_of_bounds_buf[:] = x_out_of_bound | y_out_of_bound
+        if getattr(self._cfg.terrain, 'disable_boundary_teleport', False):
+            return  # Opt-in long collection: retain diagnostics, never relocate.
         env_ids = self._base_pos_out_of_bounds_buf.nonzero(as_tuple=False).flatten()
         if len(env_ids) == 0:
             return
