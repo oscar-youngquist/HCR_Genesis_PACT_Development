@@ -45,6 +45,8 @@ def main():
     p.add_argument('--checkpoint', type=Path, required=True)
     p.add_argument('--output', type=Path, required=True)
     p.add_argument('--device', default='cuda:0')
+    p.add_argument('--reference-bundle', type=Path,
+                   help='Existing controller bundle whose scripted API and input buffers must match')
     a = p.parse_args()
     out = a.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -57,7 +59,16 @@ def main():
     e, t = resolved['environment']['resolved'], resolved['training']['resolved']
     assert t == s['training_state']['resolved_training'], 'run/checkpoint training config mismatch'
     e_saved = s['training_state']['resolved_config']
-    assert {k:v for k,v in e.items() if k!='init_member_classes'} == {k:v for k,v in e_saved.items() if k!='init_member_classes'}, 'run/checkpoint environment mismatch'
+    def semantic_environment(value):
+        value = json.loads(json.dumps(value))
+        value.pop('init_member_classes', None)
+        # Generic config writers represent the LiquidStageConfig.validate method
+        # as {}; the checkpoint serializer omits methods. No physical setting.
+        if isinstance(value.get('liquid'), dict) and value['liquid'].get('validate') == {}:
+            value['liquid'].pop('validate')
+        return value
+    assert semantic_environment(e) == semantic_environment(e_saved), 'run/checkpoint environment mismatch'
+    e = e_saved
     write_json(out/'checkpoint_resolved_environment.json',e_saved)
     policy = t['policy']
     from rsl_rl.modules.actor_critic_hard_pact import ActorCritic_HardPACT
@@ -75,6 +86,20 @@ def main():
     actor.eval().requires_grad_(False)
     model = Policy(actor, e).eval().requires_grad_(False)
     scripted = torch.jit.script(model)
+    compatibility = None
+    if a.reference_bundle:
+        reference = torch.jit.load(str(a.reference_bundle/'policy.pt'), map_location='cpu').eval()
+        methods = scripted._c._method_names()
+        assert methods == reference._c._method_names(), 'controller method set changed'
+        schemas = {name: str(scripted._c._get_method(name).schema) for name in methods}
+        assert schemas == {name: str(reference._c._get_method(name).schema) for name in methods}, 'controller API changed'
+        for name in ('obs_dim', 'history_dim', 'epsilon', 'clip_obs', 'clip_actions',
+                     'position_scale', 'torque_scale', 'lin_scale', 'ang_scale', 'q_scale', 'v_scale'):
+            assert getattr(scripted, name) == getattr(reference, name), f'input/action contract changed: {name}'
+        for name in ('default_q', 'grf_scale', 'wrench_scale', 'wrench_clip'):
+            torch.testing.assert_close(getattr(scripted, name), getattr(reference, name), atol=0, rtol=0)
+        compatibility = dict(reference_policy_sha256=sha(a.reference_bundle/'policy.pt'),
+                             same_api=True, same_input_action_scaling=True, schemas=schemas)
     scripted.save(str(out/'policy.pt'))
     torch.manual_seed(20261201)
     golden, errors = {}, {}
@@ -230,8 +255,18 @@ def main():
             'synthetic standing observation through checkpoint policy/decoders'],
             fallback='row 3 inputs with nonfinite mass_matrix',measured_trajectory=False))
         stages=result.stage.cpu().tolist()
-    for name in ('hard_pact_resolved_config.json','hard_pact_deployment_contract.json','hard_pact_run_metadata.json','grf_semantics.json'):
+    for name in ('hard_pact_resolved_config.json','hard_pact_deployment_contract.json','hard_pact_run_metadata.json'):
         shutil.copy2(run/name,out/name)
+    optional_metadata = ('grf_semantics.json', 'liquid_contract.json', 'liquid_qp_execution.json',
+                         'liquid_episode_startup.json', 'training_transfer_report.json')
+    for name in optional_metadata:
+        if (run/name).exists():
+            shutil.copy2(run/name,out/name)
+    # Finetuning runs did not save the runtime contact-view metadata file.
+    # Preserve the actual saved configuration, not a fabricated runtime audit.
+    if not (run/'grf_semantics.json').exists():
+        write_json(out/'grf_semantics.json', dict(source='checkpoint resolved configuration',
+            runtime_contact_view_metadata_available=False, saved_grf_configuration=e['sim']['grf']))
     shutil.copy2(urdf,out/'go2.urdf')
     archive=out/'reference_source';archive.mkdir()
     sources=list((ROOT/'rsl_rl/algorithms').glob('hard_pact_qp*.py'))+list((ROOT/'legged_gym/dynamics').glob('*.py'))
@@ -244,12 +279,44 @@ def main():
     for source in Path(__file__).parent.iterdir():
         if source.is_file() and (source.suffix in ('.py','.rst','.cpp') or source.name=='CMakeLists.txt'):
             shutil.copy2(source,out/source.name)
+    # The reusable API/QP document used to pin the original checkpoint in prose.
+    # Generate identity and validation for THIS export; never inherit old test claims.
+    readme = (out/'README.rst').read_text()
+    start = readme.index('Start with ``manifest.json``')
+    end = readme.index('``policy.pt`` is a self-contained')
+    stage = s['training_state'].get('stage')
+    readme = readme[:start] + (
+        f'Pinned checkpoint: ``{checkpoint}``.\n\n'
+        f'SHA256: ``{before}``. Stored next-update index: {s["iter"]}.\n'
+        f'Stage metadata: ``{stage}``; stage-end: {s["training_state"].get("stage_end")}.\n\n'
+        'See manifest.json, SHA256.json, validation.json and qp_settings.json.\n'
+        'The liquid TCN is a frozen training-environment surrogate, NOT a required\n'
+        'hardware controller input or model. It is deliberately not bundled.\n'
+        'The optimizer/training checkpoint is also excluded. No hardware or\n'
+        'closed-loop simulator validation is implied by this export.\n\n') + readme[end:]
+    readme = readme.replace('Nov29 HardPACT native deployment handoff', 'HardPACT native deployment handoff')
+    readme = readme.replace('logs/hardpact_iclr/go2_hard_pact_rss_full/Nov29_15-05-37_hard_pact_rss_full_isaaclab/model_14000.pt', str(checkpoint))
+    (out/'README.rst').write_text(readme)
+    (out/'VALIDATION.rst').write_text('Validation for this export\n==========================\n\n'
+        'See validation.json for executed neural, conversion, isolated-load and actual\n'
+        'BARD/cuPIQP synthetic conformance checks. Run verify.py for standalone CPU\n'
+        'checksum, neural-vector and QP-matrix checks. No simulator/hardware test\n'
+        'or native C++ QP implementation was run by the exporter.\n')
+    if compatibility is not None:
+        previous_qp = json.loads((a.reference_bundle/'qp_settings.json').read_text())
+        current_qp = dataclasses.asdict(effective)
+        compatibility['qp_setting_differences'] = {k: dict(previous=previous_qp.get(k), current=v)
+            for k,v in current_qp.items() if previous_qp.get(k) != v}
+        write_json(out/'controller_compatibility.json', compatibility)
     write_json(out/'validation.json',dict(neural_max_abs_error=errors,isolated_reload=True,conversion_parity=True,
         qp_fixture_stages=stages,fallback_stage=2,fixture_origin='synthetic states, nominal BARD mechanics, actual cuPIQP solve',
         selected_normalized_violation=certificate_checks,simulator_or_hardware_validation=False))
     write_json(out/'manifest.json',dict(checkpoint=str(checkpoint),checkpoint_sha256=before,next_update=s['iter'],
         code_commit=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip(),
         checkpoint_source_commit=s['training_state']['source_commit'],
+        stage=stage, stage_end=s['training_state'].get('stage_end'),
+        parent_checkpoint=s['training_state'].get('parent'),
+        missing_optional_run_metadata=[name for name in optional_metadata if not (run/name).exists()],
         dirty_status=subprocess.check_output(['git','status','--short'],cwd=ROOT,text=True),
         torch_version=torch.__version__,runtime_versions={name:importlib.metadata.version(name) for name in ('bard','cupiqp','warp-lang','numpy')},
         training_curriculum=s['hard_pact_qp_curriculum'],
