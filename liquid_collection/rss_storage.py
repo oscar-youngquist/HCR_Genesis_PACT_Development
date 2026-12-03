@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from .rss_scenarios import atomic_json, sha
+SCHEMA_VERSION='rss_tensor_chunks_v2'
 
 class TensorChunkWriter:
     def __init__(self,path,block=64,slots=3,max_bytes=128*1024**2):
@@ -15,7 +16,7 @@ class TensorChunkWriter:
         self.block,self.slot_count,self.max_bytes=block,slots,max_bytes
         self.free=queue.Queue(slots);self.pending=queue.Queue(slots)
         self.schema=None;self.error=None;self.chunks=[];self.index=0;self.used=0
-        self.write_seconds=0.;self.backpressure_seconds=0.;self.copy_stream=None
+        self.write_seconds=0.;self.backpressure_seconds=0.;self.copy_gpu_ms=0.;self.copy_stream=None
         self.thread=threading.Thread(target=self._worker,daemon=True);self.thread.start()
 
     def _get(self):
@@ -40,7 +41,7 @@ class TensorChunkWriter:
                 self.free.put((gpu,host))
             self.slot=self._get();self.cuda=next(iter(row.values())).is_cuda
             if self.cuda:self.copy_stream=torch.cuda.Stream(device=next(iter(row.values())).device)
-            atomic_json(self.path/'schema.json',dict(version='rss_tensor_chunks_v1',fields=schema,
+            atomic_json(self.path/'schema.json',dict(version=SCHEMA_VERSION,fields=schema,
                 invalid='floating unavailable values are NaN plus explicit valid masks',
                 max_buffer_bytes=byte_count,block=self.block,slots=self.slot_count))
         if schema!=self.schema: raise ValueError('Telemetry shape/dtype changed')
@@ -54,8 +55,10 @@ class TensorChunkWriter:
         if self.cuda:
             self.copy_stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(self.copy_stream):
+                start=torch.cuda.Event(enable_timing=True);start.record(self.copy_stream)
                 for k in gpu:host[k][:self.used].copy_(gpu[k][:self.used],non_blocking=True)
-                event=torch.cuda.Event();event.record(self.copy_stream)
+                end=torch.cuda.Event(enable_timing=True);end.record(self.copy_stream)
+                event=(start,end)
         else:
             for k in gpu:host[k][:self.used].copy_(gpu[k][:self.used])
             event=None
@@ -68,7 +71,8 @@ class TensorChunkWriter:
                 item=self.pending.get()
                 if item is None:return
                 index,count,slot,event=item
-                if event is not None:event.synchronize()
+                if event is not None:
+                    event[1].synchronize();self.copy_gpu_ms+=event[0].elapsed_time(event[1])
                 start=time.perf_counter();name=f'chunk-{index:06d}.npz'
                 path=self.path/name;temp=path.with_suffix('.npz.tmp')
                 with temp.open('wb') as f:
@@ -85,6 +89,7 @@ class TensorChunkWriter:
         self.flush();self.pending.put(None);self.thread.join()
         if self.error:raise RuntimeError('Writer failed; no completion marker') from self.error
         atomic_json(self.path/'complete.json',dict(status='complete',chunks=self.chunks,
+            schema_sha256=sha(self.path/'schema.json'),
             write_seconds=self.write_seconds,backpressure_seconds=self.backpressure_seconds,**(metadata or {})))
 
 def verified(path):
@@ -92,6 +97,9 @@ def verified(path):
     path=Path(path)
     if not (path/'complete.json').exists():return False
     d=json.loads((path/'complete.json').read_text())
+    schema=json.loads((path/'schema.json').read_text())
+    if schema['version']!=SCHEMA_VERSION or d.get('schema_sha256')!=sha(path/'schema.json'):
+        raise ValueError('Incompatible/corrupt recording schema')
     for c in d['chunks']:
         if sha(path/c['file'])!=c['sha256']:raise ValueError('Corrupt recorded chunk')
     return d['status']=='complete'
@@ -101,13 +109,24 @@ def durable_chunks(path, partial=False):
     """Read only atomically indexed, hash-verified chunks after a crash."""
     import json
     path=Path(path)
+    schema=json.loads((path/'schema.json').read_text())
+    if schema['version']!=SCHEMA_VERSION:raise ValueError('Incompatible recording schema')
     marker=path/'complete.json'
-    if marker.exists(): specs=json.loads(marker.read_text())['chunks']
+    if marker.exists():
+        completed=json.loads(marker.read_text())
+        if completed.get('schema_sha256')!=sha(path/'schema.json'):raise ValueError('Corrupt recording schema')
+        specs=completed['chunks']
     elif partial and (path/'chunks.json').exists():specs=json.loads((path/'chunks.json').read_text())
     else:raise ValueError(f'No durable chunk index: {path}')
     for spec in specs:
         if sha(path/spec['file'])!=spec['sha256']:raise ValueError(f'Corrupt chunk: {path/spec["file"]}')
-        with np.load(path/spec['file'],allow_pickle=False) as data:yield dict(data)
+        with np.load(path/spec['file'],allow_pickle=False) as data:
+            if set(data.files)!=set(schema['fields']):raise ValueError('Chunk field/schema mismatch')
+            for key,value in data.items():
+                shape,dtype=schema['fields'][key]
+                if list(value.shape)!=[spec['samples'],*shape] or 'torch.'+str(value.dtype)!=dtype:
+                    raise ValueError(f'Chunk shape/dtype mismatch: {key}')
+            yield dict(data)
 
 
 def recoverable_episodes(path, decimation):

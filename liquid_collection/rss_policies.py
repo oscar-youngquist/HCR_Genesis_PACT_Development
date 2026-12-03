@@ -22,7 +22,17 @@ class HardPACTPolicy:
 
     def act(self,step):
         obs,hist,*_=self.env.get_observations()
-        self.observation=obs.detach();return self.model.act_inference(obs,hist)
+        self.observation=obs.detach();action=self.model.act_inference(obs,hist)
+        if not self.env._hard_pact_rollout_qp_enabled:
+            # Same control-rate decoder snapshot as QP mode, diagnostic only.
+            torque=self.env.simulator.hard_pact_executed_torque().detach().clone()
+            torque[self.env.episode_length_buf==0]=0.
+            heads=self.model.physics_estimator
+            latent,explicit=self.model.cenet_z,self.model.cenet_torso_velo
+            self.shadow_predictions=dict(explicit=explicit.detach(),torque=torque,
+                grf=heads.grf_to_physical(heads.predict_grf(latent,explicit,torque)).reshape(-1,4,3),
+                wrench=heads.wrench_to_physical(heads.predict_wrench(latent,explicit,torque)))
+        return action
 
     def reset(self,ids):pass  # The owning HardPACT environment resets its histories.
 
@@ -42,6 +52,7 @@ class PositionPolicy:
             if 'input_contract' in alg and alg['input_contract']!=self.model.input_contract():
                 raise ValueError('BR checkpoint input semantics do not match its resolved configuration')
             self.model.load_state_dict(alg['model_state_dict'],strict=True)
+            self.model.load_estimator.register_forward_hook(self._capture_load)
             length=self.config.history_length
         else:
             from legged_gym.envs.go2.go2_mule.go2_mule_config import Go2MULECfgPPO
@@ -61,6 +72,9 @@ class PositionPolicy:
         self.previous=torch.zeros(n,12,device=env.device)
         self.generators=[torch.Generator(device=env.device).manual_seed(e['noise_seed']) for e in episodes]
         self.noise=noise;self.nominal=self.previous.clone();self.adaptive=self.previous.clone()
+
+    def _capture_load(self,module,inputs,output):
+        self.load_prediction=output.detach().clone()
 
     def reset(self,ids):
         for value in (self.history,self.history_valid,self.adaptive_history,self.previous):value[ids]=0
@@ -103,6 +117,7 @@ class PositionPolicy:
             self.adaptive_history[:,:-1]=self.adaptive_history[:,1:].clone()
             self.adaptive_history[:,-1]=torch.cat((clean,proxy.force_b.flatten(1)*sch.force_scale),-1)
             sample=self.model.inference(clean,self.history.flatten(1),self.adaptive_history.flatten(1))
+            self.velocity_prediction=sample.context.velocity_b.detach().clone()
             self.nominal,self.adaptive=sample.nominal_raw,sample.adaptive_raw
             cmd=self.model.compose_actions(self.nominal,self.adaptive,s.default_dof_pos.reshape(-1,12)[0])
             action=cmd.combined_clipped

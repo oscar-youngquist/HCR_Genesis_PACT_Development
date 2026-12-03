@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import numpy as np
 from .rss_scenarios import atomic_json
-from .rss_storage import durable_chunks
+from .rss_storage import durable_chunks,recoverable_episodes,verified
 
 
 def chunks(path,partial=False):
@@ -21,19 +21,26 @@ def summarize(output, inputs=None):
             if not marker.exists():continue
             metadata=json.loads((cohort/'metadata.json').read_text())
             provenance.add((metadata['checkpoint_sha256'],metadata['manifest_sha256'],metadata['approach'],
-                            json.dumps(metadata.get('evaluation_settings'),sort_keys=True)))
+                            json.dumps(metadata.get('evaluation_settings'),sort_keys=True),
+                            json.dumps(metadata['source_contract'],sort_keys=True),metadata['version']))
             complete=json.loads(marker.read_text());stats={}
+            if not partial and not all(verified(cohort/k) for k in ('physics','control')):raise ValueError('Incomplete streams')
+            if not set(complete['episode_ids'])<=set(recoverable_episodes(cohort,metadata['effective_environment']['control']['decimation'])):
+                raise ValueError('Missing terminal physics/control data')
             dt=metadata['effective_environment']['sim']['dt']*metadata['effective_environment']['control']['decimation']
             for block in chunks(cohort/'control',partial):
                 for slot,eid in enumerate(block['episode_id'][0]):
                     if eid<0 or int(eid) not in complete['episode_ids']:continue
                     s=stats.setdefault(int(eid),dict(samples=0,failed=0,timeout=0,tracking_square=np.zeros(3),
                         tracking_count=np.zeros(3,dtype=np.int64),roll_square=0.,pitch_square=0.,roll_count=0,pitch_count=0,
-                        violation_count=0,contact=0,roll=0,pitch=0,height=0,nonfailure_resets=0))
+                        violation_count=0,contact=0,roll=0,pitch=0,height=0,nonfailure_resets=0,invalid=0,boundary=0,assigned_samples=0))
                     valid=block['valid_episode'][:,slot]
                     v=block['velocity_body_m_s'][:,slot];w=block['omega_body_rad_s'][:,slot]
                     measured=np.column_stack((v[:,:2],w[:,2]));error=measured-block['command'][:,slot]
                     s['samples']+=int(valid.sum())
+                    s['invalid']+=int((block['numerical_invalid'][:,slot]&valid).sum())
+                    s['boundary']+=int((block['boundary_censored'][:,slot]&valid).sum())
+                    s['assigned_samples']+=int((block['assigned_terrain_exposure'][:,slot]&valid).sum())
                     finite=valid[:,None]&np.isfinite(error)
                     s['tracking_square']+=np.where(finite,error,0.).__pow__(2).sum(0)
                     s['tracking_count']+=finite.sum(0)
@@ -51,8 +58,12 @@ def summarize(output, inputs=None):
                 if eid in seen:raise ValueError(f'Duplicate episode ID across shards: {eid}')
                 seen.add(eid)
                 rmse=[float(np.sqrt(s['tracking_square'][i]/n)) if n else None for i,n in enumerate(s['tracking_count'])]
+                # Invalid trajectories are retained in denominators/outcomes;
+                # do not report their finite prefix as a successful low error.
+                if s['invalid']:rmse=[None,None,None]
                 rows.append(dict(episode_id=eid,cohort=metadata['cohort']['cohort_id'],approach=metadata['approach'],
-                    samples=s['samples'],exposure_s=s['samples']*dt,failures=s['failed'],timeouts=s['timeout'],
+                    samples=s['samples'],exposure_s=s['samples']*dt,assigned_terrain_exposure_s=s['assigned_samples']*dt,
+                    failures=s['failed'],timeouts=s['timeout'],numerical_invalid=s['invalid'],boundary_censored=s['boundary'],
                     nonfailure_resets=s['nonfailure_resets'],vx_rmse=rmse[0],vy_rmse=rmse[1],yaw_rmse=rmse[2],
                     vx_valid_count=int(s['tracking_count'][0]),vy_valid_count=int(s['tracking_count'][1]),yaw_valid_count=int(s['tracking_count'][2]),
                     roll_rms=float(np.sqrt(s['roll_square']/s['roll_count'])) if s['roll_count'] else None,
@@ -69,6 +80,7 @@ def summarize(output, inputs=None):
             writer=csv.DictWriter(f,fieldnames=list(rows[0]));writer.writeheader();writer.writerows(rows)
     atomic_json(output/'summary.json',dict(completed_episodes=len(rows),failures=sum(r['failures'] for r in rows),
         timeouts=sum(r['timeouts'] for r in rows),exposure_s=sum(r['exposure_s'] for r in rows),
+        numerical_invalid=sum(r['numerical_invalid'] for r in rows),boundary_censored=sum(r['boundary_censored'] for r in rows),
         overlapping_reasons=True,provenance=[list(p) for p in provenance],
         limitations='Intervals ending in terminal states retained; no reset-crossing derivative is recorded. Shards may be partial.'))
     return rows

@@ -3,6 +3,29 @@ import torch
 import pytest
 from liquid_collection.rss_policies import PositionPolicy
 
+def test_hardpact_no_qp_records_heads_without_changing_action():
+    from liquid_collection.rss_policies import HardPACTPolicy
+    class Heads:
+        def predict_grf(self,z,x,t):return t+10
+        def predict_wrench(self,z,x,t):return t[:,:6]+20
+        def grf_to_physical(self,x):return x*2
+        def wrench_to_physical(self,x):return x*3
+    class Model:
+        physics_estimator=Heads()
+        def act_inference(self,obs,hist):
+            self.cenet_z=obs[:,:2];self.cenet_torso_velo=torch.ones(2,12)
+            return torch.ones(2,24)*.123
+    obs=torch.zeros(2,57)
+    env=NS(_hard_pact_rollout_qp_enabled=False,get_observations=lambda:(obs,obs),
+           simulator=NS(hard_pact_executed_torque=lambda:torch.ones(2,12)*7),episode_length_buf=torch.tensor([0,4]))
+    policy=HardPACTPolicy.__new__(HardPACTPolicy);policy.env=env;policy.model=Model()
+    action=policy.act(0)
+    torch.testing.assert_close(action,torch.ones(2,24)*.123)
+    assert policy.shadow_predictions['torque'][0].eq(0).all()
+    assert policy.shadow_predictions['torque'][1].eq(7).all()
+    assert policy.shadow_predictions['grf'][1].eq(34).all()
+    assert policy.shadow_predictions['wrench'][1].eq(81).all()
+
 
 def environment():
     n=2

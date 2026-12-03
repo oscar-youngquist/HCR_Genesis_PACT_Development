@@ -11,7 +11,7 @@ from unittest.mock import patch
 import numpy as np
 import torch
 import genesis as gs
-from .rss_scenarios import FAMILIES, atomic_json, sha, evaluation_settings, randomization_overrides
+from .rss_scenarios import FAMILIES, atomic_json, sha, evaluation_settings, randomization_overrides,cohort_name,source_contract
 
 
 def run_cohort(args, manifest, cohort):
@@ -89,6 +89,11 @@ def run_cohort(args, manifest, cohort):
         setattr(cfg.domain_rand,key,bounds)
         midpoints[name]['effective_bounds']=bounds
     cfg.env.episode_length_s=args.episode_length_s
+    outcomes=manifest['outcomes']
+    for key in ('termination_terms','roll_threshold','pitch_threshold','height_min','height_max'):
+        setattr(cfg.termination,key,copy.deepcopy(outcomes[key]))
+    cfg.env.fail_to_terminal_time_s=outcomes['grace_s']
+    cfg.asset.terminate_after_contacts_on=list(outcomes['contact_bodies'])
     control_dt=cfg.sim.dt*cfg.control.decimation
     if not np.isclose(round(args.episode_length_s/control_dt)*control_dt,args.episode_length_s):
         raise ValueError('Episode length must be an exact multiple of the saved control interval')
@@ -117,13 +122,17 @@ def run_cohort(args, manifest, cohort):
             for col in range(len(FAMILIES)):
                 lo=0. if col==0 else self.proportions[col-1];hi=self.proportions[col]
                 if hi<=lo:raise ValueError(f'Requested terrain family {FAMILIES[col]} absent from saved distribution')
-                self.add_terrain_to_map(self.make_terrain((lo+hi)/2,.5),0,col)
+                self.add_terrain_to_map(self.make_terrain((lo+hi)/2,manifest['design']['difficulty']),0,col)
 
     class EvaluationEnv(Go2HardPACT):
         telemetry=None
         sensor_noise_tape=None
         _rss_observation_tick=0
         policy=None
+        def compute_reward(self):
+            # Frozen deployment never consumes rewards; do not evaluate legacy
+            # Pinocchio/privileged training rewards just to discard them.
+            self.rew_buf.zero_()
         def _update_terrain_curriculum(self,ids):pass
         def _resample_commands(self,ids):pass  # immutable per-episode tapes below
         def _reset_dofs(self,ids):
@@ -137,9 +146,13 @@ def run_cohort(args, manifest, cohort):
             quat=torch.zeros(len(ids),4,device=self.device);quat[:,2]=torch.sin(yaw/2);quat[:,3]=torch.cos(yaw/2)
             zero=torch.zeros_like(pos);s.reset_root_states(ids,pos,quat,zero,zero)
         def compute_observations(self):
-            noisy=self.add_noise;self.add_noise=False
-            try:super().compute_observations()
-            finally:self.add_noise=noisy
+            # Exact actor packing, no unused critic or training-label pipeline.
+            s=self.simulator
+            self.obs_buf=torch.cat((self.commands[:,:3]*self.commands_scale,s.projected_gravity,
+                s.base_ang_vel*self.obs_scales.ang_vel,(s.dof_pos-s.default_dof_pos)*self.obs_scales.dof_pos,
+                s.dof_vel*self.obs_scales.dof_vel,self.actions[:,:12],self.actions[:,12:24]),-1)
+            noisy=self.add_noise
+            self.obs_history_deque.append(self.obs_buf)
             if noisy and self.sensor_noise_tape is not None:
                 canonical=self.sensor_noise_tape[self._rss_observation_tick]
                 # Same SI sensor draws as the native BR/MULE observation order;
@@ -149,20 +162,42 @@ def run_cohort(args, manifest, cohort):
                 noise[:,9:33]=canonical[:,9:33]
                 self.obs_buf=(self.obs_buf+noise*self.noise_scale_vec).clamp(-self.cfg.normalization.clip_observations,self.cfg.normalization.clip_observations)
                 self.obs_history_deque[-1]=self.obs_buf
-                self.obs_history=torch.cat(list(self.obs_history_deque),-1)
+            self.obs_buf=self.obs_buf.clamp(-self.cfg.normalization.clip_observations,self.cfg.normalization.clip_observations)
+            self.obs_history_deque[-1]=self.obs_buf
+            self.obs_history=torch.cat(list(self.obs_history_deque),-1)
         def check_termination(self):
-            super().check_termination()
-            # Exactly the requested duration; physical failure wins at the boundary.
-            self.time_out_buf=self.episode_length_buf>=self.max_episode_length
-            physical=self.fail_buf>self.cfg.env.fail_to_terminal_time_s/self.dt
-            self.reset_buf=physical|self.time_out_buf|self.non_failure_reset_buf
+            from .rss_outcomes import classify,finite_rows
+            from legged_gym.utils.math_utils import wrap_to_pi
+            s=self.simulator;rpy=wrap_to_pi(s._base_euler)
+            height=(s.base_pos[:,2:3]-s.measured_heights).mean(-1)
+            contact=(s.link_contact_forces[:,s.termination_contact_indices].norm(dim=-1)>outcomes['contact_threshold_n']).any(-1)
+            if hasattr(s,'ground_contacts'):
+                tray=[link for entity,_ in s.liquid_attachment_targets for link in range(entity.link_start,entity.link_end)]
+                contact |= (s.ground_contacts.total[:,tray].norm(dim=-1)>outcomes['contact_threshold_n']).any(-1)
+            reasons=dict(contact=contact & outcomes['contact_enabled'],roll=rpy[:,0].abs()>outcomes['roll_threshold'],
+                pitch=rpy[:,1].abs()>outcomes['pitch_threshold'],height_min=height<outcomes['height_min'],height_max=height>outcomes['height_max'])
+            violating=reasons['contact'].clone()
+            for term in outcomes['termination_terms']:violating |= reasons[term]
+            self.fail_buf.copy_(torch.where(violating,self.fail_buf+1,0))
+            physical=self.fail_buf>outcomes['grace_s']/self.dt
+            invalid=~finite_rows(s.base_pos,s._base_quat,s.base_lin_vel,s.base_ang_vel,s.dof_pos,s.dof_vel,
+                                 s.link_contact_forces,s.hard_pact_executed_torque())
+            if self.telemetry is not None:invalid |= self.telemetry.invalid
+            if hasattr(s,'ground_contacts'):invalid |= s.ground_contacts.invalid.bool()
+            self.rss_outcome=classify(physical,self.episode_length_buf>=self.max_episode_length,
+                s._base_pos_out_of_bounds_buf,invalid,outcomes['boundary_policy'])
+            self.rss_reasons=reasons
+            self.time_out_buf=self.rss_outcome['timeout']
+            self.non_failure_reset_buf=self.rss_outcome['boundary_censored']
+            self.reset_buf=self.rss_outcome['terminal']
+            physical=self.rss_outcome['physical_failure']
             if self.telemetry is not None:self.telemetry.control(physical)
         def reset_idx(self,ids):
             super().reset_idx(ids)
             if self.policy is not None:self.policy.reset(ids)
 
-    output=args.output/f"cohort-{cohort['cohort_id']:04d}";output.mkdir(parents=True,exist_ok=False)
-    metadata=dict(version='rss_sph_evaluation_v1',checkpoint=str(args.checkpoint),checkpoint_sha256=sha(args.checkpoint),
+    output=args.output/cohort_name(cohort);output.mkdir(parents=True,exist_ok=False)
+    metadata=dict(version='rss_sph_evaluation_v2',source_contract=source_contract(),checkpoint=str(args.checkpoint),checkpoint_sha256=sha(args.checkpoint),
         evaluation_settings=evaluation_settings(args),
         manifest_sha256=sha(args.manifest),config_identity=config_identity,approach=args.approach,cohort=cohort,
         code_commit=(os.environ['TRAINING_GIT_SHA'] if 'TRAINING_GIT_SHA' in os.environ else subprocess.check_output(['git','rev-parse','HEAD'],cwd=root,text=True).strip()),
@@ -186,24 +221,44 @@ def run_cohort(args, manifest, cohort):
         no_training=True,episode_reset='finished rows remain simulated but excluded; immutable episode IDs never reused')
     atomic_json(output/'metadata.json',metadata)
     set_seed(cohort['seed']);gs.init(backend=gs.gpu,seed=cohort['seed'],logging_level='warning')
+    from .rss_memory import DeviceMemorySampler
+    memory=DeviceMemorySampler();memory.start()
     started=time.perf_counter();env=None;capture=None
     try:
         with patch.object(simulator_module,'GenesisSimulator_PACT',GenesisRSSSPH),patch('legged_gym.utils.terrain.Terrain',MidpointTerrain):
             env=EvaluationEnv(cfg,class_to_dict(cfg.sim),'cuda:0',True)
         s=env.simulator
+        s.rss_reset_seeds=[e['randomization_seed'] for e in episodes]
         names=[link.name for link in s._robot.links]
         s._feet_indices=[names.index(name) for name in s._feet_names]
-        s.pino_feet_indices=[names.index(name) for name in s.pino_foot_names]
         if args.terrain=='flat':
             s._height_samples=torch.zeros(3,3,device=env.device);s._edge_mask=torch.zeros(3,3,device=env.device,dtype=torch.bool)
         else:
             types=torch.tensor([FAMILIES.index(e['terrain_family']) for e in episodes],device=env.device)
             s._terrain_types.copy_(types);s._terrain_levels.zero_();s._env_origins.copy_(s._terrain_origins[0,types])
-            metadata['terrain']=dict(difficulty=.5,slope=.2,step_height_m=.145,obstacle_height_m=.12,
-                rough_amplitude_m=.06,types=types.cpu().tolist(),origins=s._env_origins.cpu().tolist())
-        from legged_gym.dynamics.parallel_pino_workers import PinocchioAsync
-        s.async_pino_manager=PinocchioAsync(s.pino_model,env.num_envs,s.pino_foot_names,
-            list(range(6))+list(s.pino_2_model_joint_act_map),s._wb_dim,(12,1),min(2,env.num_envs),s.pino_base_idx)
+            tile=torch.tensor([cfg.terrain.terrain_length,cfg.terrain.terrain_width],device=env.device)
+            # Tile centers in XY are geometric grid centers, not spawn-origin Z.
+            s.assigned_tile_bounds=(s._env_origins[:,:2]-tile/2,s._env_origins[:,:2]+tile/2)
+            s.assigned_tile_departed=torch.zeros(env.num_envs,device=env.device,dtype=torch.bool)
+            difficulty=manifest['design']['difficulty']
+            metadata['terrain']=dict(difficulty=difficulty,slope=.4*difficulty,step_height_m=.04+.21*difficulty,
+                obstacle_height_m=.04+.16*difficulty,rough_amplitude_m=.02+.08*difficulty,
+                generated_heightfield_sha256=__import__('hashlib').sha256(s._terrain.height_field_raw.tobytes()).hexdigest(),
+                types=types.cpu().tolist(),origins=s._env_origins.cpu().tolist(),
+                tile_bounds=[v.cpu().tolist() for v in s.assigned_tile_bounds])
+        s.init_ground_contacts()
+        import shutil
+        robot_path=Path(cfg.asset.file.format(LEGGED_GYM_ROOT_DIR=root))
+        shutil.copyfile(robot_path,output/'robot.urdf')
+        metadata['fk_model']=dict(file='robot.urdf',sha256=sha(robot_path),joint_names=list(s._dof_names),foot_names=list(s._feet_names),
+            alignment='target FK at pre-substep base pose; compare simultaneous pre-state and next-state foot positions')
+        metadata['pinocchio_workers']='disabled; evaluation state refresh and rewards bypass legacy worker path'
+        metadata['grf_semantics']=dict(version=2,mode=getattr(cfg.sim.grf,'force_mode','normal_only'),
+            source='Genesis native rigid contact_data after constraint solve, on link_b force / on link_a -force',
+            filtering='ground link pairs only; robot self/tank/fluid excluded',frame='world',units='N',
+            aggregation='sum(force_N * native_dt) / completed_physics_interval_s',
+            normal='projection onto actual native contact normal per pair',overflow='numerical-invalid at capacity exhaustion',
+            foot_order=list(s._feet_names),processor=class_to_dict(cfg.sim.grf))
         policy=(HardPACTPolicy(env,training,checkpoint,features) if args.approach.startswith('rss_') else
                 PositionPolicy(args.approach,env,checkpoint,episodes,args.noise))
         if args.approach in ('br','mule'):
@@ -283,7 +338,7 @@ def run_cohort(args, manifest, cohort):
             atomic_json(output/'metadata.json',metadata)
             telemetry=CohortTelemetry(env,policy,qp,capture,output,args,episodes)
             env.telemetry=telemetry
-            command_tape=torch.tensor([[[e['commands'][min(int(step*env.dt)//2,len(e['commands'])-1)][k]
+            command_tape=torch.tensor([[[e['commands'][min(int(step*env.dt/manifest['commands']['cadence_s']),len(e['commands'])-1)][k]
                 for k in ('vx','vy','heading')] for e in episodes] for step in range(round(args.episode_length_s/env.dt))],device=env.device)
             frozen={name:value.detach().clone() for name,value in policy.model.named_parameters()}
             torch.cuda.synchronize();torch.cuda.reset_peak_memory_stats();started=time.perf_counter()
@@ -300,14 +355,21 @@ def run_cohort(args, manifest, cohort):
                 begin,end=torch.cuda.Event(enable_timing=True),torch.cuda.Event(enable_timing=True)
                 begin.record();telemetry.action=policy.act(step);end.record()
                 telemetry.inference_events.append((begin,end))
+                from .rss_outcomes import finite_rows
+                telemetry.invalid |= ~finite_rows(telemetry.action,policy.observation)
+                # Retain raw invalid outputs and fail this episode. Never pass
+                # NaNs into native physics or call it a successful timeout.
+                safe_action=torch.where(telemetry.invalid[:,None],torch.zeros_like(telemetry.action),telemetry.action)
                 env._rss_observation_tick=step+1
-                env.step(telemetry.action);telemetry.end_control()
+                env.step(safe_action);telemetry.end_control()
+                if not bool(telemetry.active.any()):break
                 if (step+1)%50==0:print(f'PROGRESS cohort={cohort["cohort_id"]} {step+1}/{round(args.episode_length_s/env.dt)}',flush=True)
             torch.cuda.synchronize();metadata['collection_seconds']=time.perf_counter()-started
             metadata['peak_torch_allocated_bytes']=torch.cuda.max_memory_allocated()
             metadata['peak_torch_reserved_bytes']=torch.cuda.max_memory_reserved()
             metadata['memory_scope']='Torch allocator only; excludes Genesis/native allocations; not total device VRAM'
-            if qp is not None and len(telemetry.qp_events)!=round(args.episode_length_s/env.dt)*cfg.control.decimation:
+            metadata['device_memory']=memory.finish()
+            if qp is not None and len(telemetry.qp_events)!=(step+1)*cfg.control.decimation:
                 raise AssertionError('Expected one rollout QP batch per physics step')
             for name,value in policy.model.named_parameters():
                 torch.testing.assert_close(value,frozen[name],rtol=0,atol=0)
@@ -316,6 +378,7 @@ def run_cohort(args, manifest, cohort):
             telemetry.finish(metadata)
             print(f'COMPLETE cohort={cohort["cohort_id"]} output={output}',flush=True)
     finally:
+        if memory.thread.is_alive():memory.finish()
         if capture is not None:capture.close()
         if env is not None and hasattr(env.simulator,'async_pino_manager'):
             env.simulator.async_pino_manager.shutdown()

@@ -6,7 +6,7 @@ from pathlib import Path
 import random
 from .payload import sample_payload, validate_payload
 
-VERSION = 'rss_sph_v1'
+VERSION = 'rss_sph_v2'
 FAMILIES = ('slope', 'rough', 'stairs_down', 'stairs_up', 'discrete_obstacles')
 
 # Existing Genesis adapter settings only, not an arbitrary config patch.
@@ -72,41 +72,62 @@ def atomic_json(path, value):
         json.dump(value, f, indent=2, allow_nan=False); f.flush(); os.fsync(f.fileno())
     os.replace(temp, path)
 
-def create_manifest(num_eps=20, num_envs=5, seconds=10., seed=1, bins=4,
-                    commands=((0.,1.),(-.3,.3),(-1.,1.)), particle_size=.012):
-    if min(num_eps,num_envs,bins) < 1 or seconds <= 0: raise ValueError('Positive counts/time required')
+def create_manifest(num_eps=None, num_envs=5, seconds=10., seed=1, bins=4,
+                    commands=((0.,1.),(-.3,.3),(-1.,1.)), particle_size=.012,
+                    payloads_per_bin=1, repetitions=1, volume_range=(2.,10.),
+                    families=FAMILIES, difficulty=.5, payload_bounds=None,
+                    command_interval_s=2., initial_xy_range=(-.25,.25), initial_yaw_range=(-.2,.2)):
+    from .payload import supported_bounds, KEYS
+    total=bins*payloads_per_bin*repetitions*len(families)
+    if num_eps is not None and num_eps!=total:
+        raise ValueError(f'num_eps must equal bins * payloads/bin * repetitions * terrain families = {total}')
+    if min(num_envs,bins,payloads_per_bin,repetitions)<1 or seconds<=0 or command_interval_s<=0:
+        raise ValueError('Positive counts/time required')
+    if not families or len(set(families))!=len(families) or set(families)-set(FAMILIES):raise ValueError('Invalid terrain families')
+    if not 0<=difficulty<=1 or not 0<volume_range[0]<volume_range[1]:raise ValueError('Invalid terrain/volume range')
+    bounds=supported_bounds()
+    for key,value in (payload_bounds or {}).items():
+        if key not in bounds or len(value)!=2 or not bounds[key][0]<=value[0]<=value[1]<=bounds[key][1]:
+            raise ValueError(f'Payload bound {key} must be a subset of the data-collection bounds')
+        bounds[key]=value
     rng = random.Random(seed); episodes=[]; cohorts=[]
-    # Balance episode counts, not scene counts, over volume strata.
+    # Payload draws and assignments are entirely independent of worker capacity.
     for bin_id in range(bins):
-        count=num_eps//bins+int(bin_id<num_eps%bins)
-        lo,hi=2+8*bin_id/bins,2+8*(bin_id+1)/bins
-        while count:
-            size=min(count,num_envs); count-=size
+        lo=volume_range[0]+(volume_range[1]-volume_range[0])*bin_id/bins
+        hi=volume_range[0]+(volume_range[1]-volume_range[0])*(bin_id+1)/bins
+        for configuration in range(payloads_per_bin):
             for attempt in range(100000):
-                p=sample_payload(rng,particle_size=particle_size)
-                g=validate_payload(p,.1,particle_size)
+                p={key:rng.uniform(*bounds[key]) for key in KEYS}
+                p['mount_offset']=[rng.uniform(*bounds[key]) for key in ('mount_x','mount_y')]
+                try:g=validate_payload(p,.1,particle_size)
+                except ValueError:continue
                 volume=1000*g['fill_box_volume']
                 if lo <= volume < hi: break
             else: raise ValueError(f'No feasible fill in {lo}–{hi} L within training ranges; no expansion allowed')
             cid=len(cohorts); ids=[]
-            for slot in range(size):
+            for slot in range(repetitions*len(families)):
                 eid=len(episodes); ids.append(eid); es=rng.randrange(2**31)
                 er=random.Random(es)
                 tape=[dict(time_s=float(t),vx=er.uniform(*commands[0]),vy=er.uniform(*commands[1]),
-                           heading=er.uniform(*commands[2])) for t in range(0,math.ceil(seconds),2)]
+                           heading=er.uniform(*commands[2])) for t in
+                      (i*command_interval_s for i in range(math.ceil(seconds/command_interval_s)))]
                 episodes.append(dict(episode_id=eid,cohort=cid,slot=slot,seed=es,
                     noise_seed=er.randrange(2**31),randomization_seed=er.randrange(2**31),
-                    terrain_family=er.choice(FAMILIES),terrain_difficulty=.5,
-                    initial_xy=[er.uniform(-.25,.25),er.uniform(-.25,.25)],initial_yaw=er.uniform(-.2,.2),
+                    terrain_family=families[slot%len(families)],terrain_difficulty=difficulty,
+                    repetition=slot//len(families),
+                    initial_xy=[er.uniform(*initial_xy_range),er.uniform(*initial_xy_range)],initial_yaw=er.uniform(*initial_yaw_range),
                     commands=tape))
             cohorts.append(dict(cohort_id=cid,seed=rng.randrange(2**31),episodes=ids,
                 volume_bin=bin_id,requested_volume_range_l=[lo,hi],requested_fill_volume_l=volume,
                 geometric_fill_volume_l=volume,payload=p,geometry=g))
-    return dict(version=VERSION,seed=seed,num_eps=num_eps,num_envs=num_envs,episode_length_s=seconds,
+    return dict(version=VERSION,seed=seed,num_eps=total,episode_length_s=seconds,
+        design=dict(bins=bins,payloads_per_bin=payloads_per_bin,repetitions=repetitions,
+                    volume_range=list(volume_range),families=list(families),difficulty=difficulty,
+                    payload_bounds=bounds,initial_xy_range=list(initial_xy_range),initial_yaw_range=list(initial_yaw_range)),
         particle_size=particle_size,native_substeps=40,mount_height=.1,lid_overlap=.007,
         distinct_payload_samples=len(cohorts),volume_interpretation='geometric fill; rest volume/mass read back separately',
         sampling='uniform original property/geometry bounds conditioned on balanced volume bins; one payload per cohort',
-        commands={'vx':commands[0],'vy':commands[1],'heading':commands[2],'cadence_s':2.},
+        commands={'vx':commands[0],'vy':commands[1],'heading':commands[2],'cadence_s':command_interval_s},
         cohorts=cohorts,episodes=episodes)
 
 def validate_manifest(m):
@@ -117,9 +138,47 @@ def validate_manifest(m):
     for c in m['cohorts']:
         g=validate_payload(c['payload'],m['mount_height'],m['particle_size'])
         if not math.isclose(g['fill_box_volume']*1000,c['geometric_fill_volume_l']): raise ValueError('Volume mismatch')
-        if len(c['episodes'])>m['num_envs']: raise ValueError('Cohort exceeds environment capacity')
+        for eid in c['episodes']:
+            if m['episodes'][eid]['cohort']!=c['cohort_id']:raise ValueError('Wrong cohort identity')
         assigned+=c['episodes']
     if sorted(assigned)!=ids: raise ValueError('Cohort assignment mismatch')
+
+def cohort_batches(cohort, capacity):
+    """Fixed payload, sequential capacity-sized assignments, never resample."""
+    if capacity<1:raise ValueError('Positive worker capacity required')
+    return [dict(cohort,batch_id=i//capacity,episodes=cohort['episodes'][i:i+capacity])
+            for i in range(0,len(cohort['episodes']),capacity)]
+
+def cohort_name(cohort):
+    return f"cohort-{cohort['cohort_id']:04d}-batch-{cohort.get('batch_id',0):04d}"
+
+def source_contract():
+    """Source compatibility, separate from Git dirty status or run location."""
+    root=Path(__file__).resolve().parents[1]
+    paths=list((root/'liquid_collection').glob('rss_*.py'))
+    paths += [root/p for p in ('legged_gym/scripts/play_eval_liquid_sph.py',
+        'legged_gym/simulator/genesis_simulator_pact.py','legged_gym/simulator/genesis_simulator_pact_liquid.py',
+        'liquid_collection/physics.py','liquid_collection/payload.py','legged_gym/utils/terrain.py',
+        'legged_gym/envs/go2/go2_hard_pact/go2_hard_pact.py','legged_gym/envs/go2/go2_hard_pact/grf.py',
+        'legged_gym/envs/go2/go2_pact/go2_pact.py','rsl_rl/modules/hard_pact_control.py',
+        'rsl_rl/modules/hard_pact_physics.py','rsl_rl/modules/actor_critic_hard_pact.py',
+        'rsl_rl/modules/actor_critic_beyond_robustness.py','rsl_rl/modules/actor_critic_mule.py')]
+    paths += list((root/'rsl_rl/algorithms').glob('hard_pact_qp*.py'))
+    result={str(p.relative_to(root)):sha(p) for p in sorted(paths)}
+    import importlib.metadata
+    for package in ('genesis-world','torch','warp-lang'):
+        try:result['runtime/'+package]=importlib.metadata.version(package)
+        except importlib.metadata.PackageNotFoundError:result['runtime/'+package]='unavailable'
+    try:
+        dist=importlib.metadata.distribution('genesis-world')
+        for relative in ('engine/solvers/rigid/rigid_solver_decomp.py','engine/solvers/rigid/collider_decomp.py',
+                         'engine/solvers/rigid/constraint_solver_decomp.py','engine/couplers/legacy_coupler.py',
+                         'engine/solvers/sph_solver.py'):
+            p=Path(dist.locate_file('genesis'))/relative
+            if not p.exists():raise RuntimeError(f'Unaudited native runtime: missing {relative}')
+            result['native/'+relative]=sha(p)
+    except importlib.metadata.PackageNotFoundError:result['native']='unavailable'
+    return result
 
 def selected_cohorts(m, shard, shards):
     if shards < 1 or not 0<=shard<shards: raise ValueError('Invalid shard')

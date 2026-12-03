@@ -79,13 +79,116 @@ def test_binary_writer_owned_partial_blocks(tmp_path):
 
 
 def test_balanced_manifest_sharding():
-    m = create_manifest(num_eps=9, num_envs=5, seconds=.1)
+    m = create_manifest(num_eps=20, num_envs=5, seconds=.1)
     validate_manifest(m)
-    assert m == create_manifest(num_eps=9, num_envs=5, seconds=.1)
+    assert m == create_manifest(num_eps=20, num_envs=1, seconds=.1)
     counts = [sum(len(c['episodes']) for c in m['cohorts'] if c['volume_bin'] == b) for b in range(4)]
-    assert counts == [3, 2, 2, 2]
+    assert counts == [5, 5, 5, 5]
     shards = [selected_cohorts(m, i, 2) for i in range(2)]
     assert sorted(c['cohort_id'] for shard in shards for c in shard) == list(range(len(m['cohorts'])))
+
+def test_manifest_payload_count_and_repetitions_independent_of_capacity():
+    from liquid_collection.rss_scenarios import cohort_batches,FAMILIES
+    a=create_manifest(payloads_per_bin=2);b=create_manifest(repetitions=2)
+    assert a['num_eps']==b['num_eps']==40
+    assert a['distinct_payload_samples']==8 and b['distinct_payload_samples']==4
+    for c in b['cohorts']:
+        assert [b['episodes'][i]['terrain_family'] for i in c['episodes']]==list(FAMILIES)*2
+        batches=cohort_batches(c,2)
+        assert [i for x in batches for i in x['episodes']]==c['episodes']
+        assert all(x['payload']==c['payload'] for x in batches)
+    with pytest.raises(ValueError):create_manifest(num_eps=19)
+    with pytest.raises(ValueError):create_manifest(payload_bounds={'rho':[0,1000]})
+
+def test_disjoint_invalid_failure_boundary_timeout():
+    from liquid_collection.rss_outcomes import classify
+    ones=torch.ones(4,dtype=torch.bool)
+    outcome=classify(torch.tensor([1,1,0,0],dtype=torch.bool),ones,
+                     torch.tensor([1,1,1,0],dtype=torch.bool),torch.tensor([1,0,0,0],dtype=torch.bool))
+    for key,index in [('numerical_invalid',0),('physical_failure',1),('boundary_censored',2),('timeout',3)]:
+        assert outcome[key].nonzero().flatten().tolist()==[index]
+    assert outcome['terminal'].all()
+
+def test_inactive_particle_nan_mask_and_mass_accounting():
+    from liquid_collection.rss_outcomes import active_liquid_aggregates
+    x=torch.tensor([[[0.,0.,1.],[3.,0.,0.],[float('nan')]*3]])
+    v=torch.zeros_like(x);v[:,2]=float('nan')
+    mass=torch.tensor([[1.,2.,3.]])
+    result=active_liquid_aggregates(x,v,mass,torch.tensor([[1,1,0]]),torch.zeros(1,3),
+        torch.tensor([[1.,0.,0.,0.]]),torch.zeros(1,3),torch.zeros(1,3),torch.tensor([-1.,-1.,0.]),torch.tensor([1.,1.,2.]))
+    assert result['aggregate_valid'].item()
+    assert result['active_mass_kg']==3 and result['contained_mass_kg']==1
+    assert result['lost_mass_kg']==5 and result['inactive_mass_kg']==3
+    torch.testing.assert_close(result['com_W'],torch.tensor([[2.,0.,1/3]]))
+
+def test_ground_contact_kernel_sign_friction_normals_overflow_and_isolation(tmp_path):
+    import warp as wp
+    from liquid_collection.rss_contacts import _contacts
+    wp.config.kernel_cache_dir=str(tmp_path/'warp');wp.init()
+    # ground 0; link 1 foot. Contact force acts on B. Second row reversed pair.
+    a=torch.tensor([[0,1],[1,1],[1,1]],dtype=torch.int32)
+    b=torch.tensor([[1,0],[2,2],[0,0]],dtype=torch.int32)
+    f=torch.tensor([[[3.,0.,10.],[-3.,0.,-10.]],[[999.,999.,999.]]*2,[[0.,4.,8.]]*2])
+    n=torch.tensor([[[0.,0.,-1.],[0.,0.,1.]],[[0.,0.,1.]]*2,[[0.,1.,1.]]*2])
+    count=torch.tensor([2,2],dtype=torch.int32);ground=torch.tensor([1,0,0],dtype=torch.int32)
+    total=torch.zeros(2,3,3);normal=torch.zeros_like(total);invalid=torch.zeros(2,dtype=torch.int32)
+    def run():wp.launch(_contacts,2,inputs=[*[wp.from_torch(v) for v in (a,b,f,n,count,ground)],.005,
+                                          *[wp.from_torch(v) for v in (total,normal,invalid)]],device='cpu')
+    run()
+    torch.testing.assert_close(total[:,1],torch.tensor([[.015,0.,.05]]*2))
+    torch.testing.assert_close(normal[:,1],torch.tensor([[0.,0.,.05]]*2))
+    # New native tick accumulates impulses, then divide exactly once by interval.
+    run();torch.testing.assert_close(total[:,1]/.01,torch.tensor([[3.,0.,10.]]*2))
+    untouched=total[1].clone();total[0]=0;normal[0]=0
+    torch.testing.assert_close(total[1],untouched)
+    total.zero_();normal.zero_();n[0]=torch.tensor([[0.,1.,1.],[0.,-1.,-1.]])
+    run();torch.testing.assert_close(normal[:,1]/.005,torch.tensor([[0.,5.,5.]]*2))
+    # Vertical stair face: normal x, friction/support may still have z.
+    total.zero_();normal.zero_();n[0]=torch.tensor([[1.,0.,0.],[-1.,0.,0.]])
+    run();torch.testing.assert_close(normal[:,1]/.005,torch.tensor([[3.,0.,0.]]*2))
+    count[0]=3;run();assert invalid.tolist()==[1,0] # conservative capacity exhaustion
+
+def test_pd_decomposition_uses_executed_clipped_target():
+    from rsl_rl.modules.hard_pact_control import requested_torque_components
+    p={k:torch.ones(1,12) for k in ('control_kp','control_kd','control_motor_strength','control_feedback_weight','control_feedforward_weight')}
+    target=torch.ones(1,12)*.2;position=torch.ones_like(target)*.1;velocity=torch.ones_like(target)*.03
+    total,pd,ff,_=requested_torque_components(target,torch.ones_like(target)*.7,position,velocity,p)
+    torch.testing.assert_close(pd,torch.ones_like(target)*.07)
+    torch.testing.assert_close(total-pd,ff)
+
+def test_solver_snapshot_alignment_padding_and_availability():
+    from types import SimpleNamespace as NS
+    from liquid_collection.rss_solver_capture import SolverTelemetry
+    c=SolverTelemetry(5,'cpu');c.begin(torch.tensor([4,1,3]))
+    backend=NS(capture_details_enabled=False);qp=NS(_backend_instances={'cupiqp':backend})
+    packet=c.before(qp,None,None,'recovery',torch.tensor([0,2]))
+    assert backend.capture_details_enabled
+    c.after(packet,NS(snapshot={'status':torch.tensor([1,2,99]),'iter':torch.tensor([6,9,999])}))
+    assert c.iterations[4,1]==6 and c.iterations[3,1]==9
+    assert c.iterations_valid.sum()==2 and not c.iterations_valid[:,0].any()
+    c.begin(torch.arange(5));assert not c.status_valid.any()
+
+def test_reader_rejects_corrupt_schema_and_physics(tmp_path):
+    from liquid_collection.rss_storage import durable_chunks
+    writer=TensorChunkWriter(tmp_path/'record',block=1)
+    writer.append({'value':torch.ones(2,3)});writer.finish()
+    schema=tmp_path/'record/schema.json';data=json.loads(schema.read_text());data['fields']['value'][0]=[3,2]
+    schema.write_text(json.dumps(data))
+    with pytest.raises(ValueError,match='schema'):list(durable_chunks(tmp_path/'record'))
+
+def test_evaluation_never_dispatches_pinocchio_workers():
+    import ast
+    from pathlib import Path
+    root=Path(__file__).resolve().parents[1]
+    runtime=(root/'liquid_collection/rss_runtime.py').read_text()
+    assert 'PinocchioAsync' not in runtime
+    tree=ast.parse((root/'liquid_collection/rss_physics.py').read_text())
+    cls=next(node for node in tree.body if isinstance(node,ast.ClassDef) and node.name=='GenesisRSSSPH')
+    refresh=next(node for node in cls.body if isinstance(node,ast.FunctionDef) and node.name=='post_physics_step')
+    names={node.attr for node in ast.walk(refresh) if isinstance(node,ast.Attribute)}
+    assert not names.intersection({'cpu','numpy','compute_async','wait','async_pino_manager'})
+    forbidden=next(node for node in cls.body if isinstance(node,ast.FunctionDef) and node.name=='_create_async_pino_workers')
+    assert any(isinstance(node,ast.Raise) for node in ast.walk(forbidden))
 
 
 def test_crash_recovery_requires_matching_durable_terminal_physics(tmp_path):
