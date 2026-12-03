@@ -21,9 +21,15 @@ dist/
 # Package files
 *.jar
 
+
+**/runtime/*
+**launch-local*
 # Maven
 target/
 dist/
+
+**/runtime/*
+*launch-local*
 
 **/eval/*
 **/analysis/*
