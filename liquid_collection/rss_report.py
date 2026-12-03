@@ -1,0 +1,79 @@
+"""Offline chunk verification, per-episode CSV and collision-safe shard merge."""
+import argparse
+import csv
+import json
+from pathlib import Path
+import numpy as np
+from .rss_scenarios import atomic_json
+from .rss_storage import durable_chunks
+
+
+def chunks(path,partial=False):
+    yield from durable_chunks(path,partial)
+
+
+def summarize(output, inputs=None):
+    output=Path(output);rows=[];provenance=set();seen=set()
+    for source in (inputs or [output]):
+        for cohort in sorted(Path(source).glob('cohort-[0-9][0-9][0-9][0-9]*')):
+            partial=(cohort/'recovered.json').exists()
+            marker=cohort/('recovered.json' if partial else 'complete.json')
+            if not marker.exists():continue
+            metadata=json.loads((cohort/'metadata.json').read_text())
+            provenance.add((metadata['checkpoint_sha256'],metadata['manifest_sha256'],metadata['approach'],
+                            json.dumps(metadata.get('evaluation_settings'),sort_keys=True)))
+            complete=json.loads(marker.read_text());stats={}
+            dt=metadata['effective_environment']['sim']['dt']*metadata['effective_environment']['control']['decimation']
+            for block in chunks(cohort/'control',partial):
+                for slot,eid in enumerate(block['episode_id'][0]):
+                    if eid<0 or int(eid) not in complete['episode_ids']:continue
+                    s=stats.setdefault(int(eid),dict(samples=0,failed=0,timeout=0,tracking_square=np.zeros(3),
+                        tracking_count=np.zeros(3,dtype=np.int64),roll_square=0.,pitch_square=0.,roll_count=0,pitch_count=0,
+                        violation_count=0,contact=0,roll=0,pitch=0,height=0,nonfailure_resets=0))
+                    valid=block['valid_episode'][:,slot]
+                    v=block['velocity_body_m_s'][:,slot];w=block['omega_body_rad_s'][:,slot]
+                    measured=np.column_stack((v[:,:2],w[:,2]));error=measured-block['command'][:,slot]
+                    s['samples']+=int(valid.sum())
+                    finite=valid[:,None]&np.isfinite(error)
+                    s['tracking_square']+=np.where(finite,error,0.).__pow__(2).sum(0)
+                    s['tracking_count']+=finite.sum(0)
+                    rpy=block['rpy_rad'][:,slot]
+                    for axis,name in enumerate(('roll','pitch')):
+                        good=valid&np.isfinite(rpy[:,axis])
+                        s[name+'_square']+=(rpy[good,axis]**2).sum();s[name+'_count']+=int(good.sum())
+                    terminal=block['failure'][:,slot]&valid
+                    s['failed']+=int(terminal.sum());s['timeout']+=int((block['timeout'][:,slot]&valid).sum())
+                    if 'nonfailure_reset' in block:s['nonfailure_resets']+=int((block['nonfailure_reset'][:,slot]&valid).sum())
+                    for name,key in [('contact','failure_contact'),('roll','failure_roll'),('pitch','failure_pitch'),('height','failure_low_height')]:
+                        s[name]+=int((terminal & block[key][:,slot]).sum())
+                    s['violation_count']+=int(block['torque_violation'][:,slot][valid].sum())
+            for eid,s in stats.items():
+                if eid in seen:raise ValueError(f'Duplicate episode ID across shards: {eid}')
+                seen.add(eid)
+                rmse=[float(np.sqrt(s['tracking_square'][i]/n)) if n else None for i,n in enumerate(s['tracking_count'])]
+                rows.append(dict(episode_id=eid,cohort=metadata['cohort']['cohort_id'],approach=metadata['approach'],
+                    samples=s['samples'],exposure_s=s['samples']*dt,failures=s['failed'],timeouts=s['timeout'],
+                    nonfailure_resets=s['nonfailure_resets'],vx_rmse=rmse[0],vy_rmse=rmse[1],yaw_rmse=rmse[2],
+                    vx_valid_count=int(s['tracking_count'][0]),vy_valid_count=int(s['tracking_count'][1]),yaw_valid_count=int(s['tracking_count'][2]),
+                    roll_rms=float(np.sqrt(s['roll_square']/s['roll_count'])) if s['roll_count'] else None,
+                    pitch_rms=float(np.sqrt(s['pitch_square']/s['pitch_count'])) if s['pitch_count'] else None,
+                    torque_violation_coordinates=s['violation_count'],contact_failures=s['contact'],roll_failures=s['roll'],
+                    pitch_failures=s['pitch'],height_failures=s['height'],source=str(cohort)))
+            if set(stats)!=set(complete['episode_ids']):raise ValueError('Episode accounting mismatch')
+    if len(provenance)>1:raise ValueError('Cannot merge differing policy/scenario provenance')
+    output.mkdir(parents=True,exist_ok=True)
+    rows.sort(key=lambda x:x['episode_id'])
+    atomic_json(output/'episodes.json',rows)
+    if rows:
+        with (output/'episodes.csv').open('w',newline='') as f:
+            writer=csv.DictWriter(f,fieldnames=list(rows[0]));writer.writeheader();writer.writerows(rows)
+    atomic_json(output/'summary.json',dict(completed_episodes=len(rows),failures=sum(r['failures'] for r in rows),
+        timeouts=sum(r['timeouts'] for r in rows),exposure_s=sum(r['exposure_s'] for r in rows),
+        overlapping_reasons=True,provenance=[list(p) for p in provenance],
+        limitations='Intervals ending in terminal states retained; no reset-crossing derivative is recorded. Shards may be partial.'))
+    return rows
+
+
+if __name__=='__main__':
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--output',type=Path,required=True);p.add_argument('inputs',nargs='+',type=Path)
+    a=p.parse_args();summarize(a.output,a.inputs)

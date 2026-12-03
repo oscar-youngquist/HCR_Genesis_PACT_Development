@@ -29,7 +29,7 @@ def tank_geometry(liquid):
     return preset, scale, xy, size, bottom, liquid.mount_height + .20 * scale[2] - liquid.lid_overlap
 
 
-class GenesisSimulator_PACT_Liquid(GenesisSimulator_PACT_NoPINN):
+class LiquidSceneMixin:
     def _parse_cfg(self):
         super()._parse_cfg()
         # SPH substeps subdivide each physics dt; policy timing is unchanged.
@@ -247,3 +247,7 @@ class GenesisSimulator_PACT_Liquid(GenesisSimulator_PACT_NoPINN):
             # normalization. PyTorch reset IDs are int64; Genesis uses int32.
             self._scene.sim.coupler._kernel_reset_sph(env_ids.to(dtype=gs.tc_int).contiguous())
             self.validate_liquid_spawn(env_ids, require_rest=True)
+
+
+class GenesisSimulator_PACT_Liquid(LiquidSceneMixin, GenesisSimulator_PACT_NoPINN):
+    """Legacy controller retained; scene/reset lifecycle shared with evaluation."""

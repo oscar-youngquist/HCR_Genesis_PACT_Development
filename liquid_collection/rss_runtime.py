@@ -1,0 +1,322 @@
+"""Single-cohort frozen inference. Imported only by the evaluation entrypoint."""
+import copy
+from dataclasses import asdict, replace
+import json
+import os
+from pathlib import Path
+import subprocess
+import time
+from types import SimpleNamespace
+from unittest.mock import patch
+import numpy as np
+import torch
+import genesis as gs
+from .rss_scenarios import FAMILIES, atomic_json, sha, evaluation_settings, randomization_overrides
+
+
+def run_cohort(args, manifest, cohort):
+    from legged_gym.utils.helpers import class_to_dict, set_seed
+    from legged_gym.utils import task_registry
+    import legged_gym.envs
+    import legged_gym.simulator as simulator_module
+    from scripts.eval_hard_pact_frozen import apply_config
+    from legged_gym.scripts.play_go2_hard_pact_genesis import configure
+    from legged_gym.envs.go2.go2_hard_pact.go2_hard_pact import Go2HardPACT
+    from legged_gym.utils.terrain import Terrain
+    from rsl_rl.hard_pact_ablations import resolve_hard_pact_features
+    from .rss_physics import GenesisRSSSPH, LiquidImpulseCapture
+    from .rss_policies import HardPACTPolicy, PositionPolicy
+    from .rss_telemetry import CohortTelemetry
+
+    root=Path(__file__).resolve().parents[1]
+    checkpoint=torch.load(args.checkpoint,map_location='cpu',weights_only=False)
+    cfg=copy.deepcopy(task_registry.env_cfgs['go2_hard_pact_rss_full_isaaclab'])
+    if args.approach.startswith('rss_'):
+        config_path=args.config or args.checkpoint.parent/'hard_pact_resolved_config.json'
+        saved=json.loads(config_path.read_text());training=saved['training']['resolved']
+        apply_config(cfg,saved['environment']['resolved'])
+        features=resolve_hard_pact_features(cfg.ablation_variant)
+        if features.variant_id!=args.approach:raise ValueError('Checkpoint ablation does not match requested approach')
+        config_identity=dict(path=str(config_path),sha256=sha(config_path))
+    else:
+        resolved=checkpoint.get('resolved_configuration')
+        if resolved is None:raise ValueError('BR/MULE require saved resolved physical configuration')
+        physical=resolved.environment if args.approach=='br' else resolved.shared
+        # Physical settings only; native policy packing is owned by PositionPolicy.
+        for name in ('terrain','commands','init_state','control','sim','noise','domain_rand','normalization','asset','termination'):
+            if hasattr(physical,name):apply_config(getattr(cfg,name),class_to_dict(getattr(physical,name)))
+        cfg.ablation_variant='rss_pos_ppo';cfg.action_mode='position';cfg.env.num_actions=12
+        features=resolve_hard_pact_features('rss_pos_ppo');training=None
+        config_identity=dict(source='checkpoint.resolved_configuration')
+    saved_physical=class_to_dict(cfg)
+    reference=manifest.get('physical_reference')
+    if reference:
+        apply_config(cfg.terrain,reference['terrain']);apply_config(cfg.noise,reference['noise'])
+        for name,bounds in reference['joint_ranges'].items():setattr(cfg.domain_rand,'joint_'+name+'_range_end',bounds)
+    midpoints=configure(cfg,SimpleNamespace(num_envs=args.num_envs,seed=cohort['seed'],noise=args.noise,
+        fixed_cmd=(0.,0.,0.),terrain='flat' if args.terrain=='flat' else 'saved',video=False))
+    for name in midpoints:
+        override=getattr(args,'joint_'+name)
+        if override is not None:
+            if not np.isfinite(override) or override<0:raise ValueError('Invalid joint property override')
+            midpoints[name]['value']=override
+            for suffix in ('','_start','_end'):setattr(cfg.domain_rand,'joint_'+name+'_range'+suffix,[override,override])
+    for name,value in (('kp',args.kp),('kd',args.kd),('motor_strength',args.motor_strength)):
+        if not np.isfinite(value) or value<=0:raise ValueError('Positive gain multipliers required')
+        setattr(cfg.domain_rand,name+'_range',[value,value])
+        setattr(cfg.domain_rand,'randomize_'+('kp' if name=='kp' else 'kd' if name=='kd' else name),value!=1.)
+    cfg.domain_rand.randomize_pd_gain=(args.kp!=1. or args.kd!=1.)
+    if args.delay_steps<0:raise ValueError('Negative delay')
+    cfg.domain_rand.ctrl_delay_step_range=[args.delay_steps,args.delay_steps]
+    cfg.domain_rand.randomize_ctrl_delay=args.delay_steps>0
+    if args.contact_friction is not None:
+        if args.contact_friction<0 or not np.isfinite(args.contact_friction):raise ValueError('Invalid friction')
+        cfg.domain_rand.randomize_friction=True;cfg.domain_rand.friction_range=[args.contact_friction]*2
+    overrides=randomization_overrides(args.randomization_config)
+    for key,value in overrides.items():
+        if not hasattr(cfg.domain_rand,key):raise ValueError(f'Saved task lacks randomization setting {key}')
+        setattr(cfg.domain_rand,key,value)
+    # A primary passive range override is fixed through the cohort, not a
+    # request to restart a curriculum. Explicit start/end ranges are rejected
+    # unless identical: this evaluator has no curriculum advancement.
+    for name in midpoints:
+        key='joint_'+name+'_range'
+        bounds=overrides.get(key,overrides.get(key+'_start',getattr(cfg.domain_rand,key)))
+        for suffix in ('_start','_end'):
+            if key+suffix in overrides and overrides[key+suffix]!=bounds:
+                raise ValueError('Evaluation passive ranges must not contain a curriculum')
+            setattr(cfg.domain_rand,key+suffix,bounds)
+        setattr(cfg.domain_rand,key,bounds)
+        midpoints[name]['effective_bounds']=bounds
+    cfg.env.episode_length_s=args.episode_length_s
+    control_dt=cfg.sim.dt*cfg.control.decimation
+    if not np.isclose(round(args.episode_length_s/control_dt)*control_dt,args.episode_length_s):
+        raise ValueError('Episode length must be an exact multiple of the saved control interval')
+    cfg.terrain.max_init_terrain_level=0
+    if args.terrain!='flat':
+        cfg.terrain.mesh_type='heightfield';cfg.terrain.curriculum=True;cfg.terrain.selected=False
+        cfg.terrain.num_rows=1;cfg.terrain.num_cols=len(FAMILIES)
+    cfg.liquid=SimpleNamespace(liquid_tank='default',liquid_type='water',liquid_volume=10,
+        sampled_payload=cohort['payload'],mount_height=manifest['mount_height'],lid_overlap=manifest['lid_overlap'],
+        particle_size=manifest['particle_size'],safety_margin=.001,substeps=manifest['native_substeps'],
+        collection=True,contact_geometry='boxes',cavity_coupling='planes',contact_softness_m=.006,
+        contact_sdf_cell_m=.002,tank_opacity=.2,fluid_color=(.1,.4,.9),particle_markers=False,
+        base_link='base',domain_margin=3.,resample_terrain_on_reset=False)
+    if not np.isclose(cfg.sim.dt/cfg.liquid.substeps,.000125):
+        raise ValueError('Manifest native step does not match saved control timing; no fidelity change allowed')
+    # Freeze all evaluation progression, without writing any production config.
+    cfg.domain_rand.use_domain_rand_curriculum=False
+    episodes=[copy.deepcopy(manifest['episodes'][i]) for i in cohort['episodes']]
+    for e in episodes:
+        if e['episode_id'] in args.skip_episode_ids:e['episode_id']=-1
+    while len(episodes)<args.num_envs:
+        e=copy.deepcopy(episodes[-1]);e['episode_id']=-1;e['noise_seed']+=len(episodes)+1;episodes.append(e)
+
+    class MidpointTerrain(Terrain):
+        def curiculum(self):
+            for col in range(len(FAMILIES)):
+                lo=0. if col==0 else self.proportions[col-1];hi=self.proportions[col]
+                if hi<=lo:raise ValueError(f'Requested terrain family {FAMILIES[col]} absent from saved distribution')
+                self.add_terrain_to_map(self.make_terrain((lo+hi)/2,.5),0,col)
+
+    class EvaluationEnv(Go2HardPACT):
+        telemetry=None
+        sensor_noise_tape=None
+        _rss_observation_tick=0
+        policy=None
+        def _update_terrain_curriculum(self,ids):pass
+        def _resample_commands(self,ids):pass  # immutable per-episode tapes below
+        def _reset_dofs(self,ids):
+            s=self.simulator;q=s.default_dof_pos.expand(len(ids),-1).clone()
+            s.reset_dofs(ids,q,torch.zeros_like(q))
+        def _reset_root_states(self,ids):
+            s=self.simulator;pos=s.base_init_pos.reshape(1,3)+s.env_origins[ids]
+            offsets=torch.tensor([e['initial_xy'] for e in episodes],device=self.device)
+            yaw=torch.tensor([e['initial_yaw'] for e in episodes],device=self.device)[ids]
+            pos=pos.clone();pos[:,:2]+=offsets[ids]
+            quat=torch.zeros(len(ids),4,device=self.device);quat[:,2]=torch.sin(yaw/2);quat[:,3]=torch.cos(yaw/2)
+            zero=torch.zeros_like(pos);s.reset_root_states(ids,pos,quat,zero,zero)
+        def compute_observations(self):
+            noisy=self.add_noise;self.add_noise=False
+            try:super().compute_observations()
+            finally:self.add_noise=noisy
+            if noisy and self.sensor_noise_tape is not None:
+                canonical=self.sensor_noise_tape[self._rss_observation_tick]
+                # Same SI sensor draws as the native BR/MULE observation order;
+                # map into HardPACT's command/gravity/gyro ordering before scale.
+                noise=torch.zeros_like(self.obs_buf)
+                noise[:,3:6]=canonical[:,3:6];noise[:,6:9]=canonical[:,:3]
+                noise[:,9:33]=canonical[:,9:33]
+                self.obs_buf=(self.obs_buf+noise*self.noise_scale_vec).clamp(-self.cfg.normalization.clip_observations,self.cfg.normalization.clip_observations)
+                self.obs_history_deque[-1]=self.obs_buf
+                self.obs_history=torch.cat(list(self.obs_history_deque),-1)
+        def check_termination(self):
+            super().check_termination()
+            # Exactly the requested duration; physical failure wins at the boundary.
+            self.time_out_buf=self.episode_length_buf>=self.max_episode_length
+            physical=self.fail_buf>self.cfg.env.fail_to_terminal_time_s/self.dt
+            self.reset_buf=physical|self.time_out_buf|self.non_failure_reset_buf
+            if self.telemetry is not None:self.telemetry.control(physical)
+        def reset_idx(self,ids):
+            super().reset_idx(ids)
+            if self.policy is not None:self.policy.reset(ids)
+
+    output=args.output/f"cohort-{cohort['cohort_id']:04d}";output.mkdir(parents=True,exist_ok=False)
+    metadata=dict(version='rss_sph_evaluation_v1',checkpoint=str(args.checkpoint),checkpoint_sha256=sha(args.checkpoint),
+        evaluation_settings=evaluation_settings(args),
+        manifest_sha256=sha(args.manifest),config_identity=config_identity,approach=args.approach,cohort=cohort,
+        code_commit=(os.environ['TRAINING_GIT_SHA'] if 'TRAINING_GIT_SHA' in os.environ else subprocess.check_output(['git','rev-parse','HEAD'],cwd=root,text=True).strip()),
+        code_dirty=(os.environ['TRAINING_GIT_STATUS'] if 'TRAINING_GIT_STATUS' in os.environ else subprocess.check_output(['git','status','--porcelain'],cwd=root,text=True)),
+        image_sha256=os.environ.get('RSS_IMAGE_SHA256'),
+        source_hashes={str(p.relative_to(root)):sha(p) for p in sorted(set(
+            list((root/'liquid_collection').glob('rss_*.py'))+
+            list((root/'rsl_rl/algorithms').glob('hard_pact_qp*.py'))+
+            [root/name for name in ('legged_gym/scripts/play_eval_liquid_sph.py',
+             'legged_gym/simulator/genesis_simulator_pact.py','legged_gym/simulator/genesis_simulator_pact_liquid.py',
+             'legged_gym/envs/go2/go2_hard_pact/go2_hard_pact.py','legged_gym/utils/terrain.py',
+             'rsl_rl/modules/actor_critic_hard_pact.py','rsl_rl/modules/hard_pact_control.py',
+             'rsl_rl/modules/hard_pact_physics.py','liquid_collection/physics.py',
+             'liquid_collection/payload.py','liquid_collection/presets.py')]))},
+        source_environment=saved_physical,effective_environment=class_to_dict(cfg),midpoints=midpoints,
+        scenario_episodes=episodes,
+        timing='native SPH impulses accumulated over each saved physics interval; endpoint base origin/axes',
+        reaction='collection particle momentum jump; nonrobot coupling excluded using signed native per-link audit',
+        unavailable=['independent torso pose estimate (network predicts velocity/height, not pose)',
+            'true instantaneous SPH force (only interval impulse/duration exists)'],
+        no_training=True,episode_reset='finished rows remain simulated but excluded; immutable episode IDs never reused')
+    atomic_json(output/'metadata.json',metadata)
+    set_seed(cohort['seed']);gs.init(backend=gs.gpu,seed=cohort['seed'],logging_level='warning')
+    started=time.perf_counter();env=None;capture=None
+    try:
+        with patch.object(simulator_module,'GenesisSimulator_PACT',GenesisRSSSPH),patch('legged_gym.utils.terrain.Terrain',MidpointTerrain):
+            env=EvaluationEnv(cfg,class_to_dict(cfg.sim),'cuda:0',True)
+        s=env.simulator
+        names=[link.name for link in s._robot.links]
+        s._feet_indices=[names.index(name) for name in s._feet_names]
+        s.pino_feet_indices=[names.index(name) for name in s.pino_foot_names]
+        if args.terrain=='flat':
+            s._height_samples=torch.zeros(3,3,device=env.device);s._edge_mask=torch.zeros(3,3,device=env.device,dtype=torch.bool)
+        else:
+            types=torch.tensor([FAMILIES.index(e['terrain_family']) for e in episodes],device=env.device)
+            s._terrain_types.copy_(types);s._terrain_levels.zero_();s._env_origins.copy_(s._terrain_origins[0,types])
+            metadata['terrain']=dict(difficulty=.5,slope=.2,step_height_m=.145,obstacle_height_m=.12,
+                rough_amplitude_m=.06,types=types.cpu().tolist(),origins=s._env_origins.cpu().tolist())
+        from legged_gym.dynamics.parallel_pino_workers import PinocchioAsync
+        s.async_pino_manager=PinocchioAsync(s.pino_model,env.num_envs,s.pino_foot_names,
+            list(range(6))+list(s.pino_2_model_joint_act_map),s._wb_dim,(12,1),min(2,env.num_envs),s.pino_base_idx)
+        policy=(HardPACTPolicy(env,training,checkpoint,features) if args.approach.startswith('rss_') else
+                PositionPolicy(args.approach,env,checkpoint,episodes,args.noise))
+        if args.approach in ('br','mule'):
+            schema=policy.config.input_schema if args.approach=='br' else policy.config.schema
+            if tuple(s._dof_names)!=tuple(schema.joint_order):
+                raise ValueError('Native policy joint ordering differs from named simulator mapping')
+        env.policy=policy
+        # Index by physical control timestamp, never reset count or number of
+        # observation calls. All methods use these same canonical sensor draws.
+        ticks=round(args.episode_length_s/env.dt)+1
+        env.sensor_noise_tape=torch.stack([torch.rand(ticks,45,device=env.device,
+            generator=torch.Generator(device=env.device).manual_seed(e['noise_seed']))*2-1 for e in episodes],1)
+        metadata['sensor_noise_tape_sha256']=__import__('hashlib').sha256(
+            env.sensor_noise_tape.cpu().numpy().tobytes()).hexdigest()
+        qp=None
+        if features.execution_qp:
+            from legged_gym.dynamics import create_go2_dynamics
+            from rsl_rl.algorithms.hard_pact_qp import HardPACTQPConfig,HardPACTDifferentiableQP
+            qc=replace(HardPACTQPConfig.from_dict(training['algorithm']['hard_pact_qp']),enabled=True,
+                qp_update_mode='every_substep',warmup_iterations=0,correction_ramp_enabled=False,
+                objective_curriculum_enabled=False,torso_stability_curriculum_enabled=False,
+                height_target=cfg.rewards.base_height_target,height_velocity_obs_scale=cfg.normalization.obs_scales.lin_vel)
+            def limits(value,width):
+                rows=value.reshape(-1,12,width);torch.testing.assert_close(rows,rows[:1].expand_as(rows));return rows[0]
+            # Batched Genesis returns (lower[B,J], upper[B,J]); the legacy
+            # stacked cache is [B,2,J], not [B,J,2]. Read the named API directly.
+            position=limits(torch.stack(s._robot.get_dofs_limit(s._dof_indices),dim=-1),2)
+            qp=HardPACTDifferentiableQP(qc,limits(s.torque_limits,1).flatten(),position[:,0],position[:,1],limits(s.dof_vel_limits,1).flatten())
+            dynamics=create_go2_dynamics('bard',str(root/training['algorithm'].get('bard_urdf_path','resources/robots/go2/urdf/go2.urdf')),
+                device=env.device,batch_capacity=args.num_envs,default_joint_position=s.default_dof_pos.reshape(-1,12)[0])
+            env.configure_hard_pact_substep_qp(policy.model,dynamics,qp)
+            env._cache_qp_replay_mechanics=False;env._qp_execution_alpha=1.;env.set_hard_pact_qp_enabled(True)
+            metadata['effective_qp']=asdict(qc)
+        with torch.no_grad():
+            # Model construction consumes different amounts of RNG by method;
+            # initial physical resampling must not depend on that consumption.
+            import random
+            random.seed(cohort['seed']);np.random.seed(cohort['seed']);torch.manual_seed(cohort['seed'])
+            env.reset_idx(torch.arange(env.num_envs,device=env.device))
+            s.post_physics_step()
+            # Initial observation has no completed interval. Populate the native
+            # zero/invalid disturbance frame, without an unrecorded physics step.
+            env._capture_bard_pre_state();env._capture_bard_post_state()
+            env._pending_disturbance_transition=env._end_disturbance_interval()
+            env.compute_observations()
+            if args.smoke_checks and env.num_envs>1:
+                owned=[s._robot.get_pos().clone(),s._robot.get_dofs_position(s._dof_indices).clone(),
+                       s._liquid.get_particles_pos().clone(),s._liquid.get_particles_vel().clone()]
+                env.reset_idx(torch.tensor([0],device=env.device))
+                for before,after in zip(owned,[s._robot.get_pos(),s._robot.get_dofs_position(s._dof_indices),
+                        s._liquid.get_particles_pos(),s._liquid.get_particles_vel()]):
+                    torch.testing.assert_close(before[1:],after[1:],rtol=0,atol=0)
+                metadata['partial_reset_check']='env 0 reset; untouched robot/particle positions and velocities bitwise unchanged'
+            for name,spec in midpoints.items():
+                actual=getattr(s._robot,'get_dofs_'+('frictionloss' if name=='friction' else name))(s._dof_indices)
+                lo,hi=spec['effective_bounds']
+                if getattr(cfg.domain_rand,'randomize_joint_'+name) and not bool(((actual>=lo-1e-6)&(actual<=hi+1e-6)).all()):
+                    raise AssertionError(f'Realized joint {name} outside requested bounds')
+                spec['readback']=actual.cpu().tolist()
+            capture=LiquidImpulseCapture(s)
+            metadata['particle_count']=s._liquid.n_particles
+            metadata['realized_robot_link_masses_kg']=s._robot.get_links_inertial_mass().cpu().tolist()
+            metadata['realized_tank_link_masses_kg']=[entity.get_links_inertial_mass().cpu().tolist()
+                for entity,_ in s.liquid_attachment_targets]
+            metadata['realized_base_com_offset_world_m']=(
+                s._robot.get_links_pos([s._base_link_index],ref='link_com')-
+                s._robot.get_links_pos([s._base_link_index],ref='link_origin')).cpu().tolist()
+            metadata['actual_mass_kg']=float(capture.mass.sum())
+            metadata['particle_rest_volume_l']=float((capture.mass/capture.rho).sum()*1000)
+            metadata['particle_density_range_kg_m3']=[float(capture.rho.min()),float(capture.rho.max())]
+            metadata['initialization_seconds']=time.perf_counter()-started
+            metadata['versions']=dict(torch=torch.__version__,genesis=getattr(gs,'__version__','unknown'))
+            import inspect
+            metadata['native_solver_source_sha256']={type(obj).__name__:sha(inspect.getfile(type(obj)))
+                for obj in (capture.coupler,capture.rigid,capture.sph)}
+            metadata['native_impulse_interop']='Genesis ti_to_torch zero-copy views + owned before buffers' if capture.views is not None else 'Genesis ti_to_torch owned-copy fallback'
+            atomic_json(output/'metadata.json',metadata)
+            telemetry=CohortTelemetry(env,policy,qp,capture,output,args,episodes)
+            env.telemetry=telemetry
+            command_tape=torch.tensor([[[e['commands'][min(int(step*env.dt)//2,len(e['commands'])-1)][k]
+                for k in ('vx','vy','heading')] for e in episodes] for step in range(round(args.episode_length_s/env.dt))],device=env.device)
+            frozen={name:value.detach().clone() for name,value in policy.model.named_parameters()}
+            torch.cuda.synchronize();torch.cuda.reset_peak_memory_stats();started=time.perf_counter()
+            for step in range(round(args.episode_length_s/env.dt)):
+                telemetry.start_control(step)
+                # Heading targets are exogenous; yaw-rate command depends on actual heading.
+                targets=command_tape[step]
+                q=s.hard_pact_base_quat_xyzw();yaw=torch.atan2(2*(q[:,3]*q[:,2]+q[:,0]*q[:,1]),1-2*(q[:,1]**2+q[:,2]**2))
+                env.commands[:,:2]=targets[:,:2]
+                env.commands[:,2]=(.5*torch.remainder(targets[:,2]-yaw+torch.pi,2*torch.pi)-.5*torch.pi).clamp(-1.,1.)
+                # Refresh command channels only; do not advance observation history twice.
+                env.obs_buf[:,:3]=env.commands[:,:3]*env.commands_scale
+                env.obs_history[:,-env.num_obs:-env.num_obs+3]=env.obs_buf[:,:3]
+                begin,end=torch.cuda.Event(enable_timing=True),torch.cuda.Event(enable_timing=True)
+                begin.record();telemetry.action=policy.act(step);end.record()
+                telemetry.inference_events.append((begin,end))
+                env._rss_observation_tick=step+1
+                env.step(telemetry.action);telemetry.end_control()
+                if (step+1)%50==0:print(f'PROGRESS cohort={cohort["cohort_id"]} {step+1}/{round(args.episode_length_s/env.dt)}',flush=True)
+            torch.cuda.synchronize();metadata['collection_seconds']=time.perf_counter()-started
+            metadata['peak_torch_allocated_bytes']=torch.cuda.max_memory_allocated()
+            metadata['peak_torch_reserved_bytes']=torch.cuda.max_memory_reserved()
+            metadata['memory_scope']='Torch allocator only; excludes Genesis/native allocations; not total device VRAM'
+            if qp is not None and len(telemetry.qp_events)!=round(args.episode_length_s/env.dt)*cfg.control.decimation:
+                raise AssertionError('Expected one rollout QP batch per physics step')
+            for name,value in policy.model.named_parameters():
+                torch.testing.assert_close(value,frozen[name],rtol=0,atol=0)
+                if value.grad is not None:raise AssertionError('Frozen evaluation acquired gradients')
+            metadata['frozen_parameter_check']='unchanged, no gradients'
+            telemetry.finish(metadata)
+            print(f'COMPLETE cohort={cohort["cohort_id"]} output={output}',flush=True)
+    finally:
+        if capture is not None:capture.close()
+        if env is not None and hasattr(env.simulator,'async_pino_manager'):
+            env.simulator.async_pino_manager.shutdown()
+        gs.destroy()
