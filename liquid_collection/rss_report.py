@@ -28,12 +28,14 @@ def summarize(output, inputs=None):
             if not set(complete['episode_ids'])<=set(recoverable_episodes(cohort,metadata['effective_environment']['control']['decimation'])):
                 raise ValueError('Missing terminal physics/control data')
             dt=metadata['effective_environment']['sim']['dt']*metadata['effective_environment']['control']['decimation']
-            for block in chunks(cohort/'control',partial):
-                for slot,eid in enumerate(block['episode_id'][0]):
+            for original_block in chunks(cohort/'control',partial):
+                for eid in np.unique(original_block['episode_id']):
                     if eid<0 or int(eid) not in complete['episode_ids']:continue
+                    selection=original_block['episode_id']==eid
+                    block={k:v[selection][:,None] for k,v in original_block.items()};slot=0
                     s=stats.setdefault(int(eid),dict(samples=0,failed=0,timeout=0,tracking_square=np.zeros(3),
                         tracking_count=np.zeros(3,dtype=np.int64),roll_square=0.,pitch_square=0.,roll_count=0,pitch_count=0,
-                        violation_count=0,contact=0,roll=0,pitch=0,height=0,nonfailure_resets=0,invalid=0,boundary=0,assigned_samples=0))
+                        violation_count=0,contact=0,robot_contact=0,tank_contact=0,roll=0,pitch=0,low_height=0,high_height=0,nonfailure_resets=0,invalid=0,boundary=0,assigned_samples=0))
                     valid=block['valid_episode'][:,slot]
                     v=block['velocity_body_m_s'][:,slot];w=block['omega_body_rad_s'][:,slot]
                     measured=np.column_stack((v[:,:2],w[:,2]));error=measured-block['command'][:,slot]
@@ -51,7 +53,7 @@ def summarize(output, inputs=None):
                     terminal=block['failure'][:,slot]&valid
                     s['failed']+=int(terminal.sum());s['timeout']+=int((block['timeout'][:,slot]&valid).sum())
                     if 'nonfailure_reset' in block:s['nonfailure_resets']+=int((block['nonfailure_reset'][:,slot]&valid).sum())
-                    for name,key in [('contact','failure_contact'),('roll','failure_roll'),('pitch','failure_pitch'),('height','failure_low_height')]:
+                    for name,key in [('contact','failure_contact'),('robot_contact','failure_robot_contact'),('tank_contact','failure_tank_contact'),('roll','failure_roll'),('pitch','failure_pitch'),('low_height','failure_low_height'),('high_height','failure_high_height')]:
                         s[name]+=int((terminal & block[key][:,slot]).sum())
                     s['violation_count']+=int(block['torque_violation'][:,slot][valid].sum())
             for eid,s in stats.items():
@@ -69,7 +71,8 @@ def summarize(output, inputs=None):
                     roll_rms=float(np.sqrt(s['roll_square']/s['roll_count'])) if s['roll_count'] else None,
                     pitch_rms=float(np.sqrt(s['pitch_square']/s['pitch_count'])) if s['pitch_count'] else None,
                     torque_violation_coordinates=s['violation_count'],contact_failures=s['contact'],roll_failures=s['roll'],
-                    pitch_failures=s['pitch'],height_failures=s['height'],source=str(cohort)))
+                    pitch_failures=s['pitch'],low_height_failures=s['low_height'],high_height_failures=s['high_height'],
+                    robot_contact_failures=s['robot_contact'],tank_contact_failures=s['tank_contact'],source=str(cohort)))
             if set(stats)!=set(complete['episode_ids']):raise ValueError('Episode accounting mismatch')
     if len(provenance)>1:raise ValueError('Cannot merge differing policy/scenario provenance')
     output.mkdir(parents=True,exist_ok=True)

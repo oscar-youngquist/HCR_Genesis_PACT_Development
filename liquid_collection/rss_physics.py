@@ -1,5 +1,6 @@
 """Evaluation bridge and receiving-link native impulse audit; no policy inputs."""
 import torch
+import time
 import genesis as gs
 from genesis.utils.misc import ti_to_torch
 from legged_gym.simulator.genesis_simulator_pact import GenesisSimulator_PACT
@@ -14,6 +15,19 @@ class GenesisRSSSPH(LiquidSceneMixin, GenesisSimulator_PACT):
 
     def _get_pinn_wb_dynamics(self):
         raise RuntimeError('Unused training dynamics requested in RSS evaluation')
+
+    def _create_sim(self):
+        self.rss_startup_times={}
+        start=time.perf_counter();super()._create_sim()
+        self.rss_startup_times['terrain_scene_creation_s']=time.perf_counter()-start
+
+    def _add_payload(self):
+        start=time.perf_counter();super()._add_payload()
+        self.rss_startup_times['liquid_tank_asset_creation_s']=time.perf_counter()-start
+
+    def _create_envs(self):
+        start=time.perf_counter();super()._create_envs()
+        self.rss_startup_times['assets_build_and_rest_validation_s']=time.perf_counter()-start
 
     def init_ground_contacts(self):
         from .rss_contacts import NativeGroundContacts
@@ -35,9 +49,9 @@ class GenesisRSSSPH(LiquidSceneMixin, GenesisSimulator_PACT):
         values=self.ground_contacts.total if mode=='total' else self.ground_contacts.normal
         return values[:,[self._robot.link_start+i for i in self._feet_indices]]
 
-    def post_physics_step(self):
+    def post_physics_step(self,advance=True):
         from legged_gym.utils.math_utils import get_euler_xyz,quat_rotate_inverse
-        self.common_step_counter+=1
+        if advance:self.common_step_counter+=1
         self._base_pos.copy_(self._robot.get_pos());self._check_base_pos_out_of_bound()
         self._base_quat_gs.copy_(self._robot.get_quat());self._base_quat.copy_(self.hard_pact_base_quat_xyzw())
         self._base_euler.copy_(get_euler_xyz(self._base_quat))
@@ -71,6 +85,11 @@ class GenesisRSSSPH(LiquidSceneMixin, GenesisSimulator_PACT):
                 super().reset_idx(ids.new_tensor([slot]))
         else:super().reset_idx(ids)
         if hasattr(self,'ground_contacts'):self.ground_contacts.reset(ids)
+        if ids.numel():
+            self._robot.control_dofs_force(torch.zeros(len(ids),12,device=self._device),self._dof_indices,envs_idx=ids)
+            for name in ('_torques','_hard_pact_executed_torque'):
+                value=getattr(self,name,None)
+                if torch.is_tensor(value):value[ids]=0
 
     def _check_base_pos_out_of_bound(self):
         # A robot-only teleport would manufacture liquid motion. Report geometry

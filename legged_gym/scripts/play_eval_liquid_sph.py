@@ -3,6 +3,8 @@
 No training runner or optimizer is constructed. Cohorts run in isolated,
 sequential processes so native scene lifetime and payload geometry are explicit.
 """
+import time
+PROCESS_ENTRY=time.perf_counter()
 import argparse
 import json
 import os
@@ -24,7 +26,10 @@ def parser():
     p.add_argument('--config', type=Path)
     p.add_argument('--device', '--gpu', default='cuda:1')
     p.add_argument('--num-envs', '--num_envs', type=int, default=5)
-    p.add_argument('--num-eps', '--num_eps', type=int, help='Validation only: must equal bins * payloads/bin * repetitions * families')
+    p.add_argument('--num-eps', '--num_eps', type=int, help='Validation only: must equal manifest total (fixed default 200)')
+    p.add_argument('--campaign',choices=('fixed','binned'))
+    p.add_argument('--volumes-l',type=float,nargs='+')
+    p.add_argument('--material-profiles',type=Path,help='JSON name -> {rho,mu,gamma}, all within training bounds')
     p.add_argument('--episode-length-s', '--episode_length_s', type=float)
     p.add_argument('--seed', type=int)
     p.add_argument('--volume-bins', type=int)
@@ -68,8 +73,9 @@ def parser():
 
 
 def main():
-    from liquid_collection.rss_scenarios import create_manifest, validate_manifest, selected_cohorts, atomic_json, sha, evaluation_settings, randomization_overrides, cohort_batches, cohort_name, source_contract, FAMILIES
+    from liquid_collection.rss_scenarios import create_manifest, validate_manifest, selected_cohorts, atomic_json, sha, evaluation_settings, randomization_overrides, cohort_name, source_contract, FAMILIES,write_noise_tape,verify_noise_tape,require_source_contract
     args = parser().parse_args()
+    args.process_entry=PROCESS_ENTRY
     if args.checkpoint_map:
         mapping=json.loads(args.checkpoint_map.read_text())
         if args.approach=='all':
@@ -106,10 +112,13 @@ def main():
     # None distinguishes an omitted option from an explicit conflicting override.
     design={} if existing is None else existing['design']
     command={} if existing is None else existing['commands']
-    options={'seed':(1,None if existing is None else existing['seed']),
+    selected_campaign=design.get('campaign',args.campaign or 'fixed')
+    options={'campaign':('fixed',design.get('campaign')),
+        'volumes_l':([4.,6.,8.,10.],design.get('volumes_l')),
+        'seed':(1,None if existing is None else existing['seed']),
         'episode_length_s':(10.,None if existing is None else existing['episode_length_s']),
         'volume_bins':(4,design.get('bins')), 'payloads_per_bin':(1,design.get('payloads_per_bin')),
-        'episode_repetitions':(1,design.get('repetitions')),'volume_range':([2.,10.],design.get('volume_range')),
+        'episode_repetitions':(5 if selected_campaign=='fixed' else 1,design.get('repetitions')),'volume_range':([2.,10.],design.get('volume_range')),
         'terrain_families':(list(FAMILIES),design.get('families')),'terrain_difficulty':(.5,design.get('difficulty')),
         'command_interval_s':(2.,command.get('cadence_s')),'initial_xy_range':([-.25,.25],design.get('initial_xy_range')),
         'initial_yaw_range':([-.2,.2],design.get('initial_yaw_range')),
@@ -120,7 +129,11 @@ def main():
         value=getattr(args,name)
         if existing is not None and value is not None and value!=saved_value:
             raise ValueError(f'Explicit {name} conflicts with immutable manifest')
-        setattr(args,name,saved_value if existing is not None else default if value is None else value)
+        setattr(args,name,saved_value if existing is not None and saved_value is not None else default if value is None else value)
+    if args.campaign=='fixed' and any(x in sys.argv for x in ('--volume-bins','--volume-range','--payloads-per-bin')):
+        raise ValueError('Fixed campaign uses --volumes-l/--material-profiles; bin overrides require --campaign binned')
+    if args.campaign=='binned' and any(x in sys.argv for x in ('--volumes-l','--material-profiles')):
+        raise ValueError('Material profiles/exact volumes require --campaign fixed')
     import math
     if min(args.num_envs,args.volume_bins,args.payloads_per_bin,args.episode_repetitions,args.block_steps,args.buffer_mb)<1 or not math.isfinite(args.episode_length_s) or args.episode_length_s<=0:
         raise ValueError('Positive finite counts, duration and recording limits required')
@@ -131,6 +144,9 @@ def main():
     for bounds in (args.vx_range,args.vy_range,args.heading_range):
         if not all(math.isfinite(v) for v in bounds) or bounds[0]>bounds[1]:raise ValueError('Invalid command range')
     bounds=json.loads(args.payload_bounds.read_text()) if args.payload_bounds else None
+    profiles=json.loads(args.material_profiles.read_text()) if args.material_profiles else None
+    if existing is not None and profiles is not None and profiles!=design.get('material_profiles'):
+        raise ValueError('Material profiles conflict with immutable manifest')
     if existing is not None and bounds is not None and any(existing['design']['payload_bounds'].get(k)!=v for k,v in bounds.items()):
         raise ValueError('Payload bounds conflict with manifest')
     manifest = existing or create_manifest(
@@ -138,12 +154,14 @@ def main():
         (args.vx_range,args.vy_range,args.heading_range),payloads_per_bin=args.payloads_per_bin,
         repetitions=args.episode_repetitions,volume_range=args.volume_range,families=args.terrain_families,
         difficulty=args.terrain_difficulty,payload_bounds=bounds,command_interval_s=args.command_interval_s,
-        initial_xy_range=args.initial_xy_range,initial_yaw_range=args.initial_yaw_range)
+        initial_xy_range=args.initial_xy_range,initial_yaw_range=args.initial_yaw_range,
+        campaign=args.campaign,volumes_l=args.volumes_l,material_profiles=profiles)
     if not args.manifest.exists():
         reference=args.config or args.checkpoint.parent/'hard_pact_resolved_config.json'
         if not reference.exists():
             raise ValueError('Create the common manifest using an RSS checkpoint/config first, then reuse it for BR/MULE')
         source=json.loads(reference.read_text())['environment']['resolved']
+        manifest['control_dt_s']=source.get('sim',{}).get('dt',.005)*source.get('control',{}).get('decimation',4)
         manifest['terrain_mode']=args.terrain
         manifest['outcomes']=dict(source['termination'],grace_s=source['env']['fail_to_terminal_time_s'],
             contact_threshold_n=10.,contact_enabled=True,boundary_policy='censor',
@@ -152,7 +170,7 @@ def main():
             values=json.loads(args.termination_config.read_text())
             if set(values)-set(manifest['outcomes']):raise ValueError('Unknown common termination setting')
             manifest['outcomes'].update(values)
-        manifest['physical_reference']=dict(terrain=source['terrain'],noise=source['noise'],
+        manifest['physical_reference']=dict(terrain=source['terrain'],noise=source['noise'],initial_state=source.get('init_state',{}),
             joint_ranges={name:source['domain_rand'].get('joint_'+name+'_range_end',source['domain_rand'].get('joint_'+name+'_range'))
                           for name in ('friction','damping','stiffness','armature')},config_sha256=sha(reference))
     validate_manifest(manifest)
@@ -162,12 +180,15 @@ def main():
             raise ValueError('Common termination override conflicts with manifest')
     from liquid_collection.rss_outcomes import validate_outcomes
     validate_outcomes(manifest['outcomes'])
-    cohorts = [b for c in selected_cohorts(manifest,args.shard_index,args.shards) for b in cohort_batches(c,args.num_envs)]
+    cohorts = selected_cohorts(manifest,args.shard_index,args.shards)
     print(json.dumps(dict(checkpoint=str(args.checkpoint),checkpoint_sha256=sha(args.checkpoint),approach=args.approach,
         cohorts=[c['cohort_id'] for c in cohorts],assigned_episodes=sum(len(c['episodes']) for c in cohorts),
         num_envs=args.num_envs,episode_length_s=args.episode_length_s,device=args.device),indent=2),flush=True)
     if args.dry_run:return
-    if not args.manifest.exists():atomic_json(args.manifest,manifest)
+    if not args.manifest.exists():
+        write_noise_tape(manifest,args.manifest)
+        atomic_json(args.manifest,manifest)
+    verify_noise_tape(manifest,args.manifest)
     if args.manifest_only:return
     if args.worker_cohort is not None:
         index=int(args.device.removeprefix('cuda:'));visible=os.environ.get('CUDA_VISIBLE_DEVICES')
@@ -178,7 +199,7 @@ def main():
             from legged_gym.scripts.train_hard_pact import prepare_solver_runtime
             prepare_solver_runtime(['--qp_solver','cupiqp'])
         from liquid_collection.rss_runtime import run_cohort
-        run_cohort(args,manifest,cohort_batches(manifest['cohorts'][args.worker_cohort],args.num_envs)[args.worker_batch]);return
+        run_cohort(args,manifest,manifest['cohorts'][args.worker_cohort]);return
     args.output.mkdir(parents=True,exist_ok=args.resume)
     plan=args.output/'worker_plan.json'
     worker_plan=dict(num_envs=args.num_envs,shard=args.shard_index,shards=args.shards,
@@ -187,6 +208,7 @@ def main():
         raise ValueError('Resume worker capacity/sharding differs; use a distinct output directory')
     if not plan.exists():atomic_json(plan,worker_plan)
     def validate_resume(saved):
+        require_source_contract(saved.get('source_contract'))
         if (saved['checkpoint_sha256']!=sha(args.checkpoint) or saved['manifest_sha256']!=sha(args.manifest)
                 or saved.get('evaluation_settings')!=evaluation_settings(args)
                 or saved.get('source_contract')!=source_contract()):
@@ -227,8 +249,7 @@ def main():
             output.rename(output.with_name(output.name+f'.interrupted-{suffix}'))
         if recovered==set(cohort['episodes']):
             print(f'SKIP durable episodes in interrupted cohort {cohort["cohort_id"]}',flush=True);continue
-        command=[sys.executable,str(Path(__file__).resolve()),*sys.argv[1:],'--worker-cohort',str(cohort['cohort_id']),
-                 '--worker-batch',str(cohort['batch_id'])]
+        command=[sys.executable,str(Path(__file__).resolve()),*sys.argv[1:],'--worker-cohort',str(cohort['cohort_id'])]
         if recovered:command+=['--skip-episode-ids',*[str(i) for i in sorted(recovered)]]
         print('RUN '+ ' '.join(command),flush=True)
         subprocess.run(command,cwd=ROOT,check=True)

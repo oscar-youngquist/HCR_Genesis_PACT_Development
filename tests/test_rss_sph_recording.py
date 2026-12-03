@@ -79,9 +79,9 @@ def test_binary_writer_owned_partial_blocks(tmp_path):
 
 
 def test_balanced_manifest_sharding():
-    m = create_manifest(num_eps=20, num_envs=5, seconds=.1)
+    m = create_manifest(num_eps=20, num_envs=5, seconds=.1,campaign='binned')
     validate_manifest(m)
-    assert m == create_manifest(num_eps=20, num_envs=1, seconds=.1)
+    assert m == create_manifest(num_eps=20, num_envs=1, seconds=.1,campaign='binned')
     counts = [sum(len(c['episodes']) for c in m['cohorts'] if c['volume_bin'] == b) for b in range(4)]
     assert counts == [5, 5, 5, 5]
     shards = [selected_cohorts(m, i, 2) for i in range(2)]
@@ -89,7 +89,7 @@ def test_balanced_manifest_sharding():
 
 def test_manifest_payload_count_and_repetitions_independent_of_capacity():
     from liquid_collection.rss_scenarios import cohort_batches,FAMILIES
-    a=create_manifest(payloads_per_bin=2);b=create_manifest(repetitions=2)
+    a=create_manifest(payloads_per_bin=2,campaign='binned');b=create_manifest(repetitions=2,campaign='binned')
     assert a['num_eps']==b['num_eps']==40
     assert a['distinct_payload_samples']==8 and b['distinct_payload_samples']==4
     for c in b['cohorts']:

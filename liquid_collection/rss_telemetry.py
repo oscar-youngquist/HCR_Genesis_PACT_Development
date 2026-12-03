@@ -27,6 +27,7 @@ class CohortTelemetry:
         original=self.s._scene.step
         def physics_step(*a,**kw):
             before=self.state();executed=self.s.hard_pact_executed_torque().clone()
+            self.solve_quat=before['quaternion_wxyz'][:,[1,2,3,0]].clone()
             before_feet=self.s._robot.get_links_pos()[:,self.s._feet_indices].clone()
             nominal=getattr(self.e,'_hard_pact_bounded_nominal_torque',executed).clone()
             from rsl_rl.modules.hard_pact_control import requested_torque_components
@@ -102,8 +103,10 @@ class CohortTelemetry:
     def identities(self):
         return dict(episode_id=self.episode_ids,assigned=self.episode_ids>=0,valid_episode=self.active.clone(),
             control_id=torch.full((self.n,),self.step,device=self.device,dtype=torch.long),
+            episode_control_id=self.episode_ticks.clone(),
             substep_id=torch.full((self.n,),self.substep,device=self.device,dtype=torch.long),
-            timestamp_s=torch.full((self.n,),self.step*self.e.dt+self.substep*self.e.cfg.sim.dt,device=self.device,dtype=torch.float64))
+            timestamp_s=torch.full((self.n,),self.step*self.e.dt+self.substep*self.e.cfg.sim.dt,device=self.device,dtype=torch.float64),
+            episode_timestamp_s=self.episode_ticks.to(torch.float64)*self.e.dt+self.substep*self.e.cfg.sim.dt)
 
     def state(self):
         s=self.s;q,v=s.hard_pact_joint_state()
@@ -150,8 +153,13 @@ class CohortTelemetry:
             row['decoder_previous_executed_torque_Nm']=predictions['torque'].clone()
             row['prediction_age_s'].fill_(self.substep*self.e.cfg.sim.dt)
             row['prediction_valid'].fill_(True)
-            row['grf_prediction_world_N']=self.e._yaw_local_to_world(predictions['grf'],self.s.hard_pact_base_quat_xyzw())
+            row['grf_prediction_world_N']=self.e._yaw_local_to_world(predictions['grf'],self.solve_quat)
             row['wrench_prediction_yaw_N_Nm']=predictions['wrench'].clone()
+        row['prediction_control_quaternion_xyzw']=self.label_quat.clone()
+        row['prediction_solve_quaternion_xyzw']=self.solve_quat.clone()
+        row['prediction_control_timestamp_s']=torch.full((self.n,),self.step*self.e.dt,device=self.device,dtype=torch.float64)
+        row['prediction_solve_timestamp_s']=row['timestamp_s'].clone()
+        row['grf_prediction_at_control_world_N']=self.e._yaw_local_to_world(row['raw_grf_prediction_yaw_N'],self.label_quat)
         row['qp_reference_grf_world_N']=nan(4,3)
         if r is None:return
         rows=d['environment_ids'];accepted=r.differentiated_mask|r.recovery_mask
@@ -196,6 +204,7 @@ class CohortTelemetry:
 
     def start_control(self,step):
         self.step=step;self.substep=0;self.done.zero_();self.invalid.zero_()
+        self.episode_ticks=self.e.episode_length_buf.clone()
         # Match Go2HardPACT.step: interval labels use the PRE-control yaw,
         # while per-substep prediction diagnostics retain their own live frame.
         self.label_quat=self.s.base_quat.clone()
@@ -213,15 +222,19 @@ class CohortTelemetry:
             'height_estimator_label_m':terrain_relative_torso_height(s.base_pos,s.measured_heights,
                 getattr(e,'_explicit_height_weights',None)),
             'rpy_rad':s._base_euler.clone(),'velocity_body_m_s':s.base_lin_vel.clone(),
-            'omega_body_rad_s':s.base_ang_vel.clone(),'command':e.commands[:,:3].clone(),
+            'omega_body_rad_s':s.base_ang_vel.clone(),'command':self.command.clone(),
+            'heading_target_rad':self.heading_target.clone(),
             'raw_action':self.action,'actor_observation':self.policy.observation,
             'link_contact_force_world_N':s.link_contact_forces.clone(),
             'measured_contact':e.grf_processor.contacts.clone(),
-            'failure_contact':(s.link_contact_forces[:,s.termination_contact_indices].norm(dim=-1)>10.).any(-1),
-            'failure_roll':s._base_euler[:,0].abs()>e.cfg.termination.roll_threshold,
-            'failure_pitch':s._base_euler[:,1].abs()>e.cfg.termination.pitch_threshold,
-            'failure_low_height':(s.base_pos[:,2:3]-s.measured_heights).mean(-1)<e.cfg.termination.height_min,
-            'failure_high_height':(s.base_pos[:,2:3]-s.measured_heights).mean(-1)>e.cfg.termination.height_max,
+            'failure_contact':e.rss_reasons['contact'].clone(),
+            'failure_robot_contact':e.rss_reasons['robot_contact'].clone(),
+            'failure_tank_contact':e.rss_reasons['tank_contact'].clone(),
+            'failure_roll':e.rss_reasons['roll'].clone(),
+            'failure_pitch':e.rss_reasons['pitch'].clone(),
+            'failure_low_height':e.rss_reasons['height_min'].clone(),
+            'failure_high_height':e.rss_reasons['height_max'].clone(),
+            'consecutive_violation_steps':e.fail_buf.clone(),
             'joint_position_violation':((s.dof_pos<self.position_lower)|(s.dof_pos>self.position_upper)).clone(),
             'joint_speed_violation':(s.dof_vel.abs()>s.dof_vel_limits).clone(),
             'torque_violation':(s.hard_pact_executed_torque().abs()>s.torque_limits+1e-5).clone()}
@@ -257,6 +270,15 @@ class CohortTelemetry:
     def end_control(self):
         self.active &= ~self.done
 
+    def reset_slots(self,ids):
+        # Discard only selected episode-local baselines, never pending recorded rows.
+        current=self.liquid.state()
+        for key,value in self.last_liquid.items():
+            if torch.is_tensor(value) and value.shape[:1]==(self.n,):value[ids]=current[key][ids]
+        self.invalid[ids]=False
+        self.done[ids]=False
+        self.data=self.result=self.build=None
+
     def finish(self,metadata):
         self.physics.finish();self.controls.finish()
         torch.cuda.synchronize()
@@ -288,4 +310,4 @@ class CohortTelemetry:
         atomic_json(self.output/'complete.json',dict(status='complete',checkpoint_sha256=metadata['checkpoint_sha256'],
             manifest_sha256=metadata['manifest_sha256'],evaluation_settings=metadata['evaluation_settings'],
             source_contract=metadata['source_contract'],
-            episode_ids=self.episode_ids[self.episode_ids>=0].cpu().tolist()))
+            episode_ids=metadata['completed_episode_ids']))

@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from .rss_scenarios import atomic_json, sha
-SCHEMA_VERSION='rss_tensor_chunks_v2'
+SCHEMA_VERSION='rss_tensor_chunks_v3'
 
 class TensorChunkWriter:
     def __init__(self,path,block=64,slots=3,max_bytes=128*1024**2):

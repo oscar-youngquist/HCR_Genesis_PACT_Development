@@ -20,6 +20,17 @@ def classify(physical, timeout, boundary, invalid, boundary_policy='censor'):
 def finite_rows(*values):
     return torch.stack([torch.isfinite(v).reshape(len(v),-1).all(-1) for v in values]).all(0)
 
+def termination_reasons(rpy,height,robot_forces,tank_forces,c):
+    """One enabled-trigger definition for termination, telemetry and reporting."""
+    robot=(robot_forces.norm(dim=-1)>c['contact_threshold_n']).any(-1) & c['contact_enabled']
+    tank=(tank_forces.norm(dim=-1)>c['contact_threshold_n']).any(-1) & c['contact_enabled']
+    terms=c['termination_terms']
+    return dict(robot_contact=robot,tank_contact=tank,contact=robot|tank,
+        roll=(rpy[:,0].abs()>c['roll_threshold']) & ('roll' in terms),
+        pitch=(rpy[:,1].abs()>c['pitch_threshold']) & ('pitch' in terms),
+        height_min=(height<c['height_min']) & ('height_min' in terms),
+        height_max=(height>c['height_max']) & ('height_max' in terms))
+
 def active_liquid_aggregates(x,v,mass,active,origin,quat,velocity,omega,lower,upper):
     from .physics import aggregates,rotate
     mask=active.bool()

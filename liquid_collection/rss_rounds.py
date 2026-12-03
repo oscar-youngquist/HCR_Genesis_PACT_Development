@@ -1,0 +1,24 @@
+"""Episode ownership only; a fixed payload scene survives slot reassignment."""
+from collections import deque
+
+class EpisodeQueue:
+    def __init__(self,episodes,capacity,skip=()):
+        if capacity<1:raise ValueError('Positive capacity required')
+        self.pending=deque(e for e in episodes if e['episode_id'] not in skip)
+        self.slots=[None]*capacity;self.completed=[]
+        self.assign(range(capacity))
+    def assign(self,slots):
+        changed=[]
+        for slot in slots:
+            if self.slots[slot] is not None:raise ValueError('Cannot overwrite active episode')
+            if self.pending:
+                self.slots[slot]=self.pending.popleft();changed.append(slot)
+        return changed
+    def finish(self,slots):
+        for slot in slots:
+            episode=self.slots[slot]
+            if episode is None:raise ValueError('Unassigned/duplicate terminal')
+            self.completed.append(episode['episode_id']);self.slots[slot]=None
+        return self.assign(slots)
+    @property
+    def active(self):return any(e is not None for e in self.slots)

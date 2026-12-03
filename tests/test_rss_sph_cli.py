@@ -20,9 +20,9 @@ def test_cli_manifest_capacity_and_conflicting_overrides(tmp_path):
                                         env=dict(os.environ,MKL_THREADING_LAYER='GNU'))
     result=call('--manifest-only');assert result.returncode==0,result.stderr
     saved=manifest.read_bytes();m=json.loads(saved)
-    assert m['num_eps']==20 and m['distinct_payload_samples']==4 and not output.exists()
+    assert m['num_eps']==200 and m['distinct_payload_samples']==8 and not output.exists()
     result=call('--dry-run','--num-envs','2');assert result.returncode==0,result.stderr
     assert manifest.read_bytes()==saved
-    for args in (('--seed','2'),('--terrain','flat'),('--volume-range','2','8'),('--num-eps','40')):
+    for args in (('--seed','2'),('--terrain','flat'),('--volumes-l','2','8'),('--num-eps','40')):
         result=call('--dry-run',*args);assert result.returncode!=0
         assert 'conflict' in result.stderr.lower()

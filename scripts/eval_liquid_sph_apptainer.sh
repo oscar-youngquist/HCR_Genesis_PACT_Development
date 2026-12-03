@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Live REPO bind, externally accessible RUN_DIR; scheduler visibility untouched.
+# Copy shared scenario JSON and .noise.npz into RUN_DIR. Python owns the
+# fixed 200-episode campaign and sharding by whole payload configuration.
 set -euo pipefail
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 dry=()

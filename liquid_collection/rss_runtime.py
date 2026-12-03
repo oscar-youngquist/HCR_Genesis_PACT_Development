@@ -15,6 +15,7 @@ from .rss_scenarios import FAMILIES, atomic_json, sha, evaluation_settings, rand
 
 
 def run_cohort(args, manifest, cohort):
+    startup={}
     from legged_gym.utils.helpers import class_to_dict, set_seed
     from legged_gym.utils import task_registry
     import legged_gym.envs
@@ -29,7 +30,10 @@ def run_cohort(args, manifest, cohort):
     from .rss_telemetry import CohortTelemetry
 
     root=Path(__file__).resolve().parents[1]
+    startup['imports_and_cli_s']=time.perf_counter()-args.process_entry
+    load_start=time.perf_counter()
     checkpoint=torch.load(args.checkpoint,map_location='cpu',weights_only=False)
+    startup['checkpoint_load_s']=time.perf_counter()-load_start
     cfg=copy.deepcopy(task_registry.env_cfgs['go2_hard_pact_rss_full_isaaclab'])
     if args.approach.startswith('rss_'):
         config_path=args.config or args.checkpoint.parent/'hard_pact_resolved_config.json'
@@ -52,6 +56,7 @@ def run_cohort(args, manifest, cohort):
     reference=manifest.get('physical_reference')
     if reference:
         apply_config(cfg.terrain,reference['terrain']);apply_config(cfg.noise,reference['noise'])
+        apply_config(cfg.init_state,reference.get('initial_state',{}))
         for name,bounds in reference['joint_ranges'].items():setattr(cfg.domain_rand,'joint_'+name+'_range_end',bounds)
     midpoints=configure(cfg,SimpleNamespace(num_envs=args.num_envs,seed=cohort['seed'],noise=args.noise,
         fixed_cmd=(0.,0.,0.),terrain='flat' if args.terrain=='flat' else 'saved',video=False))
@@ -111,13 +116,16 @@ def run_cohort(args, manifest, cohort):
         raise ValueError('Manifest native step does not match saved control timing; no fidelity change allowed')
     # Freeze all evaluation progression, without writing any production config.
     cfg.domain_rand.use_domain_rand_curriculum=False
-    episodes=[copy.deepcopy(manifest['episodes'][i]) for i in cohort['episodes']]
-    for e in episodes:
-        if e['episode_id'] in args.skip_episode_ids:e['episode_id']=-1
-    while len(episodes)<args.num_envs:
-        e=copy.deepcopy(episodes[-1]);e['episode_id']=-1;e['noise_seed']+=len(episodes)+1;episodes.append(e)
+    from .rss_rounds import EpisodeQueue
+    all_episodes=[copy.deepcopy(manifest['episodes'][i]) for i in cohort['episodes']]
+    queue=EpisodeQueue(all_episodes,args.num_envs,args.skip_episode_ids)
+    episodes=[e if e is not None else dict(all_episodes[0],episode_id=-1) for e in queue.slots]
 
     class MidpointTerrain(Terrain):
+        def __init__(self,*a,**kw):
+            state=np.random.get_state();np.random.seed(cohort['seed'])
+            try:super().__init__(*a,**kw)
+            finally:np.random.set_state(state)
         def curiculum(self):
             for col in range(len(FAMILIES)):
                 lo=0. if col==0 else self.proportions[col-1];hi=self.proportions[col]
@@ -129,6 +137,8 @@ def run_cohort(args, manifest, cohort):
         sensor_noise_tape=None
         _rss_observation_tick=0
         policy=None
+        defer_resets=False
+        def _update_command_curriculum(self,ids):pass
         def compute_reward(self):
             # Frozen deployment never consumes rewards; do not evaluate legacy
             # Pinocchio/privileged training rewards just to discard them.
@@ -145,37 +155,35 @@ def run_cohort(args, manifest, cohort):
             pos=pos.clone();pos[:,:2]+=offsets[ids]
             quat=torch.zeros(len(ids),4,device=self.device);quat[:,2]=torch.sin(yaw/2);quat[:,3]=torch.cos(yaw/2)
             zero=torch.zeros_like(pos);s.reset_root_states(ids,pos,quat,zero,zero)
-        def compute_observations(self):
+        def rss_noise(self):
+            ticks=self.episode_length_buf.clamp(max=self.sensor_noise_tape.shape[0]-1)
+            return self.sensor_noise_tape[ticks,torch.arange(self.num_envs,device=self.device)]
+        def actor_observation(self):
             # Exact actor packing, no unused critic or training-label pipeline.
             s=self.simulator
-            self.obs_buf=torch.cat((self.commands[:,:3]*self.commands_scale,s.projected_gravity,
+            observation=torch.cat((self.commands[:,:3]*self.commands_scale,s.projected_gravity,
                 s.base_ang_vel*self.obs_scales.ang_vel,(s.dof_pos-s.default_dof_pos)*self.obs_scales.dof_pos,
                 s.dof_vel*self.obs_scales.dof_vel,self.actions[:,:12],self.actions[:,12:24]),-1)
-            noisy=self.add_noise
-            self.obs_history_deque.append(self.obs_buf)
-            if noisy and self.sensor_noise_tape is not None:
-                canonical=self.sensor_noise_tape[self._rss_observation_tick]
+            if self.add_noise and self.sensor_noise_tape is not None:
+                canonical=self.rss_noise()
                 # Same SI sensor draws as the native BR/MULE observation order;
                 # map into HardPACT's command/gravity/gyro ordering before scale.
-                noise=torch.zeros_like(self.obs_buf)
+                noise=torch.zeros_like(observation)
                 noise[:,3:6]=canonical[:,3:6];noise[:,6:9]=canonical[:,:3]
                 noise[:,9:33]=canonical[:,9:33]
-                self.obs_buf=(self.obs_buf+noise*self.noise_scale_vec).clamp(-self.cfg.normalization.clip_observations,self.cfg.normalization.clip_observations)
-                self.obs_history_deque[-1]=self.obs_buf
-            self.obs_buf=self.obs_buf.clamp(-self.cfg.normalization.clip_observations,self.cfg.normalization.clip_observations)
-            self.obs_history_deque[-1]=self.obs_buf
+                observation=observation+noise*self.noise_scale_vec
+            return observation.clamp(-self.cfg.normalization.clip_observations,self.cfg.normalization.clip_observations)
+        def compute_observations(self):
+            self.obs_buf=self.actor_observation()
+            self.obs_history_deque.append(self.obs_buf)
             self.obs_history=torch.cat(list(self.obs_history_deque),-1)
         def check_termination(self):
-            from .rss_outcomes import classify,finite_rows
+            from .rss_outcomes import classify,finite_rows,termination_reasons
             from legged_gym.utils.math_utils import wrap_to_pi
             s=self.simulator;rpy=wrap_to_pi(s._base_euler)
             height=(s.base_pos[:,2:3]-s.measured_heights).mean(-1)
-            contact=(s.link_contact_forces[:,s.termination_contact_indices].norm(dim=-1)>outcomes['contact_threshold_n']).any(-1)
-            if hasattr(s,'ground_contacts'):
-                tray=[link for entity,_ in s.liquid_attachment_targets for link in range(entity.link_start,entity.link_end)]
-                contact |= (s.ground_contacts.total[:,tray].norm(dim=-1)>outcomes['contact_threshold_n']).any(-1)
-            reasons=dict(contact=contact & outcomes['contact_enabled'],roll=rpy[:,0].abs()>outcomes['roll_threshold'],
-                pitch=rpy[:,1].abs()>outcomes['pitch_threshold'],height_min=height<outcomes['height_min'],height_max=height>outcomes['height_max'])
+            tray=[link for entity,_ in s.liquid_attachment_targets for link in range(entity.link_start,entity.link_end)]
+            reasons=termination_reasons(rpy,height,s.link_contact_forces[:,s.termination_contact_indices],s.ground_contacts.total[:,tray],outcomes)
             violating=reasons['contact'].clone()
             for term in outcomes['termination_terms']:violating |= reasons[term]
             self.fail_buf.copy_(torch.where(violating,self.fail_buf+1,0))
@@ -193,11 +201,24 @@ def run_cohort(args, manifest, cohort):
             physical=self.rss_outcome['physical_failure']
             if self.telemetry is not None:self.telemetry.control(physical)
         def reset_idx(self,ids):
+            if self.defer_resets:return # terminal telemetry already owns the old episode
             super().reset_idx(ids)
             if self.policy is not None:self.policy.reset(ids)
+        def restart_slots(self,ids):
+            self.defer_resets=False
+            try:self.reset_idx(ids)
+            finally:self.defer_resets=True
+            self.simulator.post_physics_step(advance=False)
+            self.commands[ids]=0
+            # Fill only reset rows; untouched histories must not advance twice.
+            observation=self.actor_observation()
+            self.obs_buf[ids]=observation[ids]
+            self.obs_history_deque[-1][ids]=observation[ids]
+            self.obs_history[ids]=torch.cat(list(self.obs_history_deque),-1)[ids]
+            if self.telemetry is not None:self.telemetry.reset_slots(ids)
 
     output=args.output/cohort_name(cohort);output.mkdir(parents=True,exist_ok=False)
-    metadata=dict(version='rss_sph_evaluation_v2',source_contract=source_contract(),checkpoint=str(args.checkpoint),checkpoint_sha256=sha(args.checkpoint),
+    metadata=dict(version='rss_sph_evaluation_v3',source_contract=source_contract(),checkpoint=str(args.checkpoint),checkpoint_sha256=sha(args.checkpoint),
         evaluation_settings=evaluation_settings(args),
         manifest_sha256=sha(args.manifest),config_identity=config_identity,approach=args.approach,cohort=cohort,
         code_commit=(os.environ['TRAINING_GIT_SHA'] if 'TRAINING_GIT_SHA' in os.environ else subprocess.check_output(['git','rev-parse','HEAD'],cwd=root,text=True).strip()),
@@ -213,19 +234,26 @@ def run_cohort(args, manifest, cohort):
              'rsl_rl/modules/hard_pact_physics.py','liquid_collection/physics.py',
              'liquid_collection/payload.py','liquid_collection/presets.py')]))},
         source_environment=saved_physical,effective_environment=class_to_dict(cfg),midpoints=midpoints,
-        scenario_episodes=episodes,
+        scenario_episodes=all_episodes,
         timing='native SPH impulses accumulated over each saved physics interval; endpoint base origin/axes',
         reaction='collection particle momentum jump; nonrobot coupling excluded using signed native per-link audit',
         unavailable=['independent torso pose estimate (network predicts velocity/height, not pose)',
             'true instantaneous SPH force (only interval impulse/duration exists)'],
-        no_training=True,episode_reset='finished rows remain simulated but excluded; immutable episode IDs never reused')
+        no_training=True,episode_reset='one scene per payload; completed slots receive next immutable episode, terminal snapshots owned before reset')
     atomic_json(output/'metadata.json',metadata)
-    set_seed(cohort['seed']);gs.init(backend=gs.gpu,seed=cohort['seed'],logging_level='warning')
+    set_seed(cohort['seed']);gs_start=time.perf_counter()
+    gs.init(backend=gs.gpu,seed=cohort['seed'],logging_level='warning')
+    startup['gs_init_s']=time.perf_counter()-gs_start
     from .rss_memory import DeviceMemorySampler
     memory=DeviceMemorySampler();memory.start()
     started=time.perf_counter();env=None;capture=None
     try:
-        with patch.object(simulator_module,'GenesisSimulator_PACT',GenesisRSSSPH),patch('legged_gym.utils.terrain.Terrain',MidpointTerrain):
+        original_build=gs.Scene.build
+        def timed_build(scene,*a,**kw):
+            start=time.perf_counter();result=original_build(scene,*a,**kw)
+            startup['scene_build_s']=time.perf_counter()-start
+            return result
+        with patch.object(simulator_module,'GenesisSimulator_PACT',GenesisRSSSPH),patch('legged_gym.utils.terrain.Terrain',MidpointTerrain),patch.object(gs.Scene,'build',timed_build):
             env=EvaluationEnv(cfg,class_to_dict(cfg.sim),'cuda:0',True)
         s=env.simulator
         s.rss_reset_seeds=[e['randomization_seed'] for e in episodes]
@@ -269,10 +297,32 @@ def run_cohort(args, manifest, cohort):
         # Index by physical control timestamp, never reset count or number of
         # observation calls. All methods use these same canonical sensor draws.
         ticks=round(args.episode_length_s/env.dt)+1
-        env.sensor_noise_tape=torch.stack([torch.rand(ticks,45,device=env.device,
-            generator=torch.Generator(device=env.device).manual_seed(e['noise_seed']))*2-1 for e in episodes],1)
+        if not np.isclose(env.dt,manifest['control_dt_s']):raise ValueError('Manifest noise/command timing differs from controller')
+        from .rss_scenarios import verify_noise_tape
+        with np.load(verify_noise_tape(manifest,args.manifest),allow_pickle=False) as archive:
+            canonical=archive['canonical']
+            if list(canonical.shape)!=manifest['noise_tape']['shape']:raise ValueError('Noise tape shape mismatch')
+            noise_bank=torch.as_tensor(canonical[cohort['episodes']].transpose(1,0,2).copy(),device=env.device)
+        index_by_id={e['episode_id']:i for i,e in enumerate(all_episodes)}
+        env.sensor_noise_tape=noise_bank[:,[index_by_id.get(e['episode_id'],0) for e in episodes]].clone()
         metadata['sensor_noise_tape_sha256']=__import__('hashlib').sha256(
-            env.sensor_noise_tape.cpu().numpy().tobytes()).hexdigest()
+            noise_bank.cpu().numpy().tobytes()).hexdigest()
+        command_bank=torch.tensor([[[e['commands'][min(int(step*env.dt/manifest['commands']['cadence_s']),len(e['commands'])-1)][k]
+            for k in ('vx','vy','heading')] for e in all_episodes] for step in range(ticks)],device=env.device)
+        slot_indices=torch.tensor([index_by_id.get(e['episode_id'],0) for e in episodes],device=env.device)
+        def assign_slots(slots):
+            ids=torch.tensor(slots,device=env.device,dtype=torch.long)
+            for slot in slots:
+                episodes[slot]=queue.slots[slot] or dict(episodes[slot],episode_id=-1)
+                s.rss_reset_seeds[slot]=episodes[slot]['randomization_seed']
+                slot_indices[slot]=index_by_id.get(episodes[slot]['episode_id'],0)
+            env.sensor_noise_tape[:,ids]=noise_bank[:,slot_indices[ids]]
+            if args.terrain!='flat':
+                types=torch.tensor([FAMILIES.index(episodes[i]['terrain_family']) for i in slots],device=env.device)
+                s._terrain_types[ids]=types;s._env_origins[ids]=s._terrain_origins[0,types]
+                s.assigned_tile_bounds[0][ids]=s._env_origins[ids,:2]-tile/2
+                s.assigned_tile_bounds[1][ids]=s._env_origins[ids,:2]+tile/2
+            return ids
         qp=None
         if features.execution_qp:
             from legged_gym.dynamics import create_go2_dynamics
@@ -330,6 +380,10 @@ def run_cohort(args, manifest, cohort):
             metadata['particle_rest_volume_l']=float((capture.mass/capture.rho).sum()*1000)
             metadata['particle_density_range_kg_m3']=[float(capture.rho.min()),float(capture.rho.max())]
             metadata['initialization_seconds']=time.perf_counter()-started
+            startup.update(getattr(s,'rss_startup_times',{}))
+            startup['other_robot_assets_and_rest_validation_s']=startup['assets_build_and_rest_validation_s']-startup['scene_build_s']-startup['liquid_tank_asset_creation_s']
+            startup['to_collection_from_process_entry_s']=time.perf_counter()-args.process_entry
+            metadata['startup']=startup
             metadata['versions']=dict(torch=torch.__version__,genesis=getattr(gs,'__version__','unknown'))
             import inspect
             metadata['native_solver_source_sha256']={type(obj).__name__:sha(inspect.getfile(type(obj)))
@@ -338,17 +392,28 @@ def run_cohort(args, manifest, cohort):
             atomic_json(output/'metadata.json',metadata)
             telemetry=CohortTelemetry(env,policy,qp,capture,output,args,episodes)
             env.telemetry=telemetry
-            command_tape=torch.tensor([[[e['commands'][min(int(step*env.dt/manifest['commands']['cadence_s']),len(e['commands'])-1)][k]
-                for k in ('vx','vy','heading')] for e in episodes] for step in range(round(args.episode_length_s/env.dt))],device=env.device)
+            env.defer_resets=True
+            def owned_reset_state():
+                return [s._robot.get_pos().clone(),s._robot.get_quat().clone(),s._robot.get_vel().clone(),s._robot.get_ang().clone(),
+                        s._robot.get_dofs_position(s._dof_indices).clone(),s._robot.get_dofs_velocity(s._dof_indices).clone(),
+                        torch.stack([entity.get_pos() for entity,_ in s.liquid_attachment_targets],1),
+                        s._liquid.get_particles_pos().clone(),s._liquid.get_particles_vel().clone(),
+                        s.ground_contacts.total.clone(),s.ground_contacts.normal.clone()]
+            initial_reset_state=owned_reset_state() if args.smoke_checks else None
+            reset_audits=[]
             frozen={name:value.detach().clone() for name,value in policy.model.named_parameters()}
             torch.cuda.synchronize();torch.cuda.reset_peak_memory_stats();started=time.perf_counter()
-            for step in range(round(args.episode_length_s/env.dt)):
+            # Worst case all episodes sequential; early failures reuse capacity.
+            for step in range((ticks-1)*len(all_episodes)):
                 telemetry.start_control(step)
                 # Heading targets are exogenous; yaw-rate command depends on actual heading.
-                targets=command_tape[step]
+                targets=command_bank[env.episode_length_buf.clamp(max=ticks-1),slot_indices]
                 q=s.hard_pact_base_quat_xyzw();yaw=torch.atan2(2*(q[:,3]*q[:,2]+q[:,0]*q[:,1]),1-2*(q[:,1]**2+q[:,2]**2))
                 env.commands[:,:2]=targets[:,:2]
+                env.commands[:,3]=targets[:,2]
                 env.commands[:,2]=(.5*torch.remainder(targets[:,2]-yaw+torch.pi,2*torch.pi)-.5*torch.pi).clamp(-1.,1.)
+                telemetry.command=env.commands[:,:3].clone()
+                telemetry.heading_target=targets[:,2].clone()
                 # Refresh command channels only; do not advance observation history twice.
                 env.obs_buf[:,:3]=env.commands[:,:3]*env.commands_scale
                 env.obs_history[:,-env.num_obs:-env.num_obs+3]=env.obs_buf[:,:3]
@@ -362,13 +427,43 @@ def run_cohort(args, manifest, cohort):
                 safe_action=torch.where(telemetry.invalid[:,None],torch.zeros_like(telemetry.action),telemetry.action)
                 env._rss_observation_tick=step+1
                 env.step(safe_action);telemetry.end_control()
-                if not bool(telemetry.active.any()):break
-                if (step+1)%50==0:print(f'PROGRESS cohort={cohort["cohort_id"]} {step+1}/{round(args.episode_length_s/env.dt)}',flush=True)
+                if step==0:
+                    torch.cuda.synchronize()
+                    startup['first_control_step_including_compilation_s']=time.perf_counter()-started
+                finished=telemetry.done.nonzero().flatten().tolist()
+                if finished:
+                    if args.smoke_checks:
+                        # Reset the JUST completed scenario to its saved fresh
+                        # state before assigning a different scenario to this slot.
+                        ids=torch.tensor(finished,device=env.device,dtype=torch.long)
+                        keep=torch.ones(env.num_envs,device=env.device,dtype=torch.bool);keep[ids]=False
+                        before_reset=owned_reset_state();history=env.obs_history.clone()
+                        env.restart_slots(ids)
+                        after_reset=owned_reset_state()
+                        for before,after,fresh in zip(before_reset,after_reset,initial_reset_state):
+                            torch.testing.assert_close(after[keep],before[keep],rtol=0,atol=0)
+                            torch.testing.assert_close(after[ids],fresh[ids],rtol=1e-6,atol=2e-5)
+                        torch.testing.assert_close(env.obs_history[keep],history[keep],rtol=0,atol=0)
+                        reset_audits.append(dict(control=step,slots=finished,untouched='bitwise equal',fresh_state_atol=2e-5,rtol=1e-6))
+                    queue.finish(finished)
+                    if not queue.active:break
+                    ids=assign_slots(finished)
+                    env.restart_slots(ids)
+                    telemetry.episode_ids[ids]=torch.tensor([episodes[i]['episode_id'] for i in finished],device=env.device)
+                    telemetry.active[ids]=telemetry.episode_ids[ids]>=0
+                    if args.smoke_checks:
+                        fresh=owned_reset_state()
+                        for target,value in zip(initial_reset_state,fresh):target[ids]=value[ids]
+                if (step+1)%50==0:print(f'PROGRESS cohort={cohort["cohort_id"]} completed={len(queue.completed)}/{len(all_episodes)-len(args.skip_episode_ids)} controls={step+1}',flush=True)
+            if queue.active:raise RuntimeError('Episode queue did not drain')
             torch.cuda.synchronize();metadata['collection_seconds']=time.perf_counter()-started
             metadata['peak_torch_allocated_bytes']=torch.cuda.max_memory_allocated()
             metadata['peak_torch_reserved_bytes']=torch.cuda.max_memory_reserved()
             metadata['memory_scope']='Torch allocator only; excludes Genesis/native allocations; not total device VRAM'
             metadata['device_memory']=memory.finish()
+            metadata['startup']['steady_collection_wall_s']=metadata['collection_seconds']-startup['first_control_step_including_compilation_s']
+            metadata['completed_episode_ids']=queue.completed
+            metadata['round_reset_audits']=reset_audits
             if qp is not None and len(telemetry.qp_events)!=(step+1)*cfg.control.decimation:
                 raise AssertionError('Expected one rollout QP batch per physics step')
             for name,value in policy.model.named_parameters():

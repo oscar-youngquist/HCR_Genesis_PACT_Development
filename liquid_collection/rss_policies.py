@@ -95,7 +95,7 @@ class PositionPolicy:
             sch=self.config.schema;amp[:3]*=sch.angular_velocity_scale;amp[9:21]*=sch.joint_position_scale;amp[21:33]*=sch.joint_velocity_scale
         if self.noise:
             tape=getattr(self.env,'sensor_noise_tape',None)
-            noise=(tape[step] if tape is not None else
+            noise=((self.env.rss_noise() if hasattr(self.env,'rss_noise') else tape[step]) if tape is not None else
                 torch.stack([torch.rand(45,device=clean.device,generator=g)*2-1 for g in self.generators]))
             clean=clean+noise*amp
         bound=self.config.input_schema.actor_clip if self.kind=='br' else sch.clip_observations

@@ -9,10 +9,10 @@ training, liquid collection and TCN application are not changed.
 Defaults and inference contracts
 -------------------------------
 
-* Five physical environments; **20 total assigned episodes**, ten seconds each.
+* Five physical environments; **200 total assigned episodes**, ten seconds each.
   Failures, timeouts, boundary censoring and numerical-invalid outcomes all
-  consume an episode. Finished/unassigned rows remain
-  simulated but are masked out; they cannot replace assigned episode IDs.
+  consume an episode. Completed slots receive the next immutable assignment;
+  surplus/unassigned rows are masked out. No outcome generates a replacement ID.
 * Real SPH rigid reactions, no TCN forces and no additional mass representing the
   fluid. Four 5 ms physics intervals per control update, with 40 native SPH
   substeps per interval (0.125 ms), matching the collection native timestep.
@@ -61,30 +61,45 @@ to all machines/methods. Every episode has an immutable ID, slot, terrain family
 initial offset/yaw, command tape and randomization/noise seeds. Controller timing,
 model input semantics and action scaling remain checkpoint-specific.
 
-The four equal-width geometric-fill strata are [2,4), [4,6), [6,8), [8,10) L.
-One payload per bin and one episode per terrain family are the defaults.
-``--payloads-per-bin`` and ``--episode-repetitions`` are independent of
-``--num-envs``. Total episodes = bins x payloads/bin x repetitions x families;
-``--num-eps`` is an optional assertion of this total, not a sampling knob.
-Payload properties are sampled
-inside the original collection preset bounds, conditioned on safe clearance and
-the selected volume stratum; no bounds are expanded or fills clamped. Geometry,
-mount offsets and liquid material are constant within a scene cohort. At the
-defaults this means **four distinct payload samples, five episodes per sample**,
-not twenty independently constructed payloads. Cohort processes run sequentially
-and amortize one scene build across their assigned environments. If capacity is
-smaller than the assignments, sequential batch workers reuse the IDENTICAL
-payload and scenario IDs. This deliberately trades extra scene startups for
-isolated, reproducible resets; it never resamples payloads to fit capacity.
-The worker stops as soon as all assigned episodes terminate. Change capacity
-only in a fresh output directory, not halfway through resume.
+The default **fixed** campaign has two material profiles, exact geometric fill
+volumes **4, 6, 8, 10 L**, five terrain families at difficulty 0.5, and five
+repetitions per terrain: **200 episodes, eight payload configurations, 25
+episodes/configuration**. Water uses ten_liters_water_default material values
+(rho=1000, mu=0.005, gamma=0.010). The high-viscosity profile uses the supported
+upper viscosity bound (mu=0.025), with density and surface tension sampled ONCE
+inside the original bounds. Each material is fixed across volumes. This is
+explicitly **not a viscosity-isolation experiment**.
 
-``--volume-range``, ``--volume-bins``, ``--payload-bounds`` (JSON subset of
+Container scale/mount are sampled within supported bounds; a bounded scalar
+inset solve gives the exact requested geometric volume. Impossible/unsafe
+geometry is rejected, never clamped or accommodated by expanded bounds.
+Requested/geometric liters are NOT native particle rest liters or mass; all are
+recorded separately. Particle discretization can make them appreciably different.
+
+``--volumes-l``, ``--material-profiles profiles.json`` and
+``--episode-repetitions`` control the fixed design independently of concurrency.
+``--num-eps`` only asserts its derived total. The old binned sampler is available
+explicitly with ``--campaign binned``; bin options are rejected in fixed mode.
+Each payload runs in its own process/scene, with an asynchronous episode queue:
+completed slots are reassigned until all 25 IDs are consumed. There is **one
+scene build per payload**, not per capacity batch. Changing ``--num-envs`` does
+not change geometry, assignments or tapes. Use a fresh output directory when
+changing capacity; resume retains the recorded capacity/shard plan.
+Terrain geometry is generated using the immutable cohort seed, isolated from
+capacity-dependent RNG consumption, and remains fixed through all its rounds.
+
+``--payload-bounds`` (JSON subset of
 original rho/mu/gamma/offset/scale/mount bounds), ``--terrain-families``,
 ``--terrain-difficulty``, ``--initial-xy-range``, ``--initial-yaw-range``,
 ``--command-interval-s`` and the command ranges are explicit scenario controls.
 Reusing a manifest rejects conflicting explicit values; omitted options use
-the saved manifest values. Legacy v1 scenario files must be regenerated.
+the saved manifest values. Legacy v1/v2 scenario files must be regenerated.
+Alongside the JSON, ``scenarios.noise.npz`` stores a hashed canonical sensor
+tape, indexed by immutable episode ID and local control timestamp. Copy BOTH
+files to other methods/machines. Noise uses seeded NumPy PCG64, followed by
+each checkpoint's existing channel scaling. Commands are stored in JSON;
+yaw-rate commands remain heading/trajectory-dependent. New v3 tapes are not
+claimed to be identical to older evaluator RNG streams.
 
 Common outcomes
 ---------------
@@ -95,7 +110,10 @@ configuration. ``--termination-config`` may explicitly override these at manifes
 creation, identically for every method. Robot AND tank ground contacts are
 checked; normal SPH support is not a rigid ground contact. Outcome precedence:
 numerical invalid > physical failure > boundary censor > timeout. Original
-overlapping trigger flags remain recorded. Invalid episodes remain in counts
+overlapping ENABLED trigger flags remain recorded. Robot/tank contacts and
+low-height/high-height triggers are separate; telemetry and CSV consume the
+same threshold/grace-aware decisions, not a second robot-only 10 N classifier.
+Invalid episodes remain in counts
 and exposure; their tracking RMSE is unavailable, not the finite-prefix RMSE.
 Nonfinite actions are recorded and replaced with a safe zero action solely to
 reach terminal capture/reset; they are never counted as successful timeouts.
@@ -229,15 +247,25 @@ the models. PD/FF decomposition uses actual clipped/delayed targets, pre-substep
 q/dq and effective gains. Raw pre-action-clipping requests remain a separate
 diagnostic, never disguised as feedforward compensation.
 
+Prediction-frame v3 records control and pre-solve xyzw quaternions/timestamps.
+``grf_prediction_at_control_world_N`` rotates raw yaw-frame values at the
+control timestamp; ``grf_prediction_world_N`` uses the immediately PRE-solve
+orientation. Neither uses the post-step quaternion. Actual QP references,
+optimized forces and completed-interval forces remain separate. The control
+row records the command issued for that interval, not its post-step update.
+
 Inactive particles (including NaN inactive positions/velocities) are masked
 BEFORE CoM/momentum arithmetic. Active, contained, inactive and lost mass are
 separate; lost means total rest mass minus currently contained active mass.
 Zero-active-mass aggregates are unavailable, not invented CoMs.
 
-Recording v2 validates schema version/hash, field shapes/dtypes, all physics AND
+Recording v3 validates schema version/hash, field shapes/dtypes, all physics AND
 control chunk hashes, and terminal-interval completeness on resume/merge.
 Evaluator/physics source hashes and native Genesis/Torch/Warp identities must
-match; Git SHA alone is insufficient. Old recordings are not silently migrated.
+match; Git SHA alone is insufficient. This includes Go2 URDF/mesh assets, BARD
+implementation/model, terrain utilities, presets, application/configuration
+helpers and native Genesis Python sources. Old recordings are not silently
+migrated. IDs can change WITHIN chunks as slots are reused: use every row's ID.
 Memory includes sampled whole-device NVML usage (other processes included)
 and separate Torch peaks. GPU capture and buffer-copy timing and host writer/
 backpressure timing are separate from the scene timer. Native impulse/contact
@@ -270,17 +298,17 @@ debugging is::
     export CKPT="$PWD/logs/hardpact_iclr/go2_hard_pact_rss_full/Nov29_15-05-37_hard_pact_rss_full_isaaclab/model_16000.pt"
     export PYTHON_BIN=/home/oyoungquist/.conda/envs/genesis_hardpact_qp/bin/python
 
-Prepare a portable 20-episode manifest without starting physics::
+Prepare a portable 200-episode manifest without starting physics::
 
     bash scripts/eval_liquid_sph_lab.sh --checkpoint "$CKPT" \
       --manifest diagnostics/rss_sph/scenarios.json --output diagnostics/rss_sph/full \
-      --num-envs 5 --num-eps 20 --episode-length-s 10 --manifest-only
+      --num-envs 5 --num-eps 200 --episode-length-s 10 --manifest-only
 
 Local collection (not launched as part of implementation validation)::
 
     bash scripts/eval_liquid_sph_lab.sh --approach rss_full --checkpoint "$CKPT" \
       --manifest diagnostics/rss_sph/scenarios.json --output diagnostics/rss_sph/full \
-      --device cuda:1 --num-envs 5 --num-eps 20 --episode-length-s 10
+      --device cuda:1 --num-envs 5 --num-eps 200 --episode-length-s 10
 
 Add ``--resume`` for interrupted collection. Use ``--dry-run`` for validation
 without files/physics. ``--load_run RUN --ckpt 16000`` aliases checkpoint selection.
@@ -288,19 +316,19 @@ For multiple methods, supply a JSON map of approach to checkpoint path with
 ``--checkpoint-map checkpoints.json --approach all`` and one shared manifest;
 the wrapper dispatches methods sequentially into distinct output subdirectories.
 
-Forty episodes with eight distinct payloads (two per volume bin)::
+Optional legacy binned design (not the fixed campaign)::
 
     bash scripts/eval_liquid_sph_lab.sh --checkpoint "$CKPT" --device cuda:1 \
-      --payloads-per-bin 2 --num-eps 40 --num-envs 5 \
+      --campaign binned --payloads-per-bin 2 --num-eps 40 --num-envs 5 \
       --manifest diagnostics/rss_sph40/scenarios.json --output diagnostics/rss_sph40/full
 
 Alternatively, forty episodes with four payloads and two repetitions per terrain::
 
     bash scripts/eval_liquid_sph_lab.sh --checkpoint "$CKPT" --device cuda:1 \
-      --episode-repetitions 2 --num-eps 40 --num-envs 2 \
+      --campaign binned --episode-repetitions 2 --num-eps 40 --num-envs 2 \
       --manifest diagnostics/rss_sph40_repeats/scenarios.json --output diagnostics/rss_sph40_repeats/full
 
-The second example executes five two-environment batches per fixed payload;
+The second example reuses two environments inside each fixed-payload scene;
 changing ``--num-envs`` does not change its forty scenarios or four payloads.
 
 Apptainer, preserving scheduler visibility and using logical cuda:0 inside::
@@ -311,16 +339,16 @@ Apptainer, preserving scheduler visibility and using logical cuda:0 inside::
     bash scripts/eval_liquid_sph_apptainer.sh \
       --checkpoint /checkpoints/model_16000.pt \
       --manifest /output/scenarios.json --output /output/full \
-      --num-envs 5 --num-eps 20 --episode-length-s 10
+      --num-envs 5 --num-eps 200 --episode-length-s 10
 
-Copy the prepared manifest to RUN_DIR/scenarios.json first. Container outputs
+Copy JSON AND scenarios.noise.npz to RUN_DIR first. Container outputs
 are on the host through RUN_DIR. Use ``--launcher-dry-run`` as the first wrapper
 argument to inspect binds without starting Apptainer. In a Slurm allocation,
 do not replace scheduler-assigned CUDA_VISIBLE_DEVICES.
 
 Two-machine sharding uses the same manifest/checkpoints and distinct output roots::
 
-    # Prepare the manifest once, copy it to both RUN_DIRs. On each machine,
+    # Prepare JSON + noise NPZ once, copy both to both RUN_DIRs. On each machine,
     # use SHARD=0 or SHARD=1 and the scheduler-assigned GPU visibility.
     CUDA_VISIBLE_DEVICES=1 RUN_DIR="$PWD/diagnostics/shard$SHARD" \
     CHECKPOINT_DIR="$(dirname "$CKPT")" \
@@ -334,6 +362,72 @@ Whole cohorts are assigned modulo shard count; no duplicate scenario IDs.
 Copy both shard directories back before merging. Offline summaries write
 ``episodes.csv``, ``episodes.json`` and ``summary.json``; raw binary data remains
 available for more detailed analysis.
+
+Fixed-campaign v3 validation (2026-12-03)
+---------------------------------------
+
+Artifacts: ``diagnostics/rss_sph_campaign_v3/``. The full 200-episode JSON and
+noise sidecar were generated/validated ONLY; the campaign was not launched.
+All simulation used physical GPU 1 and the pre-liquid model_16000.pt, SHA256
+``f8ccde1b164c4bfaf1ec2966d4132dfe592ba7b5ef6f03d025d3e18f053be544``.
+Starting HEAD was a5fe3138; per-cohort dependency hashes identify the actual
+working changes, not merely that commit. No training, optimizer or production
+configuration was changed.
+
+* 60 focused/BR/Genesis regression tests passed (5 dependency warnings).
+  Coverage includes exact volumes/material invariance, capacity-independent
+  assignments, asynchronous queue ownership, noise integrity, shared contact
+  thresholds/tank-only contact, enabled low/high height reasons, changing IDs
+  inside chunks, force-frame timing, and dependency mismatch rejection.
+* ``smoke``: three 0.1-second episodes in one two-env scene, two rounds.
+  All IDs completed once. Resume skipped the completed scene.
+* ``failure``: ten induced low-height failures in one five-env scene, two
+  rounds, 40 ms per episode. Exactly ten failures, no timeouts or numerical
+  invalidity; terminal snapshots and low-height summaries agreed. Eighty
+  valid full-strength primary QP rows. No duplicate/missing IDs.
+* ``moving``: three 2-second rough-terrain episodes in one two-env scene.
+  Actual planar displacements 0.647 / 0.691 / 0.674 m at command 0.5 m/s.
+  Three timeouts, no failure/boundary/invalid outcome; 1,200 valid primary QP
+  rows, alpha=1, no recovery/fallback. Per-episode clocks were contiguous and
+  physics/control counts matched. Pre-solve quaternion matched captured
+  pre-state exactly; offline force rotation error was below 1e-6 N.
+* Reset audits compare the just-completed scenario with its saved fresh reset
+  state (absolute tolerance 2e-5 m/rad or velocity units, relative 1e-6).
+  Untouched physical states and histories are bitwise unchanged. These are
+  reset-state checks, not a claim of bitwise future-trajectory equivalence.
+  Final container audits additionally include tank positions and contact
+  buffers. Local tests retain their original source hashes.
+* Actual live-bind Apptainer water smoke used two environments with three
+  episodes in one scene, logical cuda:0 under CUDA_VISIBLE_DEVICES=1. All
+  three timed out normally; 60 valid primary solves. Final-source resume
+  verified both recording streams/dependencies and skipped the completed
+  cohort. Native sampler logging into the read-only image emitted a warning;
+  evaluator recording under /output remained writable and complete.
+* A second sequential container worker executed the high-viscosity shard
+  (rho=766.27835, mu=0.025, gamma=0.00862690), three more 0.1-second episodes
+  with reset audits. Both shards merged successfully: six unique IDs, six
+  timeouts, no invalidity/failure, 120 valid primary solves. This verifies
+  the two material paths and shard integrity, not sustained viscous transport.
+
+Moving smoke wall-time profile from WORKER PROCESS entry: imports/CLI 2.22 s,
+checkpoint load 0.025 s, gs.init 0.263 s, terrain/scene creation 5.07 s,
+liquid/tank assets 0.158 s, scene.build 18.81 s, other assets/rest validation
+0.274 s. Time to collection 27.64 s; first control including lazy compilation
+1.595 s, remaining collection 188.80 s. These scopes are not all additive:
+``assets_build_and_rest_validation_s`` includes build and liquid assets.
+The steady collection includes reset audits in this debug invocation.
+Native fidelity stayed at 40 x 0.125 ms substeps per 5 ms physics interval.
+SPH/native capture GPU time 147.63 s, QP 18.08 s, actor 0.114 s; detached
+telemetry 6.54 s, buffer copies 1.10 s, D2H 28.84 ms, host compression/writing
+0.322 s. Sampled whole-device peak 1.91 GiB includes native/driver/other usage.
+This is not an inference-latency benchmark or an A/B instrumentation slowdown.
+
+Limitations: no matching trained BR/MULE/no-QP checkpoint was found locally
+(CPU adapter fixtures passed); no full 200-episode, multi-machine numerical
+equivalence, sustained high-viscosity transport, recovery-QP or physical
+tank-contact/high-height induction campaign was run. Tank-only and high-height
+classification have focused synthetic tests; real induced failures were low
+height. Existing v2 recordings cannot be resumed/merged as v3 recordings.
 
 Original commit-77f76d3 validation (2026-12-03; NOT v2 validation)
 --------------------------------------------------------------
@@ -394,7 +488,7 @@ Reproduce focused validation::
     "$PYTHON_BIN" scripts/benchmark_rss_sph_impulses.py --device cuda:1 \
       --output diagnostics/rss_sph_impulse_benchmark.json
     bash scripts/eval_liquid_sph_lab.sh --checkpoint "$CKPT" --device cuda:1 \
-      --num-envs 5 --num-eps 5 --volume-bins 1 --episode-length-s 0.2 \
+      --campaign binned --num-envs 5 --num-eps 5 --volume-bins 1 --episode-length-s 0.2 \
       --manifest diagnostics/new_sph_smoke/scenarios.json \
       --output diagnostics/new_sph_smoke/full --smoke-checks
 
