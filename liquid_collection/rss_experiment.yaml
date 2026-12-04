@@ -287,3 +287,13 @@ checkpoints:
   rss_no_qp_wrench: null
   br: null
   mule: null
+
+
+# CUDA_VISIBLE_DEVICES=0 \
+# bash scripts/eval_liquid_sph_rss_full.sh --apptainer \
+#   --device cuda:0 \
+#   --volumes-l 4 \
+#   --episode-repetitions 1 \
+#   --episode-length-s 2 \
+#   --shards 2 --shard-index 0 \
+#   --output diagnostics/container_smoke
