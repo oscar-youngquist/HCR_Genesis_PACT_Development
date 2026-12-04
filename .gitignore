@@ -47,6 +47,7 @@ dist/
 !docs/pilot_profile_finetune_review_results.json
 # JetBrains IDE
 .idea/
+*.zip
 
 # Unit test reports
 TEST*.xml

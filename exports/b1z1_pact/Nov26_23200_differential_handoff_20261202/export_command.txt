@@ -1,0 +1,1 @@
+legged_gym/scripts/export_b1z1_differential_pact_jit.py --checkpoint logs/b1z1/b1z1_pact_lab/Nov26_10-36-04_b1z1_pact_improved/model_23200.pt --output-dir exports/b1z1_pact/Nov26_23200_differential_handoff_20261202 --test-report /tmp/pilot_differential_export_tests.xml
