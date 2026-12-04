@@ -1,0 +1,274 @@
+# SI units; fill volumes in L, rho in kg/m^3, mu in Pa*s, gamma in N/m.
+campaign:
+  seed: 1
+  num_envs: 5
+  episode_length_s: 10.0
+  episode_repetitions: 5
+  volumes_l: [4, 6, 8, 10]
+  materials:
+    water:
+      rho: 1000.0
+      mu: 0.005
+      gamma: 0.01
+    high_viscosity:
+      rho: 766.2783459103483
+      mu: 0.025
+      gamma: 0.008626903632435096
+  payloads:
+  - material: water
+    volume_l: 4.0
+    payload:
+      scale_x: 1.7154893404542053
+      scale_y: 1.5126315041290819
+      scale_z: 1.2283474765220064
+      mount_offset: [0.04178825519599349, 0.02163835339525267]
+      offset: 0.06854003707521958
+  - material: water
+    volume_l: 6.0
+    payload:
+      scale_x: 1.6681222265656284
+      scale_y: 1.764042213119501
+      scale_z: 1.7875806061435595
+      mount_offset: [0.04412395004159289, 0.04230987092141564]
+      offset: 0.08674078415474926
+  - material: water
+    volume_l: 8.0
+    payload:
+      scale_x: 1.6158469793799115
+      scale_y: 2.43234773470466
+      scale_z: 1.4321761280630145
+      mount_offset: [0.025688583159381852, 0.047623369413413476]
+      offset: 0.07686995314901204
+  - material: water
+    volume_l: 10.0
+    payload:
+      scale_x: 1.412983652477696
+      scale_y: 2.5322843045572654
+      scale_z: 1.270453473055617
+      mount_offset: [0.04340390451874235, 0.022649939363658417]
+      offset: 0.04213859437339666
+  - material: high_viscosity
+    volume_l: 4.0
+    payload:
+      scale_x: 1.7268158673511547
+      scale_y: 1.4249817302111447
+      scale_z: 1.2178645208277954
+      mount_offset: [0.007323087019967301, 0.035941773638089494]
+      offset: 0.0635197433945503
+  - material: high_viscosity
+    volume_l: 6.0
+    payload:
+      scale_x: 1.5609298852076479
+      scale_y: 1.7376220585533348
+      scale_z: 1.3569652944866792
+      mount_offset: [0.04287683715214607, 0.04055695309752588]
+      offset: 0.05824777784643774
+  - material: high_viscosity
+    volume_l: 8.0
+    payload:
+      scale_x: 1.551215851535355
+      scale_y: 2.084937830718828
+      scale_z: 1.4237140727487692
+      mount_offset: [0.004087163117619685, 0.013336182149086818]
+      offset: 0.058994858751798815
+  - material: high_viscosity
+    volume_l: 10.0
+    payload:
+      scale_x: 1.6200836338204447
+      scale_y: 2.2539331359595964
+      scale_z: 1.5144597418615904
+      mount_offset: [0.010380731020886526, 0.015870817020393984]
+      offset: 0.05987384829515076
+  supported_bounds:
+    rho: [730.0, 1000.0]
+    mu: [0.001, 0.025]
+    gamma: [0.001, 0.01]
+    offset: [0.01, 0.0875]
+    scale_x: [1.4, 1.8]
+    scale_y: [1.4, 2.6]
+    scale_z: [1.2, 2.2]
+    mount_x: [0, 0.05]
+    mount_y: [0, 0.05]
+terrain:
+  families: [slope, rough, stairs_down, stairs_up, discrete_obstacles]
+  slope_grade: 0.2
+  rough_amplitude_m: 0.06
+  obstacle_amplitude_m: 0.12
+  stairs_down:
+    step_height_m: 0.12
+    tread_width_m: 0.4
+  stairs_up:
+    step_height_m: 0.12
+    tread_width_m: 0.4
+  rough_step_m: 0.005
+  rough_downsample_m: 0.2
+  obstacle_count: 20
+  obstacle_size_range_m: [1.0, 2.0]
+  shared:
+    border_height: 1.0
+    border_size: 20.0
+    dynamic_friction: 1.0
+    horizontal_scale: 0.1
+    measure_heights: true
+    measured_points_x: [-0.6, -0.5, -0.4, -0.3, -0.2, -0.1, 0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6]
+    measured_points_y: [-0.5, -0.4, -0.3, -0.2, -0.1, 0.0, 0.1, 0.2, 0.3, 0.4, 0.5]
+    num_rows: 3
+    obtain_terrain_info_around_feet: true
+    plane_length: 200.0
+    platform_size: 4.0
+    reset_out_of_bounds: false
+    restitution: 0.0
+    slope_treshold: 0.75
+    static_friction: 1.0
+    terrain_length: 8.0
+    terrain_width: 8.0
+    vertical_scale: 0.005
+commands:
+  vx: [0.0, 1.0]
+  vy: [-0.3, 0.3]
+  heading: [-1.0, 1.0]
+  cadence_s: 5.0
+initial:
+  xy_range: [-0.25, 0.25]
+  yaw_range: [-0.2, 0.2]
+  robot:
+    ang_vel: [0.0, 0.0, 0.0]
+    default_joint_angles:
+      FL_calf_joint: -1.5
+      FL_hip_joint: 0.1
+      FL_thigh_joint: 0.8
+      FR_calf_joint: -1.5
+      FR_hip_joint: -0.1
+      FR_thigh_joint: 0.8
+      RL_calf_joint: -1.5
+      RL_hip_joint: 0.1
+      RL_thigh_joint: 0.8
+      RR_calf_joint: -1.5
+      RR_hip_joint: -0.1
+      RR_thigh_joint: 0.8
+    default_joint_torques:
+      FL_calf_joint: 0.0
+      FL_hip_joint: 0.0
+      FL_thigh_joint: 0.0
+      FR_calf_joint: 0.0
+      FR_hip_joint: 0.0
+      FR_thigh_joint: 0.0
+      RL_calf_joint: 0.0
+      RL_hip_joint: 0.0
+      RL_thigh_joint: 0.0
+      RR_calf_joint: 0.0
+      RR_hip_joint: 0.0
+      RR_thigh_joint: 0.0
+    leg_joint_limits: [[-1.047, 1.047], [-0.663, 2.966], [-0.837, -2.721], [-1.047, 1.047], [-0.663, 2.966], [-0.837,
+        -2.721], [-1.047, 1.047], [-0.663, 2.966], [-0.837, -2.721], [-1.047, 1.047], [-0.663, 2.966], [-0.837,
+        -2.721]]
+    lin_vel: [0.0, 0.0, 0.0]
+    pitch_random_scale: 0.0
+    pos: [0.0, 0.0, 0.44]
+    roll_random_scale: 0.0
+    rot: [0.0, 0.0, 0.0, 1.0]
+    yaw_angle_range: [0.0, 3.14]
+    yaw_random_scale: 0.0
+noise:
+  add_noise: true
+  noise_level: 1.0
+  noise_scales:
+    ang_vel: 0.5
+    dof_pos: 0.01
+    dof_tau: 0.5
+    dof_vel: 1.5
+    gravity: 0.06
+    height_measurements: 0.1
+    lin_vel: 0.1
+outcomes:
+  height_max: 1.5
+  height_min: 0.2
+  pitch_threshold: 1.0
+  roll_threshold: 0.7
+  termination_terms: [roll, pitch, height_min, height_max]
+  grace_s: 0.02
+  contact_threshold_n: 10.0
+  contact_enabled: true
+  boundary_policy: censor
+  contact_bodies: [base, Head]
+randomization:
+        # 'base_mass','com_displacement','friction',
+        # 'pd_gain','motor_strength','ctrl_delay',
+        # 'joint_friction','joint_damping','joint_stiffness',
+        # 'joint_armature','pushes','persistent_wrench'
+  enabled: [joint_friction, joint_damping, joint_stiffness, joint_armature, friction]
+  ranges:
+    persistent_wrench_at_com: true
+    added_mass_min: -1.0
+    com_displacement_x_max: 0.05
+    com_displacement_x_min: 0.05
+    com_displacement_y_max: 0.05
+    com_displacement_y_min: 0.05
+    com_displacement_z_max: 0.05
+    com_displacement_z_min: 0.05
+    com_displacement_z_min_pos: 0.0
+    com_rand_z_positive: true
+    
+    ctrl_delay_step_range: [0, 0]
+    friction_range: [1.0, 1.0]
+    joint_armature_range: [0.0075, 0.0075]
+    joint_damping_range: [0.4, 0.4]
+    joint_friction_range: [0.1, 0.1]
+    joint_stiffness_range: [0.01, 0.01]
+    kd_range: [1.0, 1.0]
+    kp_range: [1.0, 1.0]
+    
+    max_added_mass_max: 1.0
+    max_push_torque: 0.5
+    max_push_vel_xy: 0.5
+    max_vertical_push: 0.3
+    min_added_mass_max: 1.0
+    min_push_torque: 0.25
+    min_push_vel_xy: 0.25
+    min_vertical_push: 0.1
+    motor_strength_range: [1.0, 1.0]
+    persistent_force_duration_range_s: [1.0, 5.0]
+    persistent_force_interval_range_s: [5.0, 15.0]
+    persistent_force_max_n: 10.0
+    persistent_force_min_n: 4.0
+    persistent_force_probability: 0.8
+    persistent_ramp_fraction: 0.2
+    persistent_torque_duration_range_s: [1.0, 5.0]
+    persistent_torque_interval_range_s: [5.0, 15.0]
+    persistent_torque_max_nm: 10.0
+    persistent_torque_min_nm: 2.0
+    persistent_torque_probability: 0.6
+    persistent_vertical_force_max_n: 80.0
+    persistent_vertical_force_min_n: 15.0
+    persistent_yaw_torque_max_nm: 4.0
+    persistent_yaw_torque_min_nm: 1.0
+    push_interval_max: 10.0
+    push_interval_min: 5.0
+    vert_interval_max: 10.0
+    vert_interval_min: 5.0
+physics:
+  control_dt_s: 0.02
+  particle_size: 0.012
+  native_substeps: 40
+  mount_height: 0.1
+  lid_overlap: 0.007
+  safety_margin: 0.001
+  contact_softness_m: 0.006
+  contact_sdf_cell_m: 0.002
+  domain_margin: 3.0
+recording:
+  block_steps: 32
+  buffer_mb: 192
+checkpoints:
+  rss_pos_ppo: null
+  rss_coupled_ppo: null
+  rss_guided_no_qp: null
+  rss_qp_no_post: null
+  rss_qp_imitation: null
+  rss_full: logs/hardpact_iclr/go2_hard_pact_rss_full/Nov29_15-05-37_hard_pact_rss_full_isaaclab/model_16000.pt
+  rss_no_fk: null
+  rss_no_ff: null
+  rss_no_channels: null
+  rss_no_qp_wrench: null
+  br: null
+  mule: null

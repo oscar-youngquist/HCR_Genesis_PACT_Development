@@ -6,8 +6,96 @@ only: no training runner, optimizer or backward graph is constructed. The two
 small simulator hooks are inactive outside the explicit liquid mixin. Existing
 training, liquid collection and TCN application are not changed.
 
+Authoritative experiment YAML (current interface)
+-------------------------------------------------
+
+``liquid_collection/rss_experiment.yaml`` fully specifies experimental numbers.
+All approach wrappers load it via the same entrypoint. Use
+``--experiment-config path.yaml`` for an edited copy. It contains the exact
+seed-1 accepted scales, fill insets and mounting offsets for all eight payloads;
+launching never resamples those geometries. Material units are rho kg/m^3,
+mu Pa*s, gamma N/m. Water is (1000, .005, .010); high-viscosity is
+(766.2783459103483, .025, .008626903632435096). This is not viscosity isolation.
+
+Explicit experimental CLI options override YAML defaults and are recorded in
+the effective configuration. Legacy JSON override and binned-campaign options
+have been removed. Operational controls remain CLI: checkpoint/run,
+approach, campaign seed, GPU, concurrency, episode duration/repetitions/count,
+shards, recording mode and resume. Defaults remain 5 envs, 10 seconds, 5
+repetitions per terrain (200 episodes). ``--noise/--no-noise`` and
+``--randomize [base_mass com_displacement friction pd_gain motor_strength
+ctrl_delay joint_friction joint_damping joint_stiffness joint_armature pushes
+persistent_wrench]`` control optional switches; an empty list disables extras.
+The default YAML enables passive-joint and contact-friction application with
+equal endpoints: frictionloss 0.1, damping 0.4, stiffness 0.01,
+armature 0.0075 and friction ratio 1. Gain/motor and delay randomizations are
+disabled: nominal multipliers are already 1 and delay is already 0.
+These reproduce the agreed fixed evaluation values without stochastic variation.
+Mass/CoM randomization, pushes and synthetic wrenches remain disabled.
+Select enabled properties with YAML ``randomization.enabled`` or CLI ``--randomize``.
+Enabled properties sample their configured ranges at initialization/reset;
+equal endpoints specify fixed values. Disabled properties retain nominal
+simulator/controller values; their configured ranges are not applied.
+
+The reference checkpoint is Nov29/model_16000.pt. Final passive ranges are
+friction [0,.2], damping [0,.8], stiffness [0,.02], armature [0,.015]. Units
+follow native generalized joint properties (Nm, Nm*s/rad, Nm/rad, kg*m^2).
+Kp/Kd/motor multipliers default 1; delay 0; contact friction ratio 1. Sensor
+noise is enabled at level 1; component amplitudes and the source robot reset
+pose are explicitly saved in YAML. Policy-specific observation normalization
+is NOT replaced. Synthetic disturbances remain off. Optional disturbance and
+gain/motor ranges are concrete copies of the reference configuration, not
+an implicit request to start its curriculum.
+
+Each output is named ``<approach>_<volume>L_<material>_seed<campaign-seed>/``,
+for example ``rss_full_4L_water_seed1``. Sanitized-name collisions are rejected.
+Episode seeds/IDs remain internal. YAML is archived at output root and per
+payload; its effective experiment hash is embedded in the manifest and checked
+on reuse/resume/merge. Checkpoint selection paths are excluded from the shared
+experiment hash, but checkpoint hashes remain strictly method-specific.
+Copy YAML, manifest JSON and its noise NPZ together. Older manifests lacking
+this YAML contract require a fresh manifest/output; no silent migration.
+
+Per-approach wrappers: ``scripts/eval_liquid_sph_<approach>.sh`` for all ten
+RSS IDs listed below, plus ``br`` and ``mule``. Pass ``--apptainer`` FIRST for
+container execution; otherwise local Python is used. Only rss_full has a
+verified default checkpoint. Other YAML checkpoint selections are blank and
+raise an explicit pre-start error until ``--checkpoint`` or ``--load_run`` /
+``--ckpt`` is supplied. No checkpoint is silently borrowed from another method.
+
 Defaults and inference contracts
 -------------------------------
+
+Latest YAML/review-fix validation (December 3, 2026)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+68 focused CPU tests passed (RSS scenarios/CLI/recording/policies, Genesis
+play/container, terrain sampling and BR regressions). Tests cover the actual
+resume dispatcher with an interruption before the first control flush, empty
+archive reporting, corruption rejection for retained episodes, three-view
+command synchronization after deque rebuild/reassignment, and actual generated
+12 cm stair heightfields in both directions. Shell syntax and all wrapper
+selections were checked. Actual Apptainer **configuration dry-run** passed,
+including YAML loading and physical GPU 1 -> logical cuda:0; this revision did
+not run container physics or trained BR/MULE/baseline SPH rollouts.
+
+Local physical GPU 1: pre-liquid Nov29/model_16000.pt, two environments, four
+0.4-second episodes, water 4 L, stairs up/down, two rounds, commands changed
+every 0.1 s. Four timeouts, no failure/invalid/boundary outcome, no duplicate or
+missing IDs; all 320 valid QP rows primary accepted at alpha=1. Recorded actor
+command channels matched issued commands exactly. All command/history checks,
+fresh-state reset equivalence (atol 2e-5, rtol 1e-6), and initial untouched-row
+isolation passed. Completed resume skipped the cohort and retained four IDs.
+This is a plumbing smoke, not a stair-traversal performance result.
+
+Startup to collection 27.93 s, scene.build 18.77 s, first control step 1.73 s,
+collection 39.54 s. Sampled whole-GPU peak 1.91 GiB (includes driver/other
+processes); async writer 0.066 s, D2H 6.01 ms, backpressure 0.046 ms.
+No full campaign or training was launched. The first preflight revealed its
+raw reset left stale initial history; switching that check to the ordinary
+slot reset-and-refresh path fixed it. The failed attempt is retained separately.
+Artifacts: ``diagnostics/rss_sph_yaml_20261203/``; successful run ``full_v2``.
+The full 200-episode manifest was generated/validated only, not executed.
 
 * Five physical environments; **200 total assigned episodes**, ten seconds each.
   Failures, timeouts, boundary censoring and numerical-invalid outcomes all
@@ -32,17 +120,12 @@ Defaults and inference contracts
   episode seed and indexed by control timestamp, not observation-call count or
   reset order. Their hash is saved. Commands/heading targets are manifest tapes;
   the realized heading-based yaw command necessarily depends on trajectory.
-* Passive joint friction/damping/stiffness/armature use the reference saved final
-  ranges' midpoints, with simulator readback. Kp/Kd/motor multipliers are one;
+* Passive joint friction/damping/stiffness/armature are sampled only when enabled,
+  with simulator readback. Nominal Kp/Kd/motor multipliers are one;
   delay, added mass/CoM variation, pushes and synthetic wrenches default off.
-  ``--joint-{friction,damping,stiffness,armature}``, ``--kp``, ``--kd``,
-  ``--motor-strength``, ``--delay-steps``, ``--contact-friction`` and ``--no-noise``
-  provide explicit overrides. Contact friction is Genesis's **friction ratio**.
-* ``--randomization-config file.json`` applies an explicit allowlist of existing
-  ``domain_rand`` settings last. Unknown keys, unordered/nonfinite ranges and
-  passive curriculum endpoints differing from the initial range are rejected.
-  See ``RANDOMIZATION_KEYS`` in ``rss_scenarios.py`` for supported toggles/ranges,
-  including additional mass/CoM, pushes, persistent wrenches, gains and delay.
+  Set equal range endpoints in YAML for fixed values and enable that property.
+  Contact friction is Genesis's **friction ratio**.
+* Unknown keys, unordered/nonfinite ranges and impossible fills are rejected.
   These optional disturbances are not the default benchmark, and their native
   reset-dependent sampling is not claimed to remain matched after failures.
 
@@ -56,8 +139,17 @@ only full and qp_no_post have executed SPH smoke coverage so far.
 Scenarios, geometry and terrain
 -------------------------------
 
-Generate one manifest using a saved RSS configuration, then copy it unchanged
-to all machines/methods. Every episode has an immutable ID, slot, terrain family,
+Use ``liquid_collection/rss_experiment.yaml`` as the only experiment input.
+It includes seed 1, five concurrent environments, 10-second episodes, five
+repetitions per terrain, and the complete fixed payload/terrain/randomization
+settings. Explicit CLI values override YAML defaults. For example::
+
+    bash scripts/eval_liquid_sph_rss_full.sh --output diagnostics/rss_sph_yaml/full
+
+No ``--manifest`` or supplemental configuration file is required. Scenario/noise
+records are generated automatically under the output directory for auditing and
+resume integrity; they are results, not another experiment configuration.
+Every episode has an immutable ID, slot, terrain family,
 initial offset/yaw, command tape and randomization/noise seeds. Controller timing,
 model input semantics and action scaling remain checkpoint-specific.
 
@@ -67,19 +159,17 @@ repetitions per terrain: **200 episodes, eight payload configurations, 25
 episodes/configuration**. Water uses ten_liters_water_default material values
 (rho=1000, mu=0.005, gamma=0.010). The high-viscosity profile uses the supported
 upper viscosity bound (mu=0.025), with density and surface tension sampled ONCE
-inside the original bounds. Each material is fixed across volumes. This is
+in the original seed-1 campaign and now pinned in YAML. Each material is fixed across volumes. This is
 explicitly **not a viscosity-isolation experiment**.
 
-Container scale/mount are sampled within supported bounds; a bounded scalar
-inset solve gives the exact requested geometric volume. Impossible/unsafe
+Container scale/mount/inset are materialized from that accepted campaign.
+YAML edits are validated against exact volume and supported bounds. Impossible/unsafe
 geometry is rejected, never clamped or accommodated by expanded bounds.
 Requested/geometric liters are NOT native particle rest liters or mass; all are
 recorded separately. Particle discretization can make them appreciably different.
 
-``--volumes-l``, ``--material-profiles profiles.json`` and
-``--episode-repetitions`` control the fixed design independently of concurrency.
-``--num-eps`` only asserts its derived total. The old binned sampler is available
-explicitly with ``--campaign binned``; bin options are rejected in fixed mode.
+YAML materials/volumes/geometries and CLI ``--episode-repetitions`` control
+the fixed design independently of concurrency. ``--num-eps`` asserts its total.
 Each payload runs in its own process/scene, with an asynchronous episode queue:
 completed slots are reassigned until all 25 IDs are consumed. There is **one
 scene build per payload**, not per capacity batch. Changing ``--num-envs`` does
@@ -88,15 +178,21 @@ changing capacity; resume retains the recorded capacity/shard plan.
 Terrain geometry is generated using the immutable cohort seed, isolated from
 capacity-dependent RNG consumption, and remains fixed through all its rounds.
 
-``--payload-bounds`` (JSON subset of
-original rho/mu/gamma/offset/scale/mount bounds), ``--terrain-families``,
-``--terrain-difficulty``, ``--initial-xy-range``, ``--initial-yaw-range``,
-``--command-interval-s`` and the command ranges are explicit scenario controls.
-Reusing a manifest rejects conflicting explicit values; omitted options use
-the saved manifest values. Legacy v1/v2 scenario files must be regenerated.
+YAML owns supported bounds, terrain, initial offsets, commands and timing.
+The grid is three rows by five family columns: each 8 m tile continues into
+two additional same-family tiles, giving a 24 m corridor. Episodes start in
+row zero and may cross row boundaries without termination or teleportation.
+Leaving the complete corridor still follows the configured boundary policy.
+The three rows use the same configured difficulty, not a curriculum.
+Column/tile counts and the internal terrain-generator selectors are derived,
+not YAML settings. Material properties are specified once per named profile;
+each payload entry contains only geometry and references that profile.
+Resume rejects incompatible effective settings. Older scenario files require
+a new output directory after this grid/configuration change.
 Alongside the JSON, ``scenarios.noise.npz`` stores a hashed canonical sensor
-tape, indexed by immutable episode ID and local control timestamp. Copy BOTH
-files to other methods/machines. Noise uses seeded NumPy PCG64, followed by
+tape, indexed by immutable episode ID and local control timestamp. These output
+files are regenerated deterministically from YAML/seed on other machines; only
+the YAML and checkpoint need to be supplied. Noise uses seeded NumPy PCG64, followed by
 each checkpoint's existing channel scaling. Commands are stored in JSON;
 yaw-rate commands remain heading/trajectory-dependent. New v3 tapes are not
 claimed to be identical to older evaluator RNG streams.
@@ -106,8 +202,8 @@ Common outcomes
 
 The manifest owns termination terms, thresholds, body names, contact threshold,
 consecutive-failure grace and boundary policy, copied from its reference RSS
-configuration. ``--termination-config`` may explicitly override these at manifest
-creation, identically for every method. Robot AND tank ground contacts are
+configuration, materialized in YAML and editable there before manifest creation,
+identically for every method. Robot AND tank ground contacts are
 checked; normal SPH support is not a rigid ground contact. Outcome precedence:
 numerical invalid > physical failure > boundary censor > timeout. Original
 overlapping ENABLED trigger flags remain recorded. Robot/tank contacts and
@@ -127,11 +223,12 @@ Requested bin, requested/geometric fill, actual native particle count, particle
 mass sum and rest-volume sum(m/rho) are separate fields. A preset's name is never
 interpreted as measured liters. Container capacity/clearance are validated.
 
-Terrain uses the saved geometry with a literal difficulty argument of 0.5,
-not an assumed midpoint row. Current generation gives slope magnitude 0.2,
-stairs of 0.145 m, obstacle amplitude 0.12 m and rough amplitude 0.06 m.
+Terrain uses explicit YAML physical parameters without a difficulty multiplier
+or midpoint selector. Current generation gives slope magnitude 0.2,
+stairs explicitly overridden to 0.12 m in BOTH directions with 0.40 m treads,
+obstacle amplitude 0.12 m and rough amplitude 0.06 m.
 Terrain families are slopes, rough, stairs down/up and discrete obstacles;
-recorded assignments and origins are authoritative. ``--terrain flat`` is an
+recorded assignments and origins are authoritative. CLI ``--terrain flat`` is an
 explicit diagnostic alternative. Robot-only boundary teleport is disabled;
 boundary detection and any configured boundary termination remain observable.
 
@@ -177,6 +274,15 @@ closure alone is not a validation of all fluid dynamics.
 Binary dataset and ownership
 ----------------------------
 
+Run-level ``experiment.yaml`` contains the effective configuration, including
+CLI overrides. ``source_contract.json`` stores the dependency/native-runtime
+hash inventory once. Cohorts reference these files by hash; keep the run root
+with its cohort directories when copying or merging results. Episode assignments
+and tapes remain in the scenario record, not duplicated in cohort metadata.
+Full source/effective environment dumps and duplicate source-hash lists are no
+longer stored; checkpoint identity, effective timing, realized-property checks,
+and resume/merge verification remain. Per-step telemetry is unchanged.
+
 Each cohort has ``metadata.json``, ``physics/``, ``control/`` and an atomic
 ``complete.json``. Each stream has a versioned shape/dtype ``schema.json``,
 hash-indexed compressed NPZ chunks and its own completion marker. Frame/unit
@@ -207,7 +313,7 @@ conventions are in field names and this guide:
   exist. Commanded-position FK is computed OFFLINE using the archived, hashed
   robot URDF, named joints/feet and actual clipped/delayed position targets::
 
-      python -m liquid_collection.rss_fk --cohort OUTPUT/cohort-0000-batch-0000
+      python -m liquid_collection.rss_fk --cohort OUTPUT/rss_full_4L_water_seed1
 
   Target FK uses the pre-substep base pose, with separate simultaneous and
   next-state measured-foot errors (no hidden time shift). This
@@ -300,50 +406,44 @@ debugging is::
 
 Prepare a portable 200-episode manifest without starting physics::
 
-    bash scripts/eval_liquid_sph_lab.sh --checkpoint "$CKPT" \
+    bash scripts/eval_liquid_sph_rss_full.sh --checkpoint "$CKPT" \
       --manifest diagnostics/rss_sph/scenarios.json --output diagnostics/rss_sph/full \
       --num-envs 5 --num-eps 200 --episode-length-s 10 --manifest-only
 
 Local collection (not launched as part of implementation validation)::
 
-    bash scripts/eval_liquid_sph_lab.sh --approach rss_full --checkpoint "$CKPT" \
+    bash scripts/eval_liquid_sph_rss_full.sh --checkpoint "$CKPT" \
       --manifest diagnostics/rss_sph/scenarios.json --output diagnostics/rss_sph/full \
       --device cuda:1 --num-envs 5 --num-eps 200 --episode-length-s 10
 
 Add ``--resume`` for interrupted collection. Use ``--dry-run`` for validation
 without files/physics. ``--load_run RUN --ckpt 16000`` aliases checkpoint selection.
 For multiple methods, supply a JSON map of approach to checkpoint path with
-``--checkpoint-map checkpoints.json --approach all`` and one shared manifest;
+``--approach all`` uses the nonempty checkpoint entries in the YAML;
 the wrapper dispatches methods sequentially into distinct output subdirectories.
 
-Optional legacy binned design (not the fixed campaign)::
+Forty episodes, keeping all eight pinned payloads but one repetition per terrain::
 
     bash scripts/eval_liquid_sph_lab.sh --checkpoint "$CKPT" --device cuda:1 \
-      --campaign binned --payloads-per-bin 2 --num-eps 40 --num-envs 5 \
-      --manifest diagnostics/rss_sph40/scenarios.json --output diagnostics/rss_sph40/full
-
-Alternatively, forty episodes with four payloads and two repetitions per terrain::
-
-    bash scripts/eval_liquid_sph_lab.sh --checkpoint "$CKPT" --device cuda:1 \
-      --campaign binned --episode-repetitions 2 --num-eps 40 --num-envs 2 \
+      --episode-repetitions 1 --num-eps 40 --num-envs 2 \
       --manifest diagnostics/rss_sph40_repeats/scenarios.json --output diagnostics/rss_sph40_repeats/full
 
 The second example reuses two environments inside each fixed-payload scene;
-changing ``--num-envs`` does not change its forty scenarios or four payloads.
+changing ``--num-envs`` does not change its forty scenarios or eight payloads.
 
 Apptainer, preserving scheduler visibility and using logical cuda:0 inside::
 
     CUDA_VISIBLE_DEVICES=1 \
     IMAGE="$PWD/container_exports/genesis-hardpact-sph-v1.sif" \
     CHECKPOINT_DIR="$(dirname "$CKPT")" RUN_DIR="$PWD/diagnostics/rss_sph_container" \
-    bash scripts/eval_liquid_sph_apptainer.sh \
+    bash scripts/eval_liquid_sph_rss_full.sh --apptainer \
       --checkpoint /checkpoints/model_16000.pt \
       --manifest /output/scenarios.json --output /output/full \
       --num-envs 5 --num-eps 200 --episode-length-s 10
 
 Copy JSON AND scenarios.noise.npz to RUN_DIR first. Container outputs
 are on the host through RUN_DIR. Use ``--launcher-dry-run`` as the first wrapper
-argument to inspect binds without starting Apptainer. In a Slurm allocation,
+argument AFTER ``--apptainer`` to inspect binds without starting Apptainer. In a Slurm allocation,
 do not replace scheduler-assigned CUDA_VISIBLE_DEVICES.
 
 Two-machine sharding uses the same manifest/checkpoints and distinct output roots::
@@ -487,10 +587,10 @@ Reproduce focused validation::
       tests/test_genesis_container.py tests/test_beyond_robustness.py
     "$PYTHON_BIN" scripts/benchmark_rss_sph_impulses.py --device cuda:1 \
       --output diagnostics/rss_sph_impulse_benchmark.json
-    bash scripts/eval_liquid_sph_lab.sh --checkpoint "$CKPT" --device cuda:1 \
-      --campaign binned --num-envs 5 --num-eps 5 --volume-bins 1 --episode-length-s 0.2 \
-      --manifest diagnostics/new_sph_smoke/scenarios.json \
-      --output diagnostics/new_sph_smoke/full --smoke-checks
+
+The historical binned smoke CLI used for the measurements above is retired.
+For new bounded checks, select a small explicit payload set in a YAML copy
+and pass ``--experiment-config``; do not run the full default campaign as a smoke.
 
 Refinement validation (2026-12-03)
 --------------------------------

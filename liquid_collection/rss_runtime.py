@@ -52,47 +52,30 @@ def run_cohort(args, manifest, cohort):
         cfg.ablation_variant='rss_pos_ppo';cfg.action_mode='position';cfg.env.num_actions=12
         features=resolve_hard_pact_features('rss_pos_ppo');training=None
         config_identity=dict(source='checkpoint.resolved_configuration')
-    saved_physical=class_to_dict(cfg)
     reference=manifest.get('physical_reference')
     if reference:
         apply_config(cfg.terrain,reference['terrain']);apply_config(cfg.noise,reference['noise'])
         apply_config(cfg.init_state,reference.get('initial_state',{}))
         for name,bounds in reference['joint_ranges'].items():setattr(cfg.domain_rand,'joint_'+name+'_range_end',bounds)
-    midpoints=configure(cfg,SimpleNamespace(num_envs=args.num_envs,seed=cohort['seed'],noise=args.noise,
+    configure(cfg,SimpleNamespace(num_envs=args.num_envs,seed=cohort['seed'],noise=args.noise,
         fixed_cmd=(0.,0.,0.),terrain='flat' if args.terrain=='flat' else 'saved',video=False))
-    for name in midpoints:
-        override=getattr(args,'joint_'+name)
-        if override is not None:
-            if not np.isfinite(override) or override<0:raise ValueError('Invalid joint property override')
-            midpoints[name]['value']=override
-            for suffix in ('','_start','_end'):setattr(cfg.domain_rand,'joint_'+name+'_range'+suffix,[override,override])
-    for name,value in (('kp',args.kp),('kd',args.kd),('motor_strength',args.motor_strength)):
-        if not np.isfinite(value) or value<=0:raise ValueError('Positive gain multipliers required')
-        setattr(cfg.domain_rand,name+'_range',[value,value])
-        setattr(cfg.domain_rand,'randomize_'+('kp' if name=='kp' else 'kd' if name=='kd' else name),value!=1.)
-    cfg.domain_rand.randomize_pd_gain=(args.kp!=1. or args.kd!=1.)
-    if args.delay_steps<0:raise ValueError('Negative delay')
-    cfg.domain_rand.ctrl_delay_step_range=[args.delay_steps,args.delay_steps]
-    cfg.domain_rand.randomize_ctrl_delay=args.delay_steps>0
-    if args.contact_friction is not None:
-        if args.contact_friction<0 or not np.isfinite(args.contact_friction):raise ValueError('Invalid friction')
-        cfg.domain_rand.randomize_friction=True;cfg.domain_rand.friction_range=[args.contact_friction]*2
-    overrides=randomization_overrides(args.randomization_config)
+    from .rss_experiment import randomization_settings,result_name
+    overrides=randomization_settings(args)
     for key,value in overrides.items():
         if not hasattr(cfg.domain_rand,key):raise ValueError(f'Saved task lacks randomization setting {key}')
         setattr(cfg.domain_rand,key,value)
-    # A primary passive range override is fixed through the cohort, not a
-    # request to restart a curriculum. Explicit start/end ranges are rejected
-    # unless identical: this evaluator has no curriculum advancement.
-    for name in midpoints:
+    # YAML ranges supersede the legacy play helper's midpoint defaults.
+    # Pin curriculum aliases to the same ranges: evaluation has no progression.
+    passive_properties={}
+    for name in ('friction','damping','stiffness','armature'):
         key='joint_'+name+'_range'
-        bounds=overrides.get(key,overrides.get(key+'_start',getattr(cfg.domain_rand,key)))
+        bounds=overrides[key]
         for suffix in ('_start','_end'):
             if key+suffix in overrides and overrides[key+suffix]!=bounds:
                 raise ValueError('Evaluation passive ranges must not contain a curriculum')
             setattr(cfg.domain_rand,key+suffix,bounds)
         setattr(cfg.domain_rand,key,bounds)
-        midpoints[name]['effective_bounds']=bounds
+        passive_properties[name]=dict(effective_bounds=bounds,enabled=getattr(cfg.domain_rand,'randomize_joint_'+name))
     cfg.env.episode_length_s=args.episode_length_s
     outcomes=manifest['outcomes']
     for key in ('termination_terms','roll_threshold','pitch_threshold','height_min','height_max'):
@@ -105,13 +88,25 @@ def run_cohort(args, manifest, cohort):
     cfg.terrain.max_init_terrain_level=0
     if args.terrain!='flat':
         cfg.terrain.mesh_type='heightfield';cfg.terrain.curriculum=True;cfg.terrain.selected=False
-        cfg.terrain.num_rows=1;cfg.terrain.num_cols=len(FAMILIES)
+        cfg.terrain.num_rows=args.experiment['terrain']['shared']['num_rows']
+        cfg.terrain.num_cols=len(FAMILIES)
+        # Explicit evaluation family columns replace training distribution and
+        # difficulty selection. These are implementation-derived, not knobs.
+        cfg.terrain.terrain_proportions=[1./len(FAMILIES)]*len(FAMILIES)
+        cfg.terrain.curriculum_upward_delay_iterations=0
+        cfg.terrain.terrain_kwargs=None
+        cfg.terrain.num_sub_terrains=cfg.terrain.num_rows*cfg.terrain.num_cols
+        cfg.terrain.num_subterrains=cfg.terrain.num_sub_terrains
     cfg.liquid=SimpleNamespace(liquid_tank='default',liquid_type='water',liquid_volume=10,
         sampled_payload=cohort['payload'],mount_height=manifest['mount_height'],lid_overlap=manifest['lid_overlap'],
         particle_size=manifest['particle_size'],safety_margin=.001,substeps=manifest['native_substeps'],
         collection=True,contact_geometry='boxes',cavity_coupling='planes',contact_softness_m=.006,
         contact_sdf_cell_m=.002,tank_opacity=.2,fluid_color=(.1,.4,.9),particle_markers=False,
         base_link='base',domain_margin=3.,resample_terrain_on_reset=False)
+    for key,value in args.experiment['physics'].items():
+        if key=='control_dt_s':continue  # validated against the checkpoint controller below
+        if key=='native_substeps':cfg.liquid.substeps=value
+        else:setattr(cfg.liquid,key,value)
     if not np.isclose(cfg.sim.dt/cfg.liquid.substeps,.000125):
         raise ValueError('Manifest native step does not match saved control timing; no fidelity change allowed')
     # Freeze all evaluation progression, without writing any production config.
@@ -128,9 +123,9 @@ def run_cohort(args, manifest, cohort):
             finally:np.random.set_state(state)
         def curiculum(self):
             for col in range(len(FAMILIES)):
-                lo=0. if col==0 else self.proportions[col-1];hi=self.proportions[col]
-                if hi<=lo:raise ValueError(f'Requested terrain family {FAMILIES[col]} absent from saved distribution')
-                self.add_terrain_to_map(self.make_terrain((lo+hi)/2,manifest['design']['difficulty']),0,col)
+                from .rss_terrain import make_experiment_terrain
+                for row in range(self.cfg.num_rows):
+                    self.add_terrain_to_map(make_experiment_terrain(self,FAMILIES[col],args.experiment['terrain']),row,col)
 
     class EvaluationEnv(Go2HardPACT):
         telemetry=None
@@ -217,24 +212,15 @@ def run_cohort(args, manifest, cohort):
             self.obs_history[ids]=torch.cat(list(self.obs_history_deque),-1)[ids]
             if self.telemetry is not None:self.telemetry.reset_slots(ids)
 
-    output=args.output/cohort_name(cohort);output.mkdir(parents=True,exist_ok=False)
-    metadata=dict(version='rss_sph_evaluation_v3',source_contract=source_contract(),checkpoint=str(args.checkpoint),checkpoint_sha256=sha(args.checkpoint),
-        evaluation_settings=evaluation_settings(args),
-        manifest_sha256=sha(args.manifest),config_identity=config_identity,approach=args.approach,cohort=cohort,
+    output=args.output/result_name(cohort,args.approach,args.seed);output.mkdir(parents=True,exist_ok=False)
+    import shutil
+    metadata=dict(version='rss_sph_evaluation_v3',source_contract=dict(file='source_contract.json',sha256=sha(args.output/'source_contract.json')),checkpoint=str(args.checkpoint),checkpoint_sha256=sha(args.checkpoint),
+        evaluation_settings=evaluation_settings(args),experiment_yaml_sha256=sha(args.output/'experiment.yaml'),experiment_yaml_file='../experiment.yaml',
+        manifest_sha256=sha(args.manifest),config_identity=config_identity,approach=args.approach,cohort={'cohort_id':cohort['cohort_id']},
         code_commit=(os.environ['TRAINING_GIT_SHA'] if 'TRAINING_GIT_SHA' in os.environ else subprocess.check_output(['git','rev-parse','HEAD'],cwd=root,text=True).strip()),
         code_dirty=(os.environ['TRAINING_GIT_STATUS'] if 'TRAINING_GIT_STATUS' in os.environ else subprocess.check_output(['git','status','--porcelain'],cwd=root,text=True)),
         image_sha256=os.environ.get('RSS_IMAGE_SHA256'),
-        source_hashes={str(p.relative_to(root)):sha(p) for p in sorted(set(
-            list((root/'liquid_collection').glob('rss_*.py'))+
-            list((root/'rsl_rl/algorithms').glob('hard_pact_qp*.py'))+
-            [root/name for name in ('legged_gym/scripts/play_eval_liquid_sph.py',
-             'legged_gym/simulator/genesis_simulator_pact.py','legged_gym/simulator/genesis_simulator_pact_liquid.py',
-             'legged_gym/envs/go2/go2_hard_pact/go2_hard_pact.py','legged_gym/utils/terrain.py',
-             'rsl_rl/modules/actor_critic_hard_pact.py','rsl_rl/modules/hard_pact_control.py',
-             'rsl_rl/modules/hard_pact_physics.py','liquid_collection/physics.py',
-             'liquid_collection/payload.py','liquid_collection/presets.py')]))},
-        source_environment=saved_physical,effective_environment=class_to_dict(cfg),midpoints=midpoints,
-        scenario_episodes=all_episodes,
+        effective_environment={'sim':{'dt':cfg.sim.dt},'control':{'decimation':cfg.control.decimation}},passive_properties=passive_properties,
         timing='native SPH impulses accumulated over each saved physics interval; endpoint base origin/axes',
         reaction='collection particle momentum jump; nonrobot coupling excluded using signed native per-link audit',
         unavailable=['independent torso pose estimate (network predicts velocity/height, not pose)',
@@ -266,11 +252,14 @@ def run_cohort(args, manifest, cohort):
             s._terrain_types.copy_(types);s._terrain_levels.zero_();s._env_origins.copy_(s._terrain_origins[0,types])
             tile=torch.tensor([cfg.terrain.terrain_length,cfg.terrain.terrain_width],device=env.device)
             # Tile centers in XY are geometric grid centers, not spawn-origin Z.
-            s.assigned_tile_bounds=(s._env_origins[:,:2]-tile/2,s._env_origins[:,:2]+tile/2)
+            from .rss_terrain import corridor_bounds
+            s.assigned_tile_bounds=corridor_bounds(s._env_origins,tile,cfg.terrain.num_rows)
             s.assigned_tile_departed=torch.zeros(env.num_envs,device=env.device,dtype=torch.bool)
-            difficulty=manifest['design']['difficulty']
-            metadata['terrain']=dict(difficulty=difficulty,slope=.4*difficulty,step_height_m=.04+.21*difficulty,
-                obstacle_height_m=.04+.16*difficulty,rough_amplitude_m=.02+.08*difficulty,
+            terrain_spec=args.experiment['terrain']
+            metadata['terrain']=dict(rows=cfg.terrain.num_rows,columns=cfg.terrain.num_cols,
+                boundary_scope='same-family corridor across all rows; no teleport',slope=terrain_spec['slope_grade'],
+                stairs_down=terrain_spec['stairs_down'],stairs_up=terrain_spec['stairs_up'],
+                obstacle_height_m=terrain_spec['obstacle_amplitude_m'],rough_amplitude_m=terrain_spec['rough_amplitude_m'],
                 generated_heightfield_sha256=__import__('hashlib').sha256(s._terrain.height_field_raw.tobytes()).hexdigest(),
                 types=types.cpu().tolist(),origins=s._env_origins.cpu().tolist(),
                 tile_bounds=[v.cpu().tolist() for v in s.assigned_tile_bounds])
@@ -320,8 +309,9 @@ def run_cohort(args, manifest, cohort):
             if args.terrain!='flat':
                 types=torch.tensor([FAMILIES.index(episodes[i]['terrain_family']) for i in slots],device=env.device)
                 s._terrain_types[ids]=types;s._env_origins[ids]=s._terrain_origins[0,types]
-                s.assigned_tile_bounds[0][ids]=s._env_origins[ids,:2]-tile/2
-                s.assigned_tile_bounds[1][ids]=s._env_origins[ids,:2]+tile/2
+                lower,upper=corridor_bounds(s._env_origins[ids],tile,cfg.terrain.num_rows)
+                s.assigned_tile_bounds[0][ids]=lower
+                s.assigned_tile_bounds[1][ids]=upper
             return ids
         qp=None
         if features.execution_qp:
@@ -357,12 +347,15 @@ def run_cohort(args, manifest, cohort):
             if args.smoke_checks and env.num_envs>1:
                 owned=[s._robot.get_pos().clone(),s._robot.get_dofs_position(s._dof_indices).clone(),
                        s._liquid.get_particles_pos().clone(),s._liquid.get_particles_vel().clone()]
-                env.reset_idx(torch.tensor([0],device=env.device))
+                # Exercise the same reset/cache refresh as slot reassignment;
+                # raw reset_idx alone intentionally clears histories but does
+                # not construct the first fresh observation.
+                env.restart_slots(torch.tensor([0],device=env.device))
                 for before,after in zip(owned,[s._robot.get_pos(),s._robot.get_dofs_position(s._dof_indices),
                         s._liquid.get_particles_pos(),s._liquid.get_particles_vel()]):
                     torch.testing.assert_close(before[1:],after[1:],rtol=0,atol=0)
                 metadata['partial_reset_check']='env 0 reset; untouched robot/particle positions and velocities bitwise unchanged'
-            for name,spec in midpoints.items():
+            for name,spec in passive_properties.items():
                 actual=getattr(s._robot,'get_dofs_'+('frictionloss' if name=='friction' else name))(s._dof_indices)
                 lo,hi=spec['effective_bounds']
                 if getattr(cfg.domain_rand,'randomize_joint_'+name) and not bool(((actual>=lo-1e-6)&(actual<=hi+1e-6)).all()):
@@ -415,8 +408,11 @@ def run_cohort(args, manifest, cohort):
                 telemetry.command=env.commands[:,:3].clone()
                 telemetry.heading_target=targets[:,2].clone()
                 # Refresh command channels only; do not advance observation history twice.
-                env.obs_buf[:,:3]=env.commands[:,:3]*env.commands_scale
-                env.obs_history[:,-env.num_obs:-env.num_obs+3]=env.obs_buf[:,:3]
+                from .rss_rounds import sync_command_observations
+                sync_command_observations(env)
+                if args.smoke_checks:
+                    torch.testing.assert_close(env.obs_history,torch.cat(list(env.obs_history_deque),-1),rtol=0,atol=0)
+                    torch.testing.assert_close(env.obs_history_deque[-1][:,:3],env.obs_buf[:,:3],rtol=0,atol=0)
                 begin,end=torch.cuda.Event(enable_timing=True),torch.cuda.Event(enable_timing=True)
                 begin.record();telemetry.action=policy.act(step);end.record()
                 telemetry.inference_events.append((begin,end))
@@ -464,6 +460,7 @@ def run_cohort(args, manifest, cohort):
             metadata['startup']['steady_collection_wall_s']=metadata['collection_seconds']-startup['first_control_step_including_compilation_s']
             metadata['completed_episode_ids']=queue.completed
             metadata['round_reset_audits']=reset_audits
+            metadata['command_history_audit']='all three views matched before every inference, including post-rebuild/reassignment' if args.smoke_checks else 'not enabled'
             if qp is not None and len(telemetry.qp_events)!=(step+1)*cfg.control.decimation:
                 raise AssertionError('Expected one rollout QP batch per physics step')
             for name,value in policy.model.named_parameters():

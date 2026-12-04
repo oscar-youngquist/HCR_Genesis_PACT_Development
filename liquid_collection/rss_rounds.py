@@ -1,6 +1,13 @@
 """Episode ownership only; a fixed payload scene survives slot reassignment."""
 from collections import deque
 
+def sync_command_observations(env):
+    """Update the current timestamp in all three owned observation views."""
+    value=env.commands[:,:3]*env.commands_scale
+    env.obs_buf[:,:3]=value
+    env.obs_history_deque[-1][:,:3]=value
+    env.obs_history[:,-env.num_obs:-env.num_obs+3]=value
+
 class EpisodeQueue:
     def __init__(self,episodes,capacity,skip=()):
         if capacity<1:raise ValueError('Positive capacity required')

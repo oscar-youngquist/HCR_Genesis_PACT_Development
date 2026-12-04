@@ -19,6 +19,7 @@ RANDOMIZATION_KEYS = {
     'push_robots','min_push_vel_xy','max_push_vel_xy','min_vertical_push','max_vertical_push',
     'min_push_torque','max_push_torque','push_interval_min','push_interval_max','vert_interval_min','vert_interval_max',
     'persistent_disturbance','persistent_force_probability','persistent_torque_probability',
+    'persistent_wrench_at_com',
     'persistent_force_interval_range_s','persistent_torque_interval_range_s',
     'persistent_force_duration_range_s','persistent_torque_duration_range_s','persistent_ramp_fraction',
     'persistent_force_min_n','persistent_force_max_n','persistent_vertical_force_min_n','persistent_vertical_force_max_n',
@@ -55,7 +56,11 @@ def evaluation_settings(args):
     result={name:getattr(args,name) for name in names}
     path=args.config or args.checkpoint.parent/'hard_pact_resolved_config.json'
     result['external_config_sha256']=sha(path) if path.exists() else None
-    result['randomization_overrides']=randomization_overrides(args.randomization_config)
+    if hasattr(args,'experiment'):
+        from .rss_experiment import randomization_settings
+        result['experiment_sha256']=args.experiment_sha256
+        result['randomization_overrides']=randomization_settings(args)
+    else:result['randomization_overrides']=randomization_overrides(args.randomization_config)
     return result
 
 def sha(path):
@@ -63,6 +68,15 @@ def sha(path):
     with Path(path).open('rb') as stream:
         for block in iter(lambda: stream.read(1024*1024), b''): h.update(block)
     return h.hexdigest()
+
+def resolve_source_record(record,run_dir):
+    """Read one shared, hashed dependency inventory; retain legacy inline support."""
+    if isinstance(record,dict) and set(record)=={'file','sha256'}:
+        if record['file']!='source_contract.json':raise ValueError('Invalid source record path')
+        path=Path(run_dir)/record['file']
+        if sha(path)!=record['sha256']:raise ValueError('Corrupt source contract')
+        return json.loads(path.read_text())
+    return record
 
 def atomic_json(path, value):
     import os
@@ -158,7 +172,8 @@ def create_manifest(num_eps=None,num_envs=5,seconds=10.,seed=1,bins=4,
                     payloads_per_bin=1,repetitions=None,volume_range=(2.,10.),
                     families=FAMILIES,difficulty=.5,payload_bounds=None,command_interval_s=2.,
                     initial_xy_range=(-.25,.25),initial_yaw_range=(-.2,.2),
-                    campaign='fixed',volumes_l=(4.,6.,8.,10.),material_profiles=None):
+                    campaign='fixed',volumes_l=(4.,6.,8.,10.),material_profiles=None,fixed_payloads=None,
+                    mount_height=.1,lid_overlap=.007,safety_margin=.001):
     """Fixed materials across exact volumes; binned v2 design remains explicit."""
     if campaign=='binned':
         return create_binned_manifest(num_eps,num_envs,seconds,seed,bins,commands,particle_size,
@@ -170,7 +185,7 @@ def create_manifest(num_eps=None,num_envs=5,seconds=10.,seed=1,bins=4,
     repetitions=5 if repetitions is None else repetitions
     if min(num_envs,repetitions)<1 or seconds<=0 or command_interval_s<=0:raise ValueError('Positive counts/time required')
     if not families or len(set(families))!=len(families) or set(families)-set(FAMILIES):raise ValueError('Invalid terrain families')
-    if not 0<=difficulty<=1 or not volumes_l or any(not math.isfinite(v) or v<=0 for v in volumes_l) or len(set(volumes_l))!=len(volumes_l):raise ValueError('Invalid difficulty/volumes')
+    if (difficulty is not None and not 0<=difficulty<=1) or not volumes_l or any(not math.isfinite(v) or v<=0 for v in volumes_l) or len(set(volumes_l))!=len(volumes_l):raise ValueError('Invalid difficulty/volumes')
     bounds=supported_bounds()
     for key,value in (payload_bounds or {}).items():
         if key not in bounds or len(value)!=2 or not bounds[key][0]<=value[0]<=value[1]<=bounds[key][1]:raise ValueError(f'Unsupported bound {key}')
@@ -188,6 +203,14 @@ def create_manifest(num_eps=None,num_envs=5,seconds=10.,seed=1,bins=4,
             # Sample container scales, solve ONE inset for the exact volume.
             # No volume tolerance band, clipping, or expansion of training bounds.
             for attempt in range(100000):
+                if fixed_payloads is not None:
+                    import copy
+                    matches=[row for row in fixed_payloads if row['material']==name and row['volume_l']==volume]
+                    if len(matches)!=1:raise ValueError('Missing/duplicate fixed payload')
+                    p=copy.deepcopy(matches[0]['payload'])
+                    g=validate_payload(p,mount_height,particle_size,safety_margin,lid_overlap)
+                    if not math.isclose(g['fill_box_volume']*1000,volume,abs_tol=1e-9,rel_tol=0):raise ValueError('Fixed volume mismatch')
+                    break
                 p=dict(profile,**{k:rng.uniform(*bounds[k]) for k in ('scale_x','scale_y','scale_z')})
                 p['mount_offset']=[rng.uniform(*bounds[k]) for k in ('mount_x','mount_y')]
                 sides=[.17*p['scale_x'],.12*p['scale_y'],.185*p['scale_z']]
@@ -215,7 +238,7 @@ def create_manifest(num_eps=None,num_envs=5,seconds=10.,seed=1,bins=4,
     return dict(version=VERSION,seed=seed,num_eps=total,episode_length_s=seconds,
         design=dict(campaign='fixed',volumes_l=list(volumes_l),material_profiles=profiles,repetitions=repetitions,
             families=list(families),difficulty=difficulty,payload_bounds=bounds,initial_xy_range=list(initial_xy_range),initial_yaw_range=list(initial_yaw_range)),
-        particle_size=particle_size,native_substeps=40,mount_height=.1,lid_overlap=.007,distinct_payload_samples=len(cohorts),
+        particle_size=particle_size,native_substeps=40,mount_height=mount_height,lid_overlap=lid_overlap,distinct_payload_samples=len(cohorts),
         volume_interpretation='exact geometric fill; native rest volume/mass read separately',
         sampling='water preset and one sampled high-viscosity material, fixed across volumes; NOT viscosity isolation',
         commands=dict(vx=list(commands[0]),vy=list(commands[1]),heading=list(commands[2]),cadence_s=command_interval_s),cohorts=cohorts,episodes=episodes)

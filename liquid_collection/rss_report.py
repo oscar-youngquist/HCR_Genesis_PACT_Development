@@ -15,15 +15,29 @@ def chunks(path,partial=False):
 def summarize(output, inputs=None):
     output=Path(output);rows=[];provenance=set();seen=set()
     for source in (inputs or [output]):
-        for cohort in sorted(Path(source).glob('cohort-[0-9][0-9][0-9][0-9]*')):
+        for cohort in sorted(p for p in Path(source).iterdir() if p.is_dir()):
             partial=(cohort/'recovered.json').exists()
             marker=cohort/('recovered.json' if partial else 'complete.json')
             if not marker.exists():continue
+            complete=json.loads(marker.read_text())
+            # An interruption may precede the first durable control flush.
+            # There is no retained episode whose streams/provenance can be read.
+            if partial and not complete['episode_ids']:continue
             metadata=json.loads((cohort/'metadata.json').read_text())
+            if 'experiment_yaml_sha256' in metadata:
+                from .rss_scenarios import sha
+                from .rss_experiment import load_experiment,experiment_hash
+                relative=metadata.get('experiment_yaml_file','experiment.yaml')
+                if relative not in ('experiment.yaml','../experiment.yaml'):raise ValueError('Invalid experiment archive path')
+                config=cohort/relative
+                if sha(config)!=metadata['experiment_yaml_sha256'] or experiment_hash(load_experiment(config))!=metadata['evaluation_settings']['experiment_sha256']:
+                    raise ValueError('Corrupt/incompatible experiment YAML')
+            from .rss_scenarios import resolve_source_record
+            sources=resolve_source_record(metadata['source_contract'],cohort.parent)
             provenance.add((metadata['checkpoint_sha256'],metadata['manifest_sha256'],metadata['approach'],
                             json.dumps(metadata.get('evaluation_settings'),sort_keys=True),
-                            json.dumps(metadata['source_contract'],sort_keys=True),metadata['version']))
-            complete=json.loads(marker.read_text());stats={}
+                            json.dumps(sources,sort_keys=True),metadata['version']))
+            stats={}
             if not partial and not all(verified(cohort/k) for k in ('physics','control')):raise ValueError('Incomplete streams')
             if not set(complete['episode_ids'])<=set(recoverable_episodes(cohort,metadata['effective_environment']['control']['decimation'])):
                 raise ValueError('Missing terminal physics/control data')
