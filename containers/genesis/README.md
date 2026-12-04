@@ -44,6 +44,37 @@ hashes and dependency versions are embedded in `/opt/hcr/source-manifest.json`;
 
 ## Transfer to another machine
 
+### RTX 50-series / Blackwell image
+
+Use `genesis-hardpact-blackwell-v2.sif` on RTX 5070-class machines. The older
+`genesis-hardpact-sph-v1.sif` contains Torch 2.8.0+cu126 without `sm_120` kernels
+and fails on that GPU. The new image retains the patched Genesis installation
+and uses Torch 2.8.0+cu128, torchvision 0.23.0+cu128 and torchaudio 2.8.0+cu128.
+The host still needs a compatible NVIDIA driver; installing a host CUDA toolkit
+is not necessary. Select this image explicitly (the legacy default is unchanged):
+
+```bash
+export IMAGE="$HOME/Research/containers/genesis-hardpact-blackwell-v2.sif"
+cd "$HOME/Research/HCR_Genesis_PACT_Development"
+export RUN_DIR="$PWD/diagnostics/genesis_blackwell_check"
+CUDA_VISIBLE_DEVICES=0 bash containers/genesis/run.sh check
+CUDA_VISIBLE_DEVICES=0 bash containers/genesis/run.sh sph-smoke
+```
+
+`check` reports Torch's compiled architectures and the actual GPU capability.
+Run these checks on the destination machine before a campaign. Then use the
+same `IMAGE` with the existing approach launchers. Use fresh result directories:
+recordings made with a different native runtime are not interchangeable on resume.
+
+To rebuild from the separately cloned environment, without replacing v1:
+
+```bash
+SOURCE_ENV=/home/oyoungquist/.conda/envs/genesis_hardpact_blackwell \
+BUILD_DIR="$PWD/container_exports/genesis-blackwell-build" \
+IMAGE="$PWD/container_exports/genesis-hardpact-blackwell-v2.sif" \
+bash containers/genesis/build.sh
+```
+
 Copy the SIF plus checksum, the current repository including `resources/`, and
 the selected checkpoint with its saved resolved configuration. The packed Conda
 tarball/build tools are **not** required. Linux x86-64, Apptainer, a compatible

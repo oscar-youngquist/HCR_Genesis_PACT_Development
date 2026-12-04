@@ -42,6 +42,9 @@ def main():
         warp.init()
         assert warp.get_device("cuda:0").is_cuda
         report["gpu"] = torch.cuda.get_device_name(0)
+        report["torch_cuda"] = torch.version.cuda
+        report["torch_cuda_architectures"] = torch.cuda.get_arch_list()
+        report["device_capability"] = list(torch.cuda.get_device_capability(0))
     if args.output:
         args.output.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))

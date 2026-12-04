@@ -1,3 +1,56 @@
+# Blackwell image validation — 2026-12-03
+
+New artifact: `container_exports/genesis-hardpact-blackwell-v2.sif` (~6.0 GiB).
+SHA256: `fbd69045a5fa6381b1d3a4447feb08e74b66bd7324d616f5bac003009543ed83`.
+Source environment: `/home/oyoungquist/.conda/envs/genesis_hardpact_blackwell`,
+cloned from `genesis_hardpact_qp`; upgraded only Torch/vision/audio and their CUDA
+dependencies to 2.8.0+cu128 / 0.23.0+cu128 / 2.8.0+cu128. All 718 non-bytecode
+Genesis package files match the original byte-for-byte (including 208 Python
+files). Original environment remains Torch 2.8.0+cu126; original SIF checksum
+was rechecked and remains the v1 checksum below.
+
+Executed on physical GPU 1, RTX 4090, driver 580.178.04, Apptainer 1.5.4,
+logical cuda:0. Other GPU workloads were present. Base repository commit:
+`946726c2577cdcbae29389b408eb4055dfeb5993`, plus runtime-report/documentation edits.
+
+- Runtime check passed: embedded source identity, mounted checkout, Torch/CuPy
+  arithmetic, Warp discovery, BARD/cuPIQP imports. Torch reports CUDA 12.8 and
+  architectures including `sm_120`. **No RTX 5070 hardware test was performed.**
+- Native SPH smoke passed: 163 particles, 50 steps, finite positions, gravity and
+  floor support. Mean z 0.159909 → 0.002291 m; minimum z 0.000163 m.
+- Actual RSS SPH launcher passed: two allocated environments, one assigned
+  4 L water/slope episode, 20 control steps (0.4 s), timeout completion,
+  zero failures/numerical-invalid samples/measured torque violations. Telemetry
+  readback found 80 QP calls and execution alpha=1. Particle-derived mass
+  3.928785 kg. Collection ~42 s; campaign ~150 s including initialization.
+  These tiny shared-GPU timings are not throughput or performance benchmarks.
+- Used YAML-selected liquid-finetuned `model_24000.pt`, SHA256
+  `b43b581fc1e924723dce2ff79fa55f29c80d4d1ed1d3b84f76772c06c66784cf`.
+- `tests/test_genesis_container.py`: **3 passed** in the cloned environment.
+- Existing qpth/cmeel-boost NumPy requirement warnings and optional Genesis
+  read-only SPH log warning remain; executed paths passed. No training occurred.
+
+Host artifacts: `diagnostics/genesis_blackwell_validation/` (`runtime.json`,
+`sph.json`, `rss_smoke/episodes.csv`, completion metadata and binary telemetry).
+Commands executed from the worktree:
+
+```bash
+export IMAGE="$PWD/container_exports/genesis-hardpact-blackwell-v2.sif"
+export RUN_DIR="$PWD/diagnostics/genesis_blackwell_validation"
+CUDA_VISIBLE_DEVICES=1 bash containers/genesis/run.sh check
+CUDA_VISIBLE_DEVICES=1 bash containers/genesis/run.sh sph-smoke
+CUDA_VISIBLE_DEVICES=1 bash scripts/eval_liquid_sph_rss_full.sh --apptainer \
+  --device cuda:0 --num-envs 2 --volumes-l 4 --terrain-families slope \
+  --episode-repetitions 1 --episode-length-s 0.4 \
+  --shards 2 --shard-index 0 --output /output/rss_smoke
+```
+
+Use a fresh output directory when repeating. Destination-machine checks remain
+required; `sm_120` kernels address the observed Torch incompatibility but do not
+prove all simulator/driver paths on an RTX 5070. No rendering or full campaign
+was tested with this image. Existing v1 results must not be resumed under a
+different native-runtime identity.
+
 # Executed validation — 2026-12-02
 
 Built in the `HCR_HardPact` worktree on `rescaled_qp_exps`, base commit
