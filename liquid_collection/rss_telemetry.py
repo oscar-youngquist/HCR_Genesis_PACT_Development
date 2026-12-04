@@ -11,6 +11,8 @@ class CohortTelemetry:
     def __init__(self,env,policy,qp,liquid,output,args,episodes):
         self.e,self.s,self.policy,self.qp,self.liquid=env,env.simulator,policy,qp,liquid
         self.output=output;self.n=env.num_envs;self.device=env.device
+        from .rss_terrain import TerrainTravel
+        self.terrain_travel=TerrainTravel(self.n,self.device,env.dt,**args.experiment['recording']['terrain_travel'])
         self.episode_ids=torch.tensor([x['episode_id'] for x in episodes],device=self.device)
         self.active=self.episode_ids>=0;self.done=torch.zeros_like(self.active)
         self.invalid=torch.zeros_like(self.active)
@@ -242,12 +244,18 @@ class CohortTelemetry:
         row['boundary_censored']=e.rss_outcome['boundary_censored'].clone() & self.active
         row['assigned_terrain_exposure']=~s._base_pos_out_of_bounds_buf.clone() & self.active
         row['assigned_terrain_family']=s._terrain_types.clone()
+        xy=row['position_world_m'][:,:2]
         if hasattr(s,'assigned_tile_bounds'):
-            # Actual grid exposure; -1 denotes border/outside generated terrain.
-            p=s._robot.get_pos();length=e.cfg.terrain.terrain_length;width=e.cfg.terrain.terrain_width
-            col=torch.floor(p[:,1]/width).long();inside=(p[:,0]>=0)&(p[:,0]<length)&(col>=0)&(col<5)
-            row['actual_terrain_family']=torch.where(inside,col,-1)
-        else:row['actual_terrain_family']=torch.full((self.n,),-1,device=self.device,dtype=torch.long)
+            from .rss_terrain import sample_base_terrain
+            terrain_row,col,height,valid=sample_base_terrain(xy,s._height_samples,e.cfg.terrain)
+        else:
+            terrain_row=col=torch.full((self.n,),-1,device=self.device,dtype=torch.long)
+            height=torch.full((self.n,),float('nan'),device=self.device)
+            valid=torch.zeros(self.n,device=self.device,dtype=torch.bool)
+        valid=valid&self.active&~self.invalid&~row['numerical_invalid']
+        row.update(actual_terrain_family=col,terrain_row=terrain_row,terrain_column=col,
+            terrain_surface_height_m=height,terrain_surface_valid=valid)
+        row.update(self.terrain_travel.update(xy,height,valid))
         for name,value in e.rss_reasons.items():row['termination_reason_'+name]=value.clone()
         from legged_gym.envs.go2.go2_hard_pact.grf import world_to_yaw_local
         for name,value in e.grf_processor.flattened_stages().items():row['grf_'+name+'_world_N']=value.clone()
@@ -259,11 +267,6 @@ class CohortTelemetry:
         if hasattr(self.policy,'nominal'):
             row['nominal_action']=self.policy.nominal;row['adaptive_action']=self.policy.adaptive
             row['adaptive_alpha']=torch.full((self.n,),getattr(self.policy.model,'adaptive_alpha',0.),device=self.device)
-        transition=getattr(e,'_pending_action_replay_transition',{}) or {}
-        for name in ('sampled_action_delay','delayed_action','delayed_action_source_valid'):
-            if name in transition:row[name]=transition[name].clone()
-        for name,value in getattr(e,'_hard_pact_control_parameters',{}).items():
-            if torch.is_tensor(value):row[name]=value.expand(self.n,-1).clone()
         self.controls.append(row)
         self.done.copy_(e.reset_buf.bool() & self.active)
 
@@ -271,6 +274,7 @@ class CohortTelemetry:
         self.active &= ~self.done
 
     def reset_slots(self,ids):
+        self.terrain_travel.reset(ids)
         # Discard only selected episode-local baselines, never pending recorded rows.
         current=self.liquid.state()
         for key,value in self.last_liquid.items():

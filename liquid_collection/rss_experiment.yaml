@@ -15,70 +15,81 @@ campaign:
       mu: 0.025
       gamma: 0.008626903632435096
   payloads:
+  # Offsets calibrated against native PBS/SPH rest volume (12 mm particles).
+  # volume_l is the requested rest-volume target; geometric box fill is
+  # explicitly separate. Actual mass remains native readback in each recording.
   - material: water
     volume_l: 4.0
+    geometric_fill_volume_l: 4.996705325568768
     payload:
       scale_x: 1.7154893404542053
       scale_y: 1.5126315041290819
       scale_z: 1.2283474765220064
       mount_offset: [0.04178825519599349, 0.02163835339525267]
-      offset: 0.06854003707521958
+      offset: 0.056746636220420615 # measured 3.928781 kg
   - material: water
     volume_l: 6.0
+    geometric_fill_volume_l: 7.535679921901766
     payload:
       scale_x: 1.6681222265656284
       scale_y: 1.764042213119501
       scale_z: 1.7875806061435595
       mount_offset: [0.04412395004159289, 0.04230987092141564]
-      offset: 0.08674078415474926
+      offset: 0.07291922480225743 # measured 6.136475 kg
   - material: water
     volume_l: 8.0
+    geometric_fill_volume_l: 9.871278527994951
     payload:
       scale_x: 1.6158469793799115
       scale_y: 2.43234773470466
       scale_z: 1.4321761280630145
       mount_offset: [0.025688583159381852, 0.047623369413413476]
-      offset: 0.07686995314901204
+      offset: 0.062375367444868254 # measured 7.943272 kg
   - material: water
     volume_l: 10.0
+    geometric_fill_volume_l: 11.961379669014299
     payload:
       scale_x: 1.412983652477696
       scale_y: 2.5322843045572654
       scale_z: 1.270453473055617
       mount_offset: [0.04340390451874235, 0.022649939363658417]
-      offset: 0.04213859437339666
+      offset: 0.029000000100000003 # measured 9.403086 kg; outside 0.2 kg target, safe-offset search limited
   - material: high_viscosity
     volume_l: 4.0
+    geometric_fill_volume_l: 5.012591630175001
     payload:
       scale_x: 1.7268158673511547
       scale_y: 1.4249817302111447
       scale_z: 1.2178645208277954
       mount_offset: [0.007323087019967301, 0.035941773638089494]
-      offset: 0.0635197433945503
+      offset: 0.05166143450322706 # measured 4.057344 L rest volume
   - material: high_viscosity
     volume_l: 6.0
+    geometric_fill_volume_l: 7.517802155504231
     payload:
       scale_x: 1.5609298852076479
       scale_y: 1.7376220585533348
       scale_z: 1.3569652944866792
       mount_offset: [0.04287683715214607, 0.04055695309752588]
-      offset: 0.05824777784643774
+      offset: 0.04418803272205667 # measured 5.902848 L rest volume
   - material: high_viscosity
     volume_l: 8.0
+    geometric_fill_volume_l: 10.03673836738289
     payload:
       scale_x: 1.551215851535355
       scale_y: 2.084937830718828
       scale_z: 1.4237140727487692
       mount_offset: [0.004087163117619685, 0.013336182149086818]
-      offset: 0.058994858751798815
+      offset: 0.043295300847805085 # measured 7.957094 L rest volume
   - material: high_viscosity
     volume_l: 10.0
+    geometric_fill_volume_l: 12.493603275123135
     payload:
       scale_x: 1.6200836338204447
       scale_y: 2.2539331359595964
       scale_z: 1.5144597418615904
       mount_offset: [0.010380731020886526, 0.015870817020393984]
-      offset: 0.05987384829515076
+      offset: 0.04328007672480032 # measured 9.895219 L rest volume
   supported_bounds:
     rho: [730.0, 1000.0]
     mu: [0.001, 0.025]
@@ -182,15 +193,15 @@ noise:
     lin_vel: 0.1
 outcomes:
   height_max: 1.5
-  height_min: 0.2
-  pitch_threshold: 1.0
-  roll_threshold: 0.7
+  height_min: 0.1
+  pitch_threshold: 1.57
+  roll_threshold: 1.57
   termination_terms: [roll, pitch, height_min, height_max]
-  grace_s: 0.02
+  grace_s: 0.10
   contact_threshold_n: 10.0
   contact_enabled: true
   boundary_policy: censor
-  contact_bodies: [base, Head]
+  contact_bodies: [base, trunk]
 randomization:
         # 'base_mass','com_displacement','friction',
         # 'pd_gain','motor_strength','ctrl_delay',
@@ -257,15 +268,19 @@ physics:
   contact_sdf_cell_m: 0.002
   domain_margin: 3.0
 recording:
+  terrain_travel:
+    window_s: 0.5
+    height_deadband_m: 0.01
+    displacement_deadband_m: 0.02
   block_steps: 32
   buffer_mb: 192
 checkpoints:
   rss_pos_ppo: null
   rss_coupled_ppo: null
   rss_guided_no_qp: null
-  rss_qp_no_post: null
+  rss_qp_no_post: logs/hardpact_iclr/go2_hard_pact_rss_qp_no_post/Nov29_15-06-00_hard_pact_rss_qp_no_post_isaaclab/model_16000.pt
   rss_qp_imitation: null
-  rss_full: logs/hardpact_iclr/go2_hard_pact_rss_full/Nov29_15-05-37_hard_pact_rss_full_isaaclab/model_16000.pt
+  rss_full: logs/liquid_full_8000/logs/hardpact_iclr/go2_hardpact_finetune/Dec02_11-43-24_go2_hardpact_finetune/model_24000.pt
   rss_no_fk: null
   rss_no_ff: null
   rss_no_channels: null

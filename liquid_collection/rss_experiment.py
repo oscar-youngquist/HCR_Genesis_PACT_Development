@@ -27,7 +27,11 @@ def write_effective_yaml(path,config):
     os.replace(temporary,path)
 
 def load_experiment(path=DEFAULT):
-    c=yaml.safe_load(Path(path).read_text())
+    return validate_experiment(yaml.safe_load(Path(path).read_text()))
+
+def validate_experiment(config):
+    """Validate/resolve input YAML and the final CLI-overridden configuration."""
+    c=copy.deepcopy(config)
     required={'campaign','terrain','commands','initial','noise','outcomes',
               'randomization','physics','recording','checkpoints'}
     if not isinstance(c,dict) or set(c)!=required:
@@ -75,7 +79,7 @@ def load_experiment(path=DEFAULT):
     if not volumes or len(set(volumes))!=len(volumes) or min(volumes)<=0:raise ValueError('Invalid volumes')
     seen=set()
     for row in campaign['payloads']:
-        if set(row)!={'material','volume_l','payload'}:raise ValueError('Invalid geometry row')
+        if not {'material','volume_l','payload'}<=set(row) or set(row)-{'material','volume_l','payload','geometric_fill_volume_l'}:raise ValueError('Invalid geometry row')
         key=(row['material'],row['volume_l'])
         if key in seen or key[0] not in names or key[1] not in volumes:raise ValueError('Duplicate/unknown geometry row')
         seen.add(key);payload=row['payload']
@@ -89,7 +93,9 @@ def load_experiment(path=DEFAULT):
             raise ValueError('Material differs across volumes')
         payload.update(campaign['materials'][key[0]])
         g=validate_payload(payload,p['mount_height'],p['particle_size'],p['safety_margin'],p['lid_overlap'])
-        if not math.isclose(1000*g['fill_box_volume'],key[1],abs_tol=1e-9,rel_tol=0):raise ValueError('Impossible requested geometric fill')
+        # Calibrated particle-mass fills explicitly declare their larger geometric
+        # box volume; legacy/default rows still require exact requested geometry.
+        if not math.isclose(1000*g['fill_box_volume'],row.get('geometric_fill_volume_l',key[1]),abs_tol=1e-9,rel_tol=0):raise ValueError('Impossible requested geometric fill')
         values=dict(payload,mount_x=payload['mount_offset'][0],mount_y=payload['mount_offset'][1])
         if any(not lo<=values[k]<=hi for k,(lo,hi) in campaign['supported_bounds'].items()):raise ValueError('Geometry outside configured bounds')
     if seen!={(n,v) for n in names for v in volumes}:raise ValueError('Missing fixed payload geometry')
@@ -100,6 +106,9 @@ def load_experiment(path=DEFAULT):
     for key in ('friction_range','joint_friction_range','joint_damping_range','joint_stiffness_range','joint_armature_range'):
         if min(ranges[key])<0:raise ValueError('Negative physical-property range')
     if c['recording']['block_steps']<1 or c['recording']['buffer_mb']<1:raise ValueError('Invalid recording limits')
+    travel=c['recording']['terrain_travel']
+    if travel['window_s']<=0 or min(travel['height_deadband_m'],travel['displacement_deadband_m'])<0:
+        raise ValueError('Invalid terrain travel window/deadbands')
     return c
 
 def experiment_hash(c):
@@ -152,6 +161,9 @@ def apply_experiment_args(args,c):
         setattr(args,key,value)
     c['randomization']['enabled']=list(args.randomize)
     for key in c['recording']:c['recording'][key]=getattr(args,key)
+    c['campaign']['payloads']=[row for row in c['campaign']['payloads']
+        if row['material'] in c['campaign']['materials'] and row['volume_l'] in c['campaign']['volumes_l']]
+    c=validate_experiment(c)
     args.experiment=c;args.experiment_sha256=experiment_hash(c)
 
 def randomization_settings(args):

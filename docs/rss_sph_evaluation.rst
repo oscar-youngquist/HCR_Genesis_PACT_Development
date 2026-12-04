@@ -232,6 +232,35 @@ recorded assignments and origins are authoritative. CLI ``--terrain flat`` is an
 explicit diagnostic alternative. Robot-only boundary teleport is disabled;
 boundary detection and any configured boundary termination remain observable.
 
+Terrain travel telemetry (control rate)
+--------------------------------------
+
+``terrain_row`` / ``terrain_column`` are zero-based generated-grid indices;
+``actual_terrain_family`` equals the column, including rows two and three.
+All three are -1 outside the generated grid (including the flat border).
+``terrain_surface_height_m`` is world-Z at the recorded base XY, interpolated
+from the existing heightfield's native Genesis triangle diagonal (00--11).
+Coordinates include the negative border origin and horizontal/vertical scales;
+this is terrain surface, not torso height or a downward contact query.
+``terrain_surface_valid`` masks inactive, numerical-invalid and outside samples.
+Raw base XY is available in ``position_world_m``.
+
+``recording.terrain_travel`` configures ``window_s: 0.5``,
+``height_deadband_m: 0.01`` and ``displacement_deadband_m: 0.02``.
+The window rounds up to complete control intervals. Bounded GPU history records
+endpoint ``terrain_window_height_change_m`` and net horizontal
+``terrain_window_displacement_m``. ``terrain_travel_class`` codes are
+-1 unavailable, 0 stationary, 1 level, 2 ascending, 3 descending.
+Displacement at or below its deadband is stationary; moving trajectories use
+the height deadband for level/ascent/descent. Every sample in the window must
+be valid; ``terrain_travel_valid`` is false during initial/reset history fill
+or after invalid samples. Internal tile crossings do not clear history.
+This reports net observed travel, not the terrain family's nominal direction;
+a reversal within the window can cancel displacement/height change.
+
+Only reassigned slots lose history. No additional simulator queries, physics
+steps, GPU-to-CPU synchronizations or QP solves are introduced.
+
 Impulse measurement and vectorization
 -------------------------------------
 
@@ -281,7 +310,10 @@ with its cohort directories when copying or merging results. Episode assignments
 and tapes remain in the scenario record, not duplicated in cohort metadata.
 Full source/effective environment dumps and duplicate source-hash lists are no
 longer stored; checkpoint identity, effective timing, realized-property checks,
-and resume/merge verification remain. Per-step telemetry is unchanged.
+and resume/merge verification remain. Control records omit repeated controller
+parameter tensors and action-delay bookkeeping. Physics records retain actual
+position targets and computed PD/feedforward/executed torques for performance
+and offline FK analysis; their calculation still uses the effective controller.
 
 Each cohort has ``metadata.json``, ``physics/``, ``control/`` and an atomic
 ``complete.json``. Each stream has a versioned shape/dtype ``schema.json``,
@@ -665,3 +697,62 @@ checkpoints found), moving multi-terrain episodes, real stair-face impacts,
 spill/ground-contact cases, native overflow induction, multi-machine numerical
 reproducibility and optional randomization overrides. CPU fixtures are not
 substitutes for these physical checks. Default five-env fidelity was not reduced.
+
+Water mass calibration (2026-12-03)
+-----------------------------------
+
+Water offsets now target native particle mass rather than exact geometric box
+volume. ``volume_l`` remains the requested water-equivalent target/filename;
+the optional row-level ``geometric_fill_volume_l`` explicitly declares the
+actual larger box fill and is checked against its dimensions. Rows without
+that field retain the exact-geometric-volume requirement. Native rest volume
+and mass are still read back independently. High-viscosity calibration is listed
+below; its density is unchanged.
+
+The installed Linux PBS-32 sampler and 12 mm SPH particles give::
+
+    target kg   original kg   revised kg    offset m              geometric L
+       4          3.106253      3.928781     0.056746636220420615    4.996705326
+       6          4.631040      6.136475     0.07291922480225743     7.535679922
+       8          6.483456      7.943272     0.062375367444868254    9.871278528
+      10          8.011008      9.403086     0.029000000100000003   11.961379669
+
+Original masses were calculated from native sampled particle counts and the
+installed solver's rest volume; revised masses were additionally verified by
+reading the built native SPH mass buffers on physical GPU 1. No dynamics or
+training was run for this calibration. The solver assigns each particle
+``0.8 * particle_size**3 * rho`` kg; PBS count changes are discrete and not
+strictly monotonic with offset. Density, resolution, container scales, mounts,
+and wall/lid clearance were not changed.
+
+The first three targets satisfy the requested 0.2 kg tolerance. The 10 kg target
+does not: a safe-offset search from 0.028 to 0.036 m in 1 mm increments found
+9.403086 kg as the closest result. This is not a proof of a global maximum.
+Do not label this case as an achieved 10 kg load. A larger container or a
+different fill parameterization would require a separate approved change.
+
+Calibration is specific to this native sampler/runtime and cache. Continue
+using recorded particle readback on other machines. Updated configuration and
+source hashes intentionally prevent merging/resuming the older geometric-fill
+campaign as though it used these calibrated offsets. Use a fresh output path.
+
+High-viscosity rest-volume calibration (2026-12-03)
+--------------------------------------------------
+
+The same installed native PBS sampler and built SPH mass-buffer check were
+used for high-viscosity fills. The target is rest volume ``1000 * sum(m/rho)``
+in litres, not mass in kg. Density remains 766.2783459103483 kg/m^3, with all
+other material properties, container dimensions, mounts, particle resolution,
+and clearance rules unchanged::
+
+    target L   original rest L   revised rest L   mass kg    offset m
+       4           3.191962          4.057344       3.109055   0.05166143450322706
+       6           4.788634          5.902848       4.523225   0.04418803272205667
+       8           6.234624          7.957094       6.097349   0.043295300847805085
+      10           8.004096          9.895219       7.582492   0.04328007672480032
+
+All four meet the 0.2 L tolerance. Geometric fill volumes are separately
+declared as 5.012591630, 7.517802156, 10.036738367, and 12.493603275 L.
+This was an initialization/readback check on physical GPU 1, not a dynamics
+rollout or stability test. Sampler/runtime/cache portability limitations from
+the water calibration apply equally here.

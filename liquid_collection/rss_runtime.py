@@ -384,6 +384,11 @@ def run_cohort(args, manifest, cohort):
             metadata['native_impulse_interop']='Genesis ti_to_torch zero-copy views + owned before buffers' if capture.views is not None else 'Genesis ti_to_torch owned-copy fallback'
             atomic_json(output/'metadata.json',metadata)
             telemetry=CohortTelemetry(env,policy,qp,capture,output,args,episodes)
+            metadata['terrain_travel']=dict(**args.experiment['recording']['terrain_travel'],
+                effective_window_s=telemetry.terrain_travel.duration,
+                codes={'unavailable':-1,'stationary':0,'level':1,'ascending':2,'descending':3},
+                surface='triangle-interpolated heightfield [x,y], diagonal 00-11; world origin (-border_size,-border_size)',
+                displacement='net horizontal displacement between window endpoints; all samples must be valid')
             env.telemetry=telemetry
             env.defer_resets=True
             def owned_reset_state():

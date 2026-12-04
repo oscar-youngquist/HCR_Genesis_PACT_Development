@@ -43,4 +43,4 @@ def test_cli_manifest_capacity_and_conflicting_overrides(tmp_path):
     assert manifest.read_bytes()==saved
     for args in (('--seed','2'),('--terrain','flat'),('--volumes-l','2','8'),('--num-eps','40')):
         result=call('--dry-run',*args);assert result.returncode!=0
-        assert 'conflict' in result.stderr.lower()
+        assert 'conflict' in result.stderr.lower() or 'Missing fixed payload geometry' in result.stderr

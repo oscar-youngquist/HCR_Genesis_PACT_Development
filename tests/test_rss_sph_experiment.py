@@ -10,6 +10,26 @@ import yaml
 from liquid_collection.rss_experiment import load_experiment,experiment_hash,result_name,apply_experiment_args,randomization_settings
 from liquid_collection.rss_rounds import sync_command_observations,EpisodeQueue
 
+@pytest.mark.parametrize('material',['water','high_viscosity'])
+def test_mass_calibrated_geometry_is_explicit_and_validated(tmp_path,material):
+    from liquid_collection.rss_experiment import validate_experiment,write_effective_yaml
+    from liquid_collection.rss_scenarios import create_manifest,validate_manifest
+    c=load_experiment(); rows=c['campaign']['payloads']
+    water=[r for r in rows if r['material']==material]
+    assert len(water)==4
+    assert all(r['geometric_fill_volume_l']>r['volume_l'] for r in water)
+    path=tmp_path/'experiment.yaml';write_effective_yaml(path,c)
+    assert experiment_hash(load_experiment(path))==experiment_hash(c)
+    m=create_manifest(fixed_payloads=rows,material_profiles=c['campaign']['materials'])
+    validate_manifest(m)
+    selected=[x for x in m['cohorts'] if x['material_profile']==material]
+    assert [x['requested_fill_volume_l'] for x in selected]==[4,6,8,10]
+    assert [x['geometric_fill_volume_l'] for x in selected]==pytest.approx([r['geometric_fill_volume_l'] for r in water])
+    bad=copy.deepcopy(c);bad['campaign']['payloads'][0]['geometric_fill_volume_l']+=.1
+    with pytest.raises(ValueError,match='geometric fill'):validate_experiment(bad)
+    bad=copy.deepcopy(c);bad['campaign']['payloads'][0].pop('geometric_fill_volume_l')
+    with pytest.raises(ValueError,match='geometric fill'):validate_experiment(bad)
+
 def test_command_views_rebuild_and_reassigned_rows():
     e=SimpleNamespace(num_obs=57,commands=torch.zeros(2,4),commands_scale=torch.tensor([1.,1.,.25]),
         obs_buf=torch.zeros(2,57),obs_history_deque=deque([torch.ones(2,57),torch.zeros(2,57)],maxlen=2))
@@ -50,6 +70,20 @@ def test_shared_source_inventory_tamper_and_effective_yaml(tmp_path):
     path=tmp_path/'experiment.yaml';write_effective_yaml(path,args.experiment)
     assert experiment_hash(load_experiment(path))==args.experiment_sha256
     assert load_experiment(path)['campaign']['seed']==42
+
+def test_volume_subset_complete_resolution_and_reload(tmp_path):
+    from liquid_collection.rss_experiment import write_effective_yaml
+    c=load_experiment();a=SimpleNamespace(volumes_l=[4.])
+    apply_experiment_args(a,c)
+    assert len(a.experiment['campaign']['payloads'])==2
+    assert {r['volume_l'] for r in a.experiment['campaign']['payloads']}=={4.}
+    path=tmp_path/'effective.yaml';write_effective_yaml(path,a.experiment)
+    assert experiment_hash(load_experiment(path))==a.experiment_sha256
+    assert len(c['campaign']['payloads'])==8
+    with pytest.raises(ValueError,match='Missing fixed payload geometry'):
+        apply_experiment_args(SimpleNamespace(volumes_l=[3.]),c)
+    with pytest.raises(ValueError,match='cadence'):
+        apply_experiment_args(SimpleNamespace(command_interval_s=0.),c)
 
 def test_yaml_geometry_profiles_counts_names_and_capacity():
     from liquid_collection.rss_scenarios import create_manifest
@@ -164,15 +198,15 @@ def test_orchestrator_empty_interruption_resume_and_report(tmp_path,monkeypatch)
     from legged_gym.scripts import play_eval_liquid_sph as cli
     from liquid_collection import rss_scenarios as scenarios
     from liquid_collection.rss_storage import TensorChunkWriter
-    c=load_experiment();c['campaign']['volumes_l']=[4]
+    c=load_experiment()
     c['campaign']['materials']={'water':c['campaign']['materials']['water']}
-    c['campaign']['payloads']=c['campaign']['payloads'][:1];c['terrain']['families']=['rough']
+    c['campaign']['payloads']=c['campaign']['payloads'][:4];c['terrain']['families']=['rough']
     config=tmp_path/'experiment.yaml';config.write_text(yaml.safe_dump(c))
     checkpoint=tmp_path/'model.pt';checkpoint.write_bytes(b'fake CPU fixture')
     (tmp_path/'hard_pact_resolved_config.json').write_text(json.dumps({'environment':{'resolved':{}}}))
     out=tmp_path/'run';manifest=out/'scenarios.json'
     argv=['test','--experiment-config',str(config),'--checkpoint',str(checkpoint),
-          '--output',str(out),'--episode-repetitions','1','--episode-length-s','.02']
+          '--output',str(out),'--volumes-l','4','--episode-repetitions','1','--episode-length-s','.02']
     monkeypatch.setattr(sys,'argv',argv+['--manifest-only']);cli.main()
     args=cli.parser().parse_args(argv[1:]);apply_experiment_args(args,c)
     monkeypatch.setattr(scenarios,'source_contract',lambda:{'test':'same'})
@@ -190,6 +224,7 @@ def test_orchestrator_empty_interruption_resume_and_report(tmp_path,monkeypatch)
         meta.update(source_contract={'file':'source_contract.json','sha256':scenarios.sha(out/'source_contract.json')},
             experiment_yaml_file='../experiment.yaml',experiment_yaml_sha256=scenarios.sha(out/'experiment.yaml'))
         assert load_experiment(out/'experiment.yaml')['campaign']['episode_length_s']==.02
+        assert len(load_experiment(out/'experiment.yaml')['campaign']['payloads'])==1
         d.mkdir();scenarios.atomic_json(d/'metadata.json',meta)
         row=dict(episode_id=torch.tensor([0]),control_id=torch.tensor([0]),valid_episode=torch.tensor([True]),
             terminal=torch.tensor([True]),velocity_body_m_s=torch.zeros(1,3),omega_body_rad_s=torch.zeros(1,3),

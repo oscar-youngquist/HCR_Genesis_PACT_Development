@@ -1,4 +1,62 @@
 """Evaluation-only geometry. Production terrain generation is untouched."""
+import math
+import torch
+
+
+def sample_base_terrain(xy,heightfield,cfg):
+    """World XY -> heightfield [x,y], whose world origin is (-border,-border).
+
+    Piecewise-linear surface matching Genesis's (00,11,01)/(00,10,11)
+    triangles. The installed Terrain builder does not shift steep vertices.
+    Border samples are deliberately unavailable even if the heightfield has them.
+    """
+    finite=torch.isfinite(xy).all(-1)
+    safe=torch.where(finite[:,None],xy,torch.zeros_like(xy))
+    row=torch.floor(safe[:,0]/cfg.terrain_length).long()
+    col=torch.floor(safe[:,1]/cfg.terrain_width).long()
+    inside=finite&(row>=0)&(row<cfg.num_rows)&(col>=0)&(col<cfg.num_cols)
+    grid=(safe+cfg.border_size)/cfg.horizontal_scale
+    index=torch.floor(grid).long()
+    covered=(index[:,0]>=0)&(index[:,1]>=0)&(index[:,0]<heightfield.shape[0]-1)&(index[:,1]<heightfield.shape[1]-1)
+    x=index[:,0].clamp(0,heightfield.shape[0]-2);y=index[:,1].clamp(0,heightfield.shape[1]-2)
+    frac=(grid-index).clamp(0,1);a,b=frac.unbind(-1)
+    z=torch.where(a>=b,(1-a)*heightfield[x,y]+(a-b)*heightfield[x+1,y]+b*heightfield[x+1,y+1],
+                  (1-b)*heightfield[x,y]+(b-a)*heightfield[x,y+1]+a*heightfield[x+1,y+1])*cfg.vertical_scale
+    valid=inside&covered&torch.isfinite(z)
+    return torch.where(inside,row,-1),torch.where(inside,col,-1),torch.where(valid,z,float('nan')),valid
+
+
+class TerrainTravel:
+    """Bounded control-rate history. Codes: -1 unavailable, 0 still, 1 level,
+    2 ascending, 3 descending. Net XY displacement; all window samples valid.
+    """
+    def __init__(self,n,device,dt,window_s=.5,height_deadband_m=.01,displacement_deadband_m=.02):
+        self.steps=max(1,math.ceil(window_s/dt));self.duration=self.steps*dt
+        self.height_deadband=height_deadband_m;self.displacement_deadband=displacement_deadband_m
+        self.xy=torch.zeros(self.steps+1,n,2,device=device)
+        self.height=torch.zeros(self.steps+1,n,device=device)
+        self.valid=torch.zeros(self.steps+1,n,device=device,dtype=torch.bool)
+        self.index=0
+
+    def reset(self,ids):
+        self.valid[:,ids]=False
+
+    def update(self,xy,height,valid):
+        i=self.index;old=(i+1)%len(self.valid)
+        valid=valid&torch.isfinite(xy).all(-1)&torch.isfinite(height)
+        self.xy[i]=xy.detach();self.height[i]=height.detach();self.valid[i]=valid
+        ready=self.valid.all(0)
+        dh=height-self.height[old];distance=(xy-self.xy[old]).norm(dim=-1)
+        moving=distance>self.displacement_deadband
+        code=torch.zeros_like(distance,dtype=torch.long)
+        code=torch.where(moving,1,code)
+        code=torch.where(moving&(dh>self.height_deadband),2,code)
+        code=torch.where(moving&(dh< -self.height_deadband),3,code)
+        self.index=old
+        return dict(terrain_travel_class=torch.where(ready,code,-1),terrain_travel_valid=ready,
+            terrain_window_height_change_m=torch.where(ready,dh,float('nan')),
+            terrain_window_displacement_m=torch.where(ready,distance,float('nan')))
+
 def corridor_bounds(origins,tile,rows):
     """Start in row zero; permit forward traversal of all same-family rows."""
     lower=origins[...,:2]-tile/2

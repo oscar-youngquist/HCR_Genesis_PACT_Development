@@ -209,7 +209,7 @@ def create_manifest(num_eps=None,num_envs=5,seconds=10.,seed=1,bins=4,
                     if len(matches)!=1:raise ValueError('Missing/duplicate fixed payload')
                     p=copy.deepcopy(matches[0]['payload'])
                     g=validate_payload(p,mount_height,particle_size,safety_margin,lid_overlap)
-                    if not math.isclose(g['fill_box_volume']*1000,volume,abs_tol=1e-9,rel_tol=0):raise ValueError('Fixed volume mismatch')
+                    if not math.isclose(g['fill_box_volume']*1000,matches[0].get('geometric_fill_volume_l',volume),abs_tol=1e-9,rel_tol=0):raise ValueError('Fixed volume mismatch')
                     break
                 p=dict(profile,**{k:rng.uniform(*bounds[k]) for k in ('scale_x','scale_y','scale_z')})
                 p['mount_offset']=[rng.uniform(*bounds[k]) for k in ('mount_x','mount_y')]
@@ -235,11 +235,13 @@ def create_manifest(num_eps=None,num_envs=5,seconds=10.,seed=1,bins=4,
                         initial_xy=[er.uniform(*initial_xy_range),er.uniform(*initial_xy_range)],initial_yaw=er.uniform(*initial_yaw_range),commands=tape))
             cohorts.append(dict(cohort_id=cid,seed=rng.randrange(2**31),episodes=ids,material_profile=name,
                 requested_fill_volume_l=volume,geometric_fill_volume_l=g['fill_box_volume']*1000,payload=p,geometry=g))
+            if fixed_payloads is not None and 'geometric_fill_volume_l' in matches[0]:
+                cohorts[-1]['declared_geometric_fill_volume_l']=matches[0]['geometric_fill_volume_l']
     return dict(version=VERSION,seed=seed,num_eps=total,episode_length_s=seconds,
         design=dict(campaign='fixed',volumes_l=list(volumes_l),material_profiles=profiles,repetitions=repetitions,
             families=list(families),difficulty=difficulty,payload_bounds=bounds,initial_xy_range=list(initial_xy_range),initial_yaw_range=list(initial_yaw_range)),
         particle_size=particle_size,native_substeps=40,mount_height=mount_height,lid_overlap=lid_overlap,distinct_payload_samples=len(cohorts),
-        volume_interpretation='exact geometric fill; native rest volume/mass read separately',
+        volume_interpretation='requested target and explicitly declared geometric fill; native rest volume/mass read separately',
         sampling='water preset and one sampled high-viscosity material, fixed across volumes; NOT viscosity isolation',
         commands=dict(vx=list(commands[0]),vy=list(commands[1]),heading=list(commands[2]),cadence_s=command_interval_s),cohorts=cohorts,episodes=episodes)
 
@@ -252,7 +254,7 @@ def validate_manifest(m):
         g=validate_payload(c['payload'],m['mount_height'],m['particle_size'])
         if not math.isclose(g['fill_box_volume']*1000,c['geometric_fill_volume_l']): raise ValueError('Volume mismatch')
         if m['design']['campaign']=='fixed':
-            if not math.isclose(c['geometric_fill_volume_l'],c['requested_fill_volume_l'],rel_tol=0,abs_tol=1e-9):raise ValueError('Requested volume changed')
+            if not math.isclose(c['geometric_fill_volume_l'],c.get('declared_geometric_fill_volume_l',c['requested_fill_volume_l']),rel_tol=0,abs_tol=1e-9):raise ValueError('Requested volume changed')
             if any(c['payload'][k]!=v for k,v in m['design']['material_profiles'][c['material_profile']].items()):raise ValueError('Material changed across volumes')
         for eid in c['episodes']:
             if m['episodes'][eid]['cohort']!=c['cohort_id']:raise ValueError('Wrong cohort identity')
