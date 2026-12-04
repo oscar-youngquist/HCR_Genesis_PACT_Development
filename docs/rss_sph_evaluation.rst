@@ -756,3 +756,22 @@ declared as 5.012591630, 7.517802156, 10.036738367, and 12.493603275 L.
 This was an initialization/readback check on physical GPU 1, not a dynamics
 rollout or stability test. Sampler/runtime/cache portability limitations from
 the water calibration apply equally here.
+
+Terminal progress
+-----------------
+
+All launchers print ``CAMPAIGN`` messages for payload initialization, verified
+episode counts (including resumed episodes), and final report location.
+During collection, ``PROGRESS`` lines show a 24-character bar, completed
+episodes, control count, actual simulated environment-seconds, elapsed time,
+and approximate remaining time for the current payload cohort. Set
+``--progress-interval-s 30`` for less frequent output (default: 10 wall seconds).
+Interactive terminals overwrite one progress line, ending it when the payload
+completes. Long lines are shortened to fit the terminal width without wrapping.
+Redirected/non-interactive output uses ordinary flushed lines for readable job logs.
+No additional terminal log file is created.
+
+Progress credits completed episodes, including early failures, plus elapsed
+fractions of active episodes. ETA extrapolates that rate and excludes scene
+startup; early failures and uneven slot completion can change it. It is not a
+success rate or a whole-campaign ETA. Episode exposure is counted independently.

@@ -61,6 +61,7 @@ def parser():
     p.add_argument('--block-steps', type=int)
     p.add_argument('--buffer-mb', type=int)
     p.add_argument('--smoke-checks', action='store_true', help='Before recording, verify selected reset isolation; evaluation only')
+    p.add_argument('--progress-interval-s',type=float,default=10.,help='Terminal progress interval in wall seconds (default 10)')
     return p
 
 
@@ -124,6 +125,7 @@ def main():
         if existing is not None and getattr(args,name)!=saved_value:
             raise ValueError(f'Explicit {name} conflicts with immutable manifest')
     import math
+    if not math.isfinite(args.progress_interval_s) or args.progress_interval_s<=0:raise ValueError('Positive finite progress interval required')
     if min(args.num_envs,args.episode_repetitions,args.block_steps,args.buffer_mb)<1 or not math.isfinite(args.episode_length_s) or args.episode_length_s<=0:
         raise ValueError('Positive finite counts, duration and recording limits required')
     if any(v is not None and (not math.isfinite(v) or v<=0) for v in (args.kp,args.kd,args.motor_strength)) or (args.delay_steps is not None and args.delay_steps<0):
@@ -215,7 +217,12 @@ def main():
                 or saved.get('evaluation_settings')!=evaluation_settings(args)
                 or saved_sources!=current_sources):
             raise ValueError('Resume provenance/settings mismatch (legacy incomplete smoke outputs are not resumable)')
-    for cohort in cohorts:
+    campaign_started=time.monotonic();campaign_done=0
+    campaign_total=sum(len(c['episodes']) for c in cohorts)
+    for cohort_number,cohort in enumerate(cohorts,1):
+        print(f'CAMPAIGN {args.approach} payload={cohort_number}/{len(cohorts)} '
+              f'{cohort["requested_fill_volume_l"]:g}L {cohort["material_profile"]} '
+              f'episodes_verified={campaign_done}/{campaign_total} phase=checking',flush=True)
         output=args.output/result_name(cohort,args.approach,args.seed)
         recovered=set()
         for previous in sorted(args.output.glob(output.name+'.interrupted-*')):
@@ -232,7 +239,8 @@ def main():
             from liquid_collection.rss_storage import recoverable_episodes, verified
             if not all(verified(output/k) for k in ('physics','control')) or set(recoverable_episodes(output,4))!=set(saved['episode_ids']):
                 raise ValueError('Incomplete/corrupt terminal physics or control records')
-            print(f"SKIP complete cohort {cohort['cohort_id']}",flush=True);continue
+            campaign_done+=len(cohort['episodes'])
+            print(f"SKIP complete cohort {cohort['cohort_id']} episodes_verified={campaign_done}/{campaign_total}",flush=True);continue
         if output.exists():
             if not args.resume:raise FileExistsError(output)
             # Retain fully durable terminal episodes; restart only unfinished
@@ -250,13 +258,20 @@ def main():
             while output.with_name(output.name+f'.interrupted-{suffix}').exists():suffix+=1
             output.rename(output.with_name(output.name+f'.interrupted-{suffix}'))
         if recovered==set(cohort['episodes']):
+            campaign_done+=len(cohort['episodes'])
             print(f'SKIP durable episodes in interrupted cohort {cohort["cohort_id"]}',flush=True);continue
         command=[sys.executable,str(Path(__file__).resolve()),*sys.argv[1:],'--worker-cohort',str(cohort['cohort_id'])]
         if recovered:command+=['--skip-episode-ids',*[str(i) for i in sorted(recovered)]]
+        print(f'CAMPAIGN phase=initializing resumed_episodes={len(recovered)}; scene construction may take several minutes',flush=True)
         print('RUN '+ ' '.join(command),flush=True)
         subprocess.run(command,cwd=ROOT,check=True)
+        campaign_done+=len(cohort['episodes'])
+        from liquid_collection.rss_progress import duration
+        print(f'CAMPAIGN episodes_verified={campaign_done}/{campaign_total} '
+              f'elapsed={duration(time.monotonic()-campaign_started)}',flush=True)
     from liquid_collection.rss_report import summarize
     summarize(args.output)
+    print(f'CAMPAIGN COMPLETE episodes={campaign_done}/{campaign_total} report={args.output / "episodes.csv"}',flush=True)
 
 
 if __name__=='__main__':main()

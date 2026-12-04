@@ -401,6 +401,12 @@ def run_cohort(args, manifest, cohort):
             reset_audits=[]
             frozen={name:value.detach().clone() for name,value in policy.model.named_parameters()}
             torch.cuda.synchronize();torch.cuda.reset_peak_memory_stats();started=time.perf_counter()
+            from .rss_progress import EpisodeProgress
+            progress=EpisodeProgress(f'{args.approach} cohort={cohort["cohort_id"]} '
+                f'{cohort["requested_fill_volume_l"]:g}L {cohort["material_profile"]}',
+                len(all_episodes)-len(args.skip_episode_ids),env.num_envs,ticks-1,env.dt,
+                interval=args.progress_interval_s)
+            progress.emit(force=True)
             # Worst case all episodes sequential; early failures reuse capacity.
             for step in range((ticks-1)*len(all_episodes)):
                 telemetry.start_control(step)
@@ -432,6 +438,8 @@ def run_cohort(args, manifest, cohort):
                     torch.cuda.synchronize()
                     startup['first_control_step_including_compilation_s']=time.perf_counter()-started
                 finished=telemetry.done.nonzero().flatten().tolist()
+                progress.advance([e is not None for e in queue.slots],finished)
+                progress.emit(force=progress.completed==progress.total)
                 if finished:
                     if args.smoke_checks:
                         # Reset the JUST completed scenario to its saved fresh
@@ -455,7 +463,6 @@ def run_cohort(args, manifest, cohort):
                     if args.smoke_checks:
                         fresh=owned_reset_state()
                         for target,value in zip(initial_reset_state,fresh):target[ids]=value[ids]
-                if (step+1)%50==0:print(f'PROGRESS cohort={cohort["cohort_id"]} completed={len(queue.completed)}/{len(all_episodes)-len(args.skip_episode_ids)} controls={step+1}',flush=True)
             if queue.active:raise RuntimeError('Episode queue did not drain')
             torch.cuda.synchronize();metadata['collection_seconds']=time.perf_counter()-started
             metadata['peak_torch_allocated_bytes']=torch.cuda.max_memory_allocated()
