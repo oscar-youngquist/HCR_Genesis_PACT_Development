@@ -1,5 +1,6 @@
 """Bounded frozen-policy study. Sequential subprocesses, no training or job control."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,12 @@ ROOT=Path(__file__).resolve().parents[2]
 
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__)
+    p=argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
+    p.add_argument('--run',type=Path,default=ROOT/'logs/b1z1/b1z1_pact_lab/Nov26_10-36-04_b1z1_pact_improved')
+    p.add_argument('--checkpoint',default='23200')
+    p.add_argument('--prior-bundle',type=Path,default=ROOT/'analysis/pilot_targeted_nov26_results.zip')
+    p.add_argument('--reference-study',type=Path,help='Reuse prior long-hold/environment scenario selections for matched comparisons')
+    p.add_argument('--preflight-only',action='store_true',help='Validate checkpoint/config/inference for each protocol on CPU, without physics')
     p.add_argument('--output-dir',type=Path,required=True)
     p.add_argument('--gpu',default='cuda:1');p.add_argument('--num-envs',type=int,default=8)
     p.add_argument('--native-episodes',type=int,default=32)
@@ -20,15 +26,27 @@ def main():
     p.add_argument('--sampling-factorial',action='store_true',help='Run both intermediate modes even below the absolute materiality trigger')
     p.add_argument('--environment-comparison',action='store_true',help='Also replay the selected scripted cases with native non-joint settings')
     args=p.parse_args();out=args.output_dir.resolve();out.mkdir(parents=True,exist_ok=True)
+    from eval_b1z1_pilot_compliance import util
+    checkpoint,_=util.resolve_checkpoint(args.run,args.checkpoint)
+    with checkpoint.open('rb') as stream:checkpoint_hash=hashlib.file_digest(stream,'sha256').hexdigest()
     ledger=json.loads((out/'execution.json').read_text()) if (out/'execution.json').exists() else []
+    for destination in out.iterdir():
+        if (destination/'COMPLETE').exists():
+            metadata=json.loads((destination/'metadata.json').read_text())
+            if metadata['checkpoint_sha256']!=checkpoint_hash:
+                raise ValueError('Output directory contains another checkpoint; use a new study directory')
     (out/'COLLECTION_COMPLETE').unlink(missing_ok=True)
     env=dict(os.environ,SIMULATOR='isaaclab_b1z1_pact',PYTHONPATH=str(ROOT),OMP_NUM_THREADS='1',TORCHINDUCTOR_COMPILE_THREADS='1')
     def run(name,flags):
         destination=out/name
         command=[sys.executable,'-u',str(ROOT/'legged_gym/scripts/eval_b1z1_pilot_compliance.py'),
-            '--checkpoint','23200','--gpu',args.gpu,'--num-envs',str(args.num_envs),'--headless',
+            '--run',str(args.run.resolve()),'--checkpoint',args.checkpoint,'--prior-bundle',str(args.prior_bundle.resolve()),
+            '--gpu',args.gpu,'--num-envs',str(args.num_envs),'--headless',
             '--seeds',*[str(s) for s in args.seeds],'--output-dir',str(destination),*flags]
+        if args.preflight_only:command.append('--validate-only')
         if (destination/'COMPLETE').exists():
+            metadata=json.loads((destination/'metadata.json').read_text())
+            if metadata['checkpoint_sha256']!=checkpoint_hash:raise ValueError('Completed output belongs to a different checkpoint')
             ledger.append(dict(name=name,status='preserved_completed',command=command))
         else:
             if destination.exists():raise RuntimeError(f'Preserve incomplete attempt; choose a new root: {destination}')
@@ -40,6 +58,11 @@ def main():
             (out/'execution.json').write_text(json.dumps(ledger,indent=2))
             if result.returncode:raise RuntimeError(f'{name} failed; see preserved log/ERROR.txt')
         return destination
+    if args.preflight_only:
+        for mode in ('original-controls','native','matrix'):
+            run('preflight_'+mode,['--diagnostic-mode',mode])
+        (out/'PREFLIGHT_COMPLETE').write_text('CPU contract/inference checks only; no robot trajectories collected.\n')
+        return
     run('original_controls',['--diagnostic-mode','original-controls'])
     modes={}
     for name,latent,actions in [('native_sample_sample','sample','sample'),('native_mean_mean','mean','mean')]:
@@ -65,7 +88,12 @@ def main():
             grouped.setdefault(row['condition'],[]).append(float(row['reference_rmse_m']))
     ordered=sorted(grouped,key=lambda k:(np.mean(grouped[k]),k))
     selection=list(dict.fromkeys([ordered[0],ordered[-1]])) if ordered else []
+    if args.reference_study:
+        selection=json.loads((args.reference_study/'decisions.json').read_text())['duration_selection']['conditions']
+        if not selection or set(selection)-set(grouped):raise ValueError('Prior scenario selection is unavailable in current matrix')
     decision['duration_selection']=dict(conditions=selection,rule='Lowest and highest mean compliant-axis plateau RMSE; lexical ties. All original attempts retained.')
+    if args.reference_study:
+        decision['duration_selection'].update(rule='Reuse prior study selections, independent of current performance',source=str(args.reference_study.resolve()))
     if selection:run('matrix_long_hold',['--diagnostic-mode','matrix','--plateau-s','4','--scenario-names',*selection])
     native_good=min(means)<.15 and min(failure)<.1
     controlled_poor=any(np.mean(v)>.15 for v in grouped.values())

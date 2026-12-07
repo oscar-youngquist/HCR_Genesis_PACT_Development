@@ -21,13 +21,17 @@ spec=importlib.util.spec_from_file_location('pilot_targeted_eval',ROOT/'legged_g
 targeted=importlib.util.module_from_spec(spec);spec.loader.exec_module(targeted)
 spec=importlib.util.spec_from_file_location('pilot_frozen_diagnostics',ROOT/'legged_gym/utils/pilot_frozen_diagnostics.py')
 diagnostics=importlib.util.module_from_spec(spec);spec.loader.exec_module(diagnostics)
+spec=importlib.util.spec_from_file_location('pilot_dico_eval',ROOT/'legged_gym/utils/pilot_dico_eval.py')
+dico=importlib.util.module_from_spec(spec);spec.loader.exec_module(dico)
 
 
 def parser():
-    p=argparse.ArgumentParser(description=__doc__)
+    p=argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
     p.add_argument('--run',type=Path)
     p.add_argument('--targeted',action='store_true',help='Explicit 26-condition XYZ study with fixed paired initializations')
-    p.add_argument('--diagnostic-mode',choices=['original-controls','matrix','native'])
+    p.add_argument('--diagnostic-mode',choices=['original-controls','matrix','native','dico'])
+    p.add_argument('--method',default='b1z1_pact',help='Registered task; multi-method support requires --diagnostic-mode dico')
+    p.add_argument('--manifest',type=Path,help='DiCo shared manifest: create once if absent, otherwise validate and replay exactly')
     p.add_argument('--scenario-names',nargs='+',help='Explicit subset of diagnostic scenario records')
     p.add_argument('--plateau-s',type=float,default=2.)
     p.add_argument('--native-episodes',type=int,default=32)
@@ -35,7 +39,7 @@ def parser():
     p.add_argument('--actions',choices=['mean','sample'],default='mean')
     p.add_argument('--native-environment',action='store_true',help='Saved non-joint settings with scripted commands/loads')
     p.add_argument('--prior-bundle',type=Path,default=ROOT/'analysis/pilot_targeted_nov26_results.zip')
-    p.add_argument('--repetitions',type=int,default=3)
+    p.add_argument('--repetitions','--trials-per-condition',type=int,default=3)
     p.add_argument('--force-n',type=float,default=40.)
     p.add_argument('--compliant-coefficient',type=float,default=1.)
     p.add_argument('--checkpoint');p.add_argument('--seeds',type=int,nargs='+')
@@ -184,6 +188,10 @@ def make_environment_class(base,c):
                 self.ee_force_ext_world.copy_(rotate_yaw(local,yaw))
             if not c.get('native_playback'): self.simulator.apply_ee_force(self.ee_force_ext_world)
             if self.capture:
+                if c.get('diagnostic_mode')=='dico':
+                    self.dico_eta_start=self.compliance.reference.eta.clone()
+                    if c['windows']['baseline'][0]<=self.eval_time<c['windows']['baseline'][1]:
+                        self.dico_probes=dico.preload_probes(self)
                 self.before_reference_count=self.compliance.wrench_count.clone()
                 self.force_start=self.ee_force_ext_world.clone()
                 self.ee_start=self.simulator.ee_pos.clone()
@@ -228,12 +236,33 @@ def make_environment_class(base,c):
                 reference_advances=self.compliance.wrench_count-self.before_reference_count).items()}
             if c.get('diagnostic_mode'):
                 self.transition['interaction_family']=self.interactions.family.detach().clone()
+                if hasattr(self.interactions,'target_family'):
+                    family=self.interactions.target_family.detach().clone()
+                    self.transition['legacy_interaction_family']=self.transition['interaction_family'].clone()
+                    self.transition['profile_finetune_family']=family
+                    self.transition['profile_finetune_bin']=self.interactions.bin.detach().clone()
+                    self.transition['interaction_family']=torch.where(family>=0,5+family,self.transition['interaction_family'])
                 self.transition['gait_phase']=self.gait_indices.detach().clone()
                 self.transition['ee_velocity_world']=s._robot.data.body_lin_vel_w[:,s._gripper_index].detach().clone()
                 # Lab's legacy body_lin_vel_w alias is CoM velocity. Preserve it
                 # as recorded, but expose the link-origin velocity separately.
                 self.transition['ee_link_velocity_world']=s.ee_vel.detach().clone()
                 self.transition['arm_joint_margins']=torch.minimum(s.dof_pos[:,12:18]-limits[:,12:18,0],limits[:,12:18,1]-s.dof_pos[:,12:18]).detach().clone()
+            if c.get('diagnostic_mode')=='dico':
+                import math
+                from legged_gym.envs.b1z1.directional_compliance import signed_response,smooth,world_position
+                cc=self.cfg.compliance
+                eq=signed_response(ref.combined_wrench,self.compliance.profile[:,6:],cc.base_gain)
+                requested=self.commands[:,:3]+self.dico_eta_start*math.exp(-self.dt/cc.base_time_constant)+eq*(-math.expm1(-self.dt/cc.base_time_constant))
+                selected=self.compliance.reference.diagnostics['selected_coefficients']
+                stiffness=smooth(1-selected/cc.stiffness_threshold) if cc.stiffness_gate else torch.zeros_like(selected)
+                stiffness*=self.force_task_requested.abs()>cc.force_threshold
+                self.transition.update({k:v.detach().clone() for k,v in dict(
+                    reference_world=world_position(ref.position,s.base_pos,yaw),
+                    recruited_force_task=self.force_task_requested*ref.gates,stiffness_gate=stiffness,
+                    direct_reference_wrench=ref.torso_wrench,recruited_reference_wrench=ref.ee_wrench,
+                    combined_reference_wrench=ref.combined_wrench,base_requested=requested,
+                    base_saturated=(requested-ref.base).abs()>1e-6,**self.dico_probes).items()})
             if self.compliance.reference.collect_diagnostics:
                 self.transition.update({'reference_stage_'+k:v.detach().clone()
                     for k,v in self.compliance.reference.diagnostics.items()})
@@ -244,7 +273,12 @@ def main(argv=None):
     args=parser().parse_args(argv)
     if args.diagnostic_mode:
         args.targeted=True
-    if args.seeds is None:args.seeds=[0] if args.targeted else [0,1,2]
+    if args.seeds is None:args.seeds=[0] if args.targeted and args.diagnostic_mode!='dico' else [0,1,2]
+    if args.method!='b1z1_pact' and args.diagnostic_mode!='dico':raise ValueError('Other methods require the explicit DiCo protocol')
+    if args.diagnostic_mode=='dico' and (args.manifest is None or args.candidate or args.config or args.native_environment or args.latent!='mean' or args.actions!='mean'):
+        raise ValueError('DiCo requires --manifest and deterministic controlled playback without protocol overrides')
+    if args.diagnostic_mode=='dico' and (args.compliant_coefficient!=1 or args.plateau_s!=2):
+        raise ValueError('The shared DiCo protocol fixes coefficients to 0/1 and the plateau to 2 s')
     if args.targeted and args.candidate: raise ValueError('Targeted evaluation restores production settings; --candidate is forbidden')
     if args.targeted:
         if args.repetitions<1: raise ValueError('Positive repetitions required')
@@ -264,21 +298,44 @@ def main(argv=None):
     from legged_gym.scripts.eval_b1z1_exp1 import build_actor,inference,model_hash,util as shared
     from legged_gym.envs.b1z1.b1z1_pact.b1z1_pact import B1Z1PACT
     path,iteration=util.resolve_checkpoint(args.run,args.checkpoint)
-    bundle_verification=diagnostics.verify_bundle(path,args.prior_bundle) if args.diagnostic_mode else None
     state=torch.load(path,map_location='cpu',weights_only=False)  # Trusted local checkpoint; never resume its training state.
+    method=dico.method_contract(state,args.method) if args.diagnostic_mode=='dico' else None
+    continuation=diagnostics.continuation_settings(state,method)
+    if continuation and args.candidate:raise ValueError('Continuation evaluation restores its saved contract; do not use --candidate')
+    bundle_verification=diagnostics.verify_bundle(path,args.prior_bundle,continuation) if args.diagnostic_mode and args.diagnostic_mode!='dico' else None
     contract=state.get('training_state',{}).get('contract')
     if not contract: raise ValueError('Resolved checkpoint contract required; do not infer semantic compatibility from tensor dimensions')
-    archive_path=path.parent/'b1z1_pact_config.py'
-    spec=importlib.util.spec_from_file_location('rss_archive',archive_path);archive=importlib.util.module_from_spec(spec);spec.loader.exec_module(archive)
-    cfg=shared.materialize(archive.B1Z1PACTCfg());training=shared.materialize(archive.B1Z1PACTCfgPPO())
+    if method:
+        from legged_gym.utils.task_registry import task_registry
+        cfg=shared.materialize(task_registry.env_cfgs[args.method]);training=shared.materialize(task_registry.train_cfgs[args.method])
+        B1Z1PACT=task_registry.task_classes[args.method]
+        if B1Z1PACT.__name__!=('B1Z1PPOPos' if method['action_dim']==17 else 'B1Z1PACT'):
+            raise ValueError('Unsupported registered physical action adapter')
+    else:
+        archive_path=path.parent/'b1z1_pact_config.py'
+        spec=importlib.util.spec_from_file_location('rss_archive',archive_path);archive=importlib.util.module_from_spec(spec);spec.loader.exec_module(archive)
+        cfg=shared.materialize(archive.B1Z1PACTCfg());training=shared.materialize(archive.B1Z1PACTCfgPPO())
     from legged_gym.envs.b1z1.pilot_interactions import prepare_restore
     prepare_restore(cfg,contract['environment'])
     restore_sections(cfg,contract['environment']);restore_sections(training,contract['training'])
+    if continuation:
+        # Saved contract contains the initial sigma; restore the checkpoint-time
+        # schedule explicitly rather than replaying the recovery phase.
+        cfg.rewards.tracking_ee_sigma=continuation['schedule']['tracking_ee_sigma']
     cfg._compliance_layout_added=True  # Saved dimensions already include the 12 coefficients.
-    if cfg.env.num_observations!=93 or cfg.env.num_policy_actions!=34 or training.runner_class_name!='B1Z1PACTRunner' or not cfg.compliance.enabled:
+    action_dim=method['action_dim'] if method else 34
+    if cfg.env.num_observations!=93 or cfg.env.num_policy_actions!=action_dim or training.runner_class_name!='B1Z1PACTRunner' or not cfg.compliance.enabled:
         raise ValueError('Unsupported saved PILOT observation/action/compliance contract')
     revision=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()
     saved_revision=state['training_state'].get('source_revision')
+    if method and method['action_dim']==17:
+        filename='legged_gym/envs/b1z1/b1z1_ppo_pos/b1z1_ppo_pos.py'
+        if subprocess.check_output(['git','show',f'{saved_revision}:{filename}'],cwd=ROOT)!=(ROOT/filename).read_bytes():
+            raise ValueError('Saved position-only execution implementation differs')
+    if continuation:
+        for filename in ('legged_gym/envs/b1z1/pilot_profile_finetune.py','rsl_rl/utils/pilot_profile_finetune.py'):
+            if subprocess.check_output(['git','show',f'{saved_revision}:{filename}'],cwd=ROOT)!=(ROOT/filename).read_bytes():
+                raise ValueError('Continuation sampler/schedule source differs: '+filename)
     critical=['legged_gym/envs/b1z1/b1z1_pact/b1z1_pact.py','legged_gym/envs/b1z1/compliance_task.py',
         'rsl_rl/modules/actor_critic_b1z1_pact.py']
     production=contract['environment'].get('pilot_interactions',{})
@@ -307,11 +364,23 @@ def main(argv=None):
     if production.get('enabled',False) and args.diagnostic_mode!='native':
         cfg.pilot_interactions.sample_scenarios=False
     c=targeted.config(args.force_n,args.compliant_coefficient) if args.targeted else copy.deepcopy(EVAL_CONFIG)
+    if args.diagnostic_mode=='dico':c=dico.protocol(args.force_n)
     if args.config:
         override=json.loads(args.config.read_text())
         if override.keys()-c.keys(): raise ValueError('Unknown evaluation configuration fields')
         c.update(override)
-    if args.diagnostic_mode:
+    manifest=None
+    if args.diagnostic_mode=='dico':
+        midpoint_cfg=copy.deepcopy(cfg)
+        midpoints=diagnostics.configure_joint_midpoints(midpoint_cfg,contract['environment']['domain_rand'])
+        if args.manifest.exists():manifest=json.loads(args.manifest.read_text())
+        else:
+            manifest=dico.create_manifest(cfg,c,ROOT,midpoints,args.seeds,args.repetitions)
+            args.manifest.parent.mkdir(parents=True,exist_ok=True);dump(args.manifest,manifest)
+        dico.validate_manifest(manifest,dico.physics_contract(cfg,ROOT,midpoints),args.seeds,args.repetitions,args.force_n)
+        c=copy.deepcopy(manifest['protocol']);pose_report=manifest['poses']
+        dump(args.output_dir/'scenario_manifest.json',manifest)
+    elif args.diagnostic_mode:
         c['diagnostic_mode']=args.diagnostic_mode;c['native_playback']=args.diagnostic_mode=='native'
     if args.diagnostic_mode=='matrix':
         c.update(force_on_s=8.,ramp_up_s=.5,force_off_s=8.5+args.plateau_s,ramp_down_s=.5,
@@ -323,11 +392,13 @@ def main(argv=None):
     if args.diagnostic_mode=='native':
         c['horizon_s']=cfg.env.episode_length_s+cfg.control.dt*cfg.control.decimation*2 if hasattr(cfg.control,'decimation') else cfg.env.episode_length_s+.1
     util.validate_config(c)
-    if args.diagnostic_mode:
+    if manifest:
+        pass  # Geometry and scenarios were frozen before any actor inference.
+    elif args.diagnostic_mode:
         # The prior pose is fixed evidence, never reselected after seeing behavior.
         pose_report=dict(nominal_sphere=bundle_verification['prior_nominal_sphere'],source='previous frozen evaluation bundle')
     else: pose_report=targeted.select_pose(cfg,c,ROOT) if args.targeted else witness_poses(cfg,c)
-    scenario_records=targeted.scenarios(c,pose_report['nominal_sphere']) if args.targeted else None
+    scenario_records=manifest['scenarios'] if manifest else targeted.scenarios(c,pose_report['nominal_sphere']) if args.targeted else None
     if args.diagnostic_mode=='original-controls': scenario_records=[r for r in scenario_records if r['force_amplitude_n']==0]
     if args.diagnostic_mode=='matrix': scenario_records=diagnostics.matrix_scenarios(targeted,c)
     if args.diagnostic_mode=='native':
@@ -384,6 +455,9 @@ def main(argv=None):
         from legged_gym.envs.b1z1.pilot_continuation import configure,environment_class
         configure(cfg)
         B1Z1PACT=environment_class(B1Z1PACT,training=False)
+    if continuation and args.diagnostic_mode=='native':
+        from legged_gym.envs.b1z1.pilot_profile_finetune import environment_class
+        B1Z1PACT=environment_class(B1Z1PACT)
     # No optimizer, runner, BARD or training storage is constructed.
     from types import SimpleNamespace
     stub=SimpleNamespace(device='cpu',num_obs=cfg.env.num_observations,num_privileged_obs=cfg.env.num_privileged_obs,
@@ -393,10 +467,15 @@ def main(argv=None):
     actor.requires_grad_(False);before=model_hash(actor)
     with torch.inference_mode():
         action=inference(actor,torch.zeros(2,stub.num_obs),torch.zeros(2,stub.num_obs*stub.num_obs_hist))
-    if action.shape!=(2,34) or not torch.isfinite(action).all(): raise ValueError('Invalid strict native inference')
+    if action.shape!=(2,action_dim) or not torch.isfinite(action).all(): raise ValueError('Invalid strict native inference')
     actor.reset()
     parity=diagnostics.inference_parity(actor,inference,torch.randn(4,stub.num_obs),torch.randn(4,stub.num_obs*stub.num_obs_hist))
-    metadata=dict(task='b1z1_pact',checkpoint=str(path),checkpoint_iteration=iteration,checkpoint_sha256=shared.file_hash(path),
+    metadata=dict(task=args.method,method_contract=method,manifest_sha256=manifest['sha256'] if manifest else None,
+        checkpoint=str(path),checkpoint_iteration=iteration,checkpoint_sha256=shared.file_hash(path),
+        checkpoint_iteration_kind='continuation_updates' if continuation else 'model_filename_iteration',
+        continuation=continuation,
+        interaction_family_labels=['native_yielding','native_protected','native_ample','native_restricted','native',
+            'finetune_yielding','finetune_protected','finetune_recruitment','finetune_mixed','finetune_unloaded'],
         command=[sys.executable,*sys.argv],schema_version=2,
         evaluator_sha256=shared.file_hash(Path(__file__)),utility_sha256=shared.file_hash(ROOT/'legged_gym/utils/pilot_compliance_eval.py'),
         urdf_sha256=shared.file_hash(Path(cfg.asset.file.format(LEGGED_GYM_ROOT_DIR=str(ROOT)))),
@@ -426,6 +505,8 @@ def main(argv=None):
     if args.validate_only: return
     all_manifests={seed:targeted.manifests(c,scenario_records,args.repetitions,seed=seed) for seed in args.seeds} if args.targeted else {seed:util.manifests(seed,args.episodes_per_condition,args.conditions,c)+
         util.manifests(seed,args.calibration_episodes,calibration_conditions,c) for seed in args.seeds}
+    if manifest:
+        all_manifests={seed:[copy.deepcopy(r) for r in manifest['trials'][str(seed)] if r['condition'] in args.conditions] for seed in args.seeds}
     dump(args.output_dir/'trial_manifest.json',all_manifests)
     env=None;episodes=[];axis_rows=[];initial_states={};started=time.perf_counter()
     try:
@@ -433,6 +514,7 @@ def main(argv=None):
         metadata['joint_readbacks'].append(diagnostics.read_joint_properties(env.simulator,joint_midpoints,'creation'))
         if args.diagnostic_mode=='native':
             diagnostics.restore_playback_progress(env,state)
+            if continuation:env.finetune_schedule=copy.deepcopy(continuation['schedule'])
             metadata['playback_progress']=dict(iteration=env.training_iteration,force_beta=float(env._staged_force_curriculum.beta),
                 note='Saved curricula, fresh physical episodes, midpoint joint dynamics; no optimizer or runner.')
         env.compliance.reference.collect_diagnostics=c['reference_diagnostics']
@@ -454,6 +536,9 @@ def main(argv=None):
                 env.eval_joint_delta=tensor('joint_delta_rad');env.eval_xy=tensor('initial_xy_m')
                 env.eval_yaw=tensor('initial_yaw_rad');env.eval_amplitude=tensor('force_amplitude_n')
                 env.eval_force_direction=tensor('force_heading_direction')
+                if manifest:
+                    env.eval_probe_direction=tensor('loaded_direction')
+                    env.dico_probes={k:torch.zeros(n,3,device=device) for k in ('preload_joint_probe','preload_workspace_probe','preload_collision_probe')}
                 env.eval_active=torch.arange(n,device=device)<len(batch)
                 env.capture=False;env.eval_time=0.
                 for slot,trial in enumerate(batch):trial.update(environment_index=slot,batch_index=batch_index)
@@ -498,8 +583,8 @@ def main(argv=None):
                     for step in range(steps):
                         env.eval_time=step*env.dt
                         action=diagnostics.policy_step(actor,obs,hist,args.latent=='sample',args.actions=='sample',policy_rng) if args.diagnostic_mode=='native' else inference(actor,obs,hist)
-                        actor_data=diagnostics.actor_record(actor) if args.diagnostic_mode else {}
-                        if args.diagnostic_mode:
+                        actor_data=diagnostics.actor_record(actor) if args.diagnostic_mode and not manifest else {}
+                        if args.diagnostic_mode and not manifest:
                             actor_data['explicit_labels_at_action']=env.explicit_labels_buf.clone()
                             actor_data['observation_at_action']=obs.clone()
                         if not torch.isfinite(action).all(): raise RuntimeError('Nonfinite native inference; infrastructure failure')
@@ -521,7 +606,7 @@ def main(argv=None):
                     raise RuntimeError('Reference input and actual simulator EE force differ')
                 if args.diagnostic_mode!='native' and (np.any(arrays['base_force_world']) or np.any(arrays['base_moment_world'])): raise RuntimeError('Forbidden torso load')
                 if args.targeted:
-                    if args.diagnostic_mode not in ('matrix','native') and (np.any(arrays['base_reference']) or np.any(arrays['nominal_commands'][...,:3])): raise RuntimeError('Nonzero base reference')
+                    if args.diagnostic_mode not in ('matrix','native','dico') and (np.any(arrays['base_reference']) or np.any(arrays['nominal_commands'][...,:3])): raise RuntimeError('Nonzero base reference')
                     if not np.allclose(targeted.world_force(arrays['force_task_requested'],arrays['force_start_yaw']),arrays['applied_force_world'],atol=1e-5,rtol=0): raise RuntimeError('Task/world force mismatch')
                     if not np.allclose(arrays['reference_stage_force_task'],arrays['force_task_requested'],atol=1e-5,rtol=0): raise RuntimeError('Force/reference task-frame mismatch')
                 for key,value in arrays.items():
@@ -534,6 +619,7 @@ def main(argv=None):
                     data['phase']=util.phase(data['interval_start'],c)
                     if args.targeted:
                         summary,rows=targeted.analyze_trial(data,trial,c,env.dt)
+                        if manifest:summary,rows=dico.extra_rows(data,trial,c,env.dt,summary,rows)
                         if args.diagnostic_mode=='native':
                             summary.update(diagnostics.native_summary(data,env.dt))
                             rows=diagnostics.native_axis_rows(data,trial,env.dt)

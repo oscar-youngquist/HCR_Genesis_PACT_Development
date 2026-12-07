@@ -27,6 +27,12 @@ def fingerprint(value):
 def resolve_checkpoint(run, checkpoint=None):
     run=Path(run).expanduser().resolve()
     if not run.is_dir(): raise FileNotFoundError(f'Exact run directory missing: {run}')
+    # Continuations are selected explicitly; never silently replace a production
+    # model with a short smoke checkpoint during latest-model resolution.
+    if checkpoint is not None and (match:=re.fullmatch(r'continuation_(\d+)\.pt',str(checkpoint))):
+        path=run/str(checkpoint)
+        if not path.is_file():raise FileNotFoundError(path)
+        return path,int(match[1])  # Continuation-relative count, identified in metadata.
     files={int(m[1]):p for p in run.iterdir() if p.is_file()
            and (m:=re.fullmatch(r'model_(\d+)\.pt',p.name))}
     if not files: raise FileNotFoundError(f'No numeric checkpoint in {run}')

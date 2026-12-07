@@ -110,7 +110,58 @@ The launcher preserves completed directories and stops on incomplete attempts.
 It never stops other jobs. Choose a new directory for a deliberate rerun.
 The single-evaluation CLI also accepts `--diagnostic-mode`, `--scenario-names`,
 `--plateau-s`, `--latent`, `--actions`, and `--native-environment`.
-The checkpoint must hash-match `pilot_targeted_nov26_results.zip`.
+The checkpoint must hash-match `pilot_targeted_nov26_results.zip`, or be a
+validated full-PILOT profile-FiLM continuation whose saved source SHA256 matches
+that bundle. Continuation filenames must be selected explicitly; automatic
+latest-model selection still excludes continuation/smoke checkpoints.
+
+## Fine-Tuned Checkpoint Rerun
+
+The downloaded `continuation_009750.pt` has 9,750 completed continuation updates,
+next global iteration 32,951, and 52-input profile FiLM. Its saved contract's
+initial sigma is 1.0; evaluation explicitly restores checkpoint-time sigma 0.5
+from the validated continuation schedule. Native playback uses the saved 60%
+targeted overlay, while controlled protocols disable scenario sampling. New
+targeted family IDs are 5--9; IDs 0--4 retain their native meanings. Configuration,
+checkpoint ancestry and source checks are not bypassed.
+
+```bash
+python legged_gym/scripts/run_pilot_frozen_diagnostics.py \
+  --run logs/b1z1/b1z1_pact_lab/Nov26_10-36-04_b1z1_pact_improved \
+  --checkpoint continuation_009750.pt --gpu cuda:1 --num-envs 8 \
+  --native-episodes 32 --sampling-factorial --environment-comparison \
+  --reference-study analysis/pilot_frozen_diagnostics/study \
+  --output-dir analysis/pilot_finetuned_009750_diagnostics/study
+```
+
+`--reference-study` fixes the longer-hold/native-environment follow-up conditions
+to the previous selection instead of selecting new cases based on new results.
+Add `--preflight-only` with a separate output directory for CPU-only strict-load,
+saved-contract and deterministic inference checks across all three protocols.
+Preflight does not collect episodes or certify simulator mechanics readbacks.
+
+On 2026-12-04 these three preflights passed with zero maximum inference error.
+The first attempt was blocked by mismatched NVIDIA kernel/library versions.
+After GPU access was restored (driver 580.196.07), the unloaded physical smoke
+completed with verified joint readbacks, exact inference parity, unchanged
+weights and once-per-interval references. The complete suite is recorded under
+`analysis/pilot_finetuned_009750_diagnostics`; `RUN.sh` reproduces the commands.
+The report compares controlled outcomes against the corrected pre-finetuning
+study, not against its earlier incorrect mechanics. Native before/after playback
+has different sampler distributions and does not isolate changes in weights.
+See the execution ledger and validation reports for completed checks; no driver
+changes, job interruption or training was performed by this evaluation.
+
+The completed rerun passed 65 CPU tests and collected all 236 diagnostic trials
+plus the smoke. All recording/mechanics/inference checks passed. Two native
+sampled-action episodes terminated on roll; all 108 scripted trials completed.
+The elevated-pose +X plateau RMSE remains about 12.8 cm. Controlled matrix mean
+episode world EE L1 error increased from 3.42 to 5.17 cm; validation success must
+not be read as improved task performance. Native initial states/commands match,
+but only 75/96 cross-mode pairs also match profiles after sampling streams
+diverge. Detailed limitations and outputs are in the bundle's README.txt and
+report/FINDINGS.md. Suite subprocess wall time was 1,453 s on an RTX 4090,
+excluding the smoke (203 s), analysis and packaging.
 
 ## Executed validation (2026-12-01)
 

@@ -6,17 +6,37 @@ import zipfile
 import numpy as np
 
 
-def verify_bundle(checkpoint, bundle):
+def continuation_settings(state, method=None):
+    """Validate the saved migration/counters, without constructing an optimizer."""
+    if 'pilot_profile_finetune' not in state:return None
+    from rsl_rl.utils.pilot_profile_finetune import validate_resume
+    saved,schedule=validate_resume(state)
+    identity=saved.get('method',{})
+    expected=(11,'b1z1_pact',34) if method is None else (method['variant'],method['task'],method['action_dim'])
+    if (identity.get('variant'),identity.get('task'),identity.get('action_dim'))!=expected:
+        raise ValueError('These frozen diagnostics require full coupled PILOT')
+    cfg=state['training_state']['contract']['environment'].get('profile_finetune',{})
+    if cfg.get('version')!=1 or cfg.get('schedule')!=saved['schedule']:
+        raise ValueError('Missing/inconsistent saved targeted sampler configuration')
+    return dict(completed_updates=saved['completed_updates'],origin_iteration=saved['origin_iteration'],
+        next_global_iteration=state['iteration'],source_sha256=identity['source_sha256'],
+        schedule=schedule.at(saved['completed_updates']),film_input_features=52,
+        targeted_sampler=copy.deepcopy(cfg))
+
+
+def verify_bundle(checkpoint, bundle, continuation=None):
     digest = hashlib.sha256(checkpoint.read_bytes()).hexdigest()
     with zipfile.ZipFile(bundle) as archive:
         names = [n for n in archive.namelist() if n.endswith('results/metadata.json')]
         if len(names) != 1:
             raise ValueError('Expected exactly one prior evaluation metadata record')
         previous = json.loads(archive.read(names[0]))
-    if digest != previous['checkpoint_sha256']:
+    descendant=(continuation is not None and continuation['source_sha256']==previous['checkpoint_sha256'])
+    if digest != previous['checkpoint_sha256'] and not descendant:
         raise ValueError('Checkpoint differs from prior evaluation bundle')
     return dict(checkpoint_sha256=digest, prior_bundle=str(bundle),
-                prior_checkpoint=previous['checkpoint'], matched=True,
+                prior_checkpoint=previous['checkpoint'], matched=digest==previous['checkpoint_sha256'],
+                verified_continuation=descendant,prior_checkpoint_sha256=previous['checkpoint_sha256'],
                 prior_nominal_sphere=previous['pose_witnesses']['nominal_sphere'])
 
 

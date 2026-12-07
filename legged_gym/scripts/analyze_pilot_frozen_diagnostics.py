@@ -59,7 +59,10 @@ def collect_population(study):
         trials=json.loads((directory/'episodes.json').read_text())
         parity=meta['inference_parity']['passed']
         assert meta['policy_hash_before']==meta['policy_hash_after']
-        assert meta['bundle_verification']['matched']
+        bundle=meta['bundle_verification']
+        # A validated continuation has different weights from its archived source.
+        assert bundle['matched'] or (bundle.get('verified_continuation',False) and
+            meta.get('continuation',{}).get('source_sha256')==bundle['prior_checkpoint_sha256'])
         assert all(r['verified'] for r in meta['joint_readbacks'])
         count=0
         for trial in trials:
@@ -147,9 +150,15 @@ def collect_population(study):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--root',type=Path,required=True)
-    p.add_argument('--prior',type=Path,default=ROOT/'analysis/pilot_targeted_nov26/results')
+    p.add_argument('--prior',type=Path,help='Unloaded-control reference; continuation defaults to corrected pre-finetuning controls')
+    p.add_argument('--baseline-study',type=Path,default=ROOT/'analysis/pilot_frozen_diagnostics/study')
     p.add_argument('--zip',action='store_true');args=p.parse_args()
     root=args.root.resolve();study=root/'study';out=root/'report';out.mkdir(exist_ok=True)
+    metadata_path=study/'original_controls/metadata.json'
+    current_metadata=json.loads(metadata_path.read_text()) if metadata_path.exists() else {}
+    continuation=bool(current_metadata.get('continuation'))
+    if args.prior is None:
+        args.prior=args.baseline_study/'original_controls' if continuation else ROOT/'analysis/pilot_targeted_nov26/results'
     if args.zip and not (study/'COLLECTION_COMPLETE').exists():
         raise RuntimeError('Do not package an incomplete study as the final deliverable')
     population,exposure,validation,breakdowns,estimates=collect_population(study)
@@ -169,6 +178,21 @@ def main():
             row.update({key+'_'+k:v for k,v in stats([r[key] for r in group]).items()})
         summaries.append(row)
     write_csv(out/'summary.csv',summaries)
+    checkpoint_comparison=[]
+    if continuation:
+        baseline=args.baseline_study.parent/'report/summary.csv'
+        lookup={r['run']:r for r in read_csv(baseline)} if baseline.exists() else {}
+        for row in summaries:
+            previous=lookup.get(row['run'])
+            if previous is None:continue
+            record=dict(run=row['run'],trials_before=previous['trials'],trials_after=row['trials'],
+                failures_before=previous['failures'],failures_after=row['failures'])
+            for key in ('world_ee_l1_m_mean','x_reference_rmse_m_mean','y_reference_rmse_m_mean','z_reference_rmse_m_mean'):
+                a,b=number(previous,key),row[key]
+                record.update({key+'_before':a,key+'_after':b,key+'_change':b-a if a is not None and b is not None else None})
+            record['interpretation']='Different native sampler distributions' if row['run'].startswith('native') else 'Same scripted protocol; different frozen checkpoints'
+            checkpoint_comparison.append(record)
+    write_csv(out/'checkpoint_summary_comparison.csv',checkpoint_comparison)
     paired=[]
     anchor=study/'native_sample_sample'/'episodes.json'
     if anchor.exists():
@@ -189,7 +213,8 @@ def main():
         old={(r['condition'],r['trial_id'],r['axis'],r['window']):r for r in before}
         for row in after:
             if row['window']!='late_recovery':continue
-            ref=old[(row['condition'],row['trial_id'],row['axis'],row['window'])]
+            ref=old.get((row['condition'],row['trial_id'],row['axis'],row['window']))
+            if ref is None:continue
             record={k:row[k] for k in ('condition','trial_id','axis')}
             for key in ('measured_displacement_m','nominal_mae_m','reference_rmse_m','base_displacement_m'):
                 a,b=number(ref,key),number(row,key)
@@ -269,25 +294,41 @@ def main():
                     axes[0,col].set_title(condition);axes[-1,col].set_xlabel('Time (s)')
             fig.legend(*axes[0,0].get_legend_handles_labels(),loc='upper center',bbox_to_anchor=(.5,1.02),ncol=3);save(fig,f'pose{pose}_traces')
     findings=['# Frozen PILOT diagnostics','',
-        'All comparisons use one unchanged checkpoint. SD describes repeated evaluations, not training-seed uncertainty.',
+        'Each study uses one frozen checkpoint. Before/after tables compare the explicitly identified checkpoints; SD describes evaluation repetitions, not training-seed uncertainty.',
         'The archived prior evaluation is retained. Midpoint physics are independently read back from PhysX.',
         'Force response and reference tracking are distinct; unloaded-adjusted XYZ responses are exported separately.','',
         '## Completed comparisons']
     for r in summaries:
         findings.append(f"- {r['run']}: {r['trials']} trials, {r['failures']} failures; mean episode world EE L1 {r['world_ee_l1_m_mean']:.5f} m (sample SD {r['world_ee_l1_m_sd']}).")
-    findings += ['', 'See original_controls_paired.csv for the mechanics-only comparison, summary.csv for sampling comparisons,',
+    findings += ['', 'See original_controls_paired.csv for the matched unloaded controls, summary.csv for sampling comparisons,',
         'unloaded_adjusted_responses.csv for paired load effects, and offset_exposure.csv for directly observed reference exposure.',
         'Training-playback native histories and scripted-window statistics are not interchangeable.',
         'All original failures and failed infrastructure attempts are retained. No trained-performance improvement is claimed.',
         f'Plot font: {font}. Error bars on the control plot are sample SD across the three paired initializations.']
     if comparison:
-        findings+=['','## Mechanics Interpretation']
+        findings+=['','## Unloaded-Control Comparison']
         for profile in ('P1','P2','P3','P4'):
             group=[r for r in comparison if r['condition']==profile+'_unloaded' and r['axis']=='z']
             old=np.mean([r['measured_displacement_m_before'] for r in group]);new=np.mean([r['measured_displacement_m_after'] for r in group])
             findings.append(f'- {profile}: late vertical shift {old*100:.3f} -> {new*100:.3f} cm.')
-        findings+=['These matched unloaded controls isolate the joint-mechanics configuration change as a major source of the previous deterioration.',
-            'They do not isolate armature versus damping versus friction, nor establish loaded tracking success.']
+        findings+=['Reference controls: '+str(args.prior)+'.',
+            'These are checkpoint comparisons with matched midpoint mechanics.' if continuation else
+            'These comparisons change joint mechanics; individual armature/damping/friction effects are not isolated.',
+            'Unloaded results alone do not establish successful loaded tracking.']
+    if checkpoint_comparison:
+        findings+=['','## Before And After Fine-Tuning',
+            'Signed changes below are after minus before; negative EE-error changes indicate smaller measured error.',
+            'Native playback restores each checkpoint\'s own sampler and is not a controlled estimate of weight changes alone.']
+        for row in checkpoint_comparison:
+            delta=row['world_ee_l1_m_mean_change']
+            delta_text='unavailable' if delta is None else f'{delta:.5f} m'
+            findings.append(f"- {row['run']}: episode world EE L1 change {delta_text}; failures {row['failures_before']} -> {row['failures_after']}.")
+    if paired:
+        comparisons=[r for r in paired if r['run']!='native_sample_sample']
+        matches=sum(r['initialization_matched'] for r in comparisons)
+        findings+=['','## Native Initialization Audit',
+            f'{matches}/{len(comparisons)} cross-mode trial pairs match recorded initial states, commands and profiles within 1e-5.',
+            'Native sampling can diverge after behavior-dependent resets; mismatched rows are retained and identified in native_initialization_pairing.csv. These are not all exact scenario pairs.']
     decision=study/'decisions.json'
     if decision.exists():
         dec=json.loads(decision.read_text());findings+=['','## Sampling And Follow-Ups',
@@ -299,11 +340,10 @@ def main():
     for row in condition_summary:
         if row['condition'] in ('pose0_base1_X_px','pose1_base0_X_px') and row['axis']=='x' and row['window']=='settled_plateau':
             findings.append(f"- {row['run']}, {row['condition']}: {100*row['reference_rmse_m_mean']:.2f} cm.")
-    findings+=['The longer hold and native non-joint environment follow-ups do not remove the higher-pose forward-tracking gap.',
-        'Across the four native modes, mean actions yield smaller episode error than sampled actions; changing latent sampling has a much smaller observed effect.',
-        'This comparison uses paired initial states/commands/profiles, not identical subsequent trajectories or common action-noise draws.',
+    findings+=['Longer-hold and native-environment outcomes must be assessed from the numerical tables; no conclusion from an earlier checkpoint is carried forward.',
+        'Scripted comparisons request paired initial states/commands/profiles, not identical subsequent trajectories. Native pairing is audited separately; action-noise draws are not shared.',
         'Force-estimator errors are exported at matching input timestamps. Their association with pose does not establish the cause of the tracking gap.',
-        'Zero falls do not imply successful compliance: protected deflection and incomplete loaded tracking remain in the measurements.',
+        'Fall counts alone do not establish successful compliance; inspect protected deflection and loaded tracking separately.',
         'No individual joint-mechanics parameter, estimator, or policy mechanism has been causally isolated.',
         'Native-environment follow-ups change several non-joint settings together and are not exact physics-state pairs with the simplified environment.',
         'Long-hold/native-environment subsets have no newly collected unloaded counterparts; unavailable matched rows are flagged, not fabricated.']
@@ -324,7 +364,8 @@ def main():
     files=['legged_gym/scripts/eval_b1z1_pilot_compliance.py','legged_gym/utils/pilot_frozen_diagnostics.py',
         'legged_gym/utils/pilot_targeted_eval.py','legged_gym/utils/pilot_compliance_eval.py',
         'legged_gym/scripts/run_pilot_frozen_diagnostics.py','legged_gym/scripts/analyze_pilot_frozen_diagnostics.py',
-        'tests/test_pilot_frozen_diagnostics.py','docs/pilot_frozen_diagnostics.md']
+        'tests/test_pilot_frozen_diagnostics.py','tests/test_pilot_continuation_diagnostics.py',
+        'docs/pilot_frozen_diagnostics.md']
     code=out/'code';code.mkdir(exist_ok=True)
     for file in files:(code/Path(file).name).write_bytes((ROOT/file).read_bytes())
     patch=subprocess.check_output(['git','diff','--',*files],cwd=ROOT)
