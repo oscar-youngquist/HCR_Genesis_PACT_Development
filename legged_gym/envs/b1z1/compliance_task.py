@@ -238,6 +238,10 @@ class ComplianceTask:
                     local[:,2]>=env.underground_limit),-1)
                 self.recovery_rejections[:,index]=~checks & recovering[:,None]
                 valid=checks.all(-1)
+                if getattr(c,'full_travel_check',False):
+                    _,travel_valid,_=self.geometry.travel_witness(point,q,j,limits,measured,
+                        sim.base_pos,sim.base_quat,yaw)
+                    valid &= travel_valid
                 cap=getattr(c,'max_offset_norm',None)
                 if cap is not None:
                     valid &= (point-nominal).norm(dim=-1)<=cap+1e-6

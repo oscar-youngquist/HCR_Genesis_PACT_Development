@@ -298,7 +298,7 @@ class BardB1Z1DynamicsBackend(WholeBodyDynamicsBackend):
         self, base_pos, base_quat_xyzw, dof_pos, base_linear_velocity,
         base_angular_velocity, dof_velocity, grfs_world, ee_force_world,
         base_wrench_world, base_added_mass=None, base_com_shift=None,
-        gripper_added_mass=None,
+        gripper_added_mass=None, joint_mechanics=None,
     ) -> WholeBodyTerms:
         self._randomized_spatial_inertias(
             base_pos.shape[0], base_added_mass, base_com_shift,
@@ -313,6 +313,10 @@ class BardB1Z1DynamicsBackend(WholeBodyDynamicsBackend):
         bias = self._to_canonical_vector(self.bard.rnea(
             self.model, self.data, torch.zeros_like(v), gravity=self.gravity
         ))
+        if joint_mechanics is not None:
+            from .b1z1_joint_mechanics import correct
+            mass,bias=correct(mass,bias,dof_pos,
+                torch.cat((base_linear_velocity,base_angular_velocity,dof_velocity),-1),joint_mechanics)
         contacts, foot_jacobians, ee_jacobian, base_jacobian = (
             self._contact_terms(grfs_world, ee_force_world, base_wrench_world)
         )
@@ -396,9 +400,17 @@ class BardB1Z1DynamicsBackend(WholeBodyDynamicsBackend):
         self, base_pos, base_quat_xyzw, dof_pos, base_linear_velocity,
         base_angular_velocity, dof_velocity, generalized_joint_torque,
         grfs_world, ee_force_world, base_wrench_world, base_added_mass=None,
-        base_com_shift=None, gripper_added_mass=None,
+        base_com_shift=None, gripper_added_mass=None, joint_mechanics=None,
     ) -> torch.Tensor:
         """Apply BARD ABA to S^T tau + J^T F and return canonical qdd."""
+        if joint_mechanics is not None:
+            # Rotor inertia is a generalized joint inertia, not link spatial
+            # inertia. Use the same corrected M/h as both PINNs and FF teachers.
+            terms=self.evaluate(base_pos,base_quat_xyzw,dof_pos,base_linear_velocity,
+                base_angular_velocity,dof_velocity,grfs_world,ee_force_world,base_wrench_world,
+                base_added_mass,base_com_shift,gripper_added_mass,joint_mechanics)
+            return torch.linalg.solve(terms.mass_matrix,
+                (generalized_joint_torque+terms.generalized_contacts-terms.bias).unsqueeze(-1)).squeeze(-1)
         self._randomized_spatial_inertias(
             base_pos.shape[0], base_added_mass, base_com_shift,
             gripper_added_mass,

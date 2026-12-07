@@ -515,6 +515,26 @@ class _IsaacLabSimulatorB1Z1(IsaacLabSimulator):
             self._randomize_motor_strength(ids)
         self.post_physics_step()
 
+    def dico_joint_mechanics(self):
+        """Detached realized parameters, never actor inputs or extra applied torque.
+
+        IsaacLab's write_* methods keep these device buffers synchronized with
+        PhysX. Readback verification is performed at initialization/reset in the
+        fresh launcher; no per-control-step CPU property queries are needed.
+        """
+        data=self._robot.data
+        if not getattr(self,'_dico_friction_api_checked',False):
+            from isaaclab.utils.version import get_isaac_sim_version
+            if get_isaac_sim_version().major<5:
+                raise RuntimeError('Fresh DiCo requires verified Isaac Sim 5.x friction-effort semantics')
+            self._dico_friction_api_checked=True
+        fields=('joint_armature','joint_damping','joint_stiffness',
+                'joint_pos_target','joint_vel_target','joint_friction_coeff',
+                'joint_dynamic_friction_coeff','joint_viscous_friction_coeff')
+        if not all(hasattr(data,name) for name in fields):
+            raise RuntimeError('Fresh DiCo joint mechanics requires Isaac Sim 5.x friction properties')
+        return torch.cat([getattr(data,name)[:,self._dof_indices] for name in fields],-1).detach()
+
     def step(self, actions):
         self.interval_executed_torque = torch.zeros_like(self._torques)
         self._begin_b1z1_bard_interval()

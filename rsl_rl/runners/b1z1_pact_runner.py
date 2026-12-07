@@ -204,7 +204,7 @@ class B1Z1PACTRunner:
         self.alg.init_storage(
             env.num_envs, runner_cfg["num_steps_per_env"], env.num_obs, critic_dim,
             history_dim, env.cfg.env.num_policy_actions, env.num_exp_labels,
-            env.cfg.env.num_privileged_recon_obs, 180,
+            env.cfg.env.num_privileged_recon_obs, env.get_pact_dynamics_state().shape[-1],
             rollout_state_dim=51,
         )
 
@@ -315,6 +315,8 @@ class B1Z1PACTRunner:
                     policy_start = rollout_timer.start("policy") if rollout_timer is not None else None
                     actions = self.alg.act(obs, privileged, history, explicit)
                     observe_pact_rejection_quality(self.env, self.actor_critic.last_context)
+                    if hasattr(self.env,'observe_dico_estimates'):
+                        self.env.observe_dico_estimates(self.actor_critic.last_context)
                     delay = (self.env.action_delay if self.env.cfg.domain_rand.randomize_ctrl_delay
                              else torch.zeros(self.env.num_envs, device=self.device, dtype=torch.long))
                     self.alg.transition.physics_source = self.action_replay.push(self.alg.transition, delay)

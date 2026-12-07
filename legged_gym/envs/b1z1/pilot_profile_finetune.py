@@ -5,6 +5,14 @@ from .directional_compliance import cartesian, spherical, rotate_yaw, heading, t
 FAMILIES=('yielding','protected','recruitment','mixed','unloaded')
 
 
+def force_directions(device='cpu'):
+    """Six axes, then all four sign combinations in XY/XZ/YZ, unit resultant."""
+    eye=torch.eye(3,device=device)
+    diagonal=torch.stack([sx*eye[a]+sy*eye[b] for a,b in ((0,1),(0,2),(1,2))
+                          for sx in (-1,1) for sy in (-1,1)])/2**.5
+    return torch.cat((eye,-eye,diagonal))
+
+
 def stratified_bins(family, counters):
     """Cycle six bins independently within each family; reset RNG randomizes poses."""
     result=torch.zeros_like(family)
@@ -86,6 +94,19 @@ class TargetedInteractions:
         self.ever_loaded=self.timed_out.clone()
         self.settling_timeout=e.cfg.profile_finetune['settling_timeout_s']
         self.max_attempts=e.cfg.profile_finetune['pose_attempts']
+        self.fresh=e.cfg.profile_finetune.get('version',1)>=2
+        if self.fresh:
+            self.direction_id=torch.zeros(n,device=dev,dtype=torch.long)
+            self.coefficient=torch.zeros(n,device=dev)
+            self.base_enabled=torch.zeros(n,device=dev,dtype=torch.bool)
+            self.exposure=torch.zeros(5,6,18,2,device=dev)
+            self.pose_acceptance=torch.zeros_like(self.exposure)
+            self.qualification=torch.zeros(n,4,device=dev)
+            self.qualification_failed=torch.zeros_like(self.accepted)
+            self.nominal_quality=torch.zeros(2,device=dev)
+            self.conditional=torch.zeros(5,3,10,device=dev)
+            self.estimator_sums=torch.zeros(5,3,19,device=dev)
+            self.reference_health=torch.zeros(8,device=dev)
 
     def __getattr__(self,name):return getattr(self.native,name)
 
@@ -121,12 +142,18 @@ class TargetedInteractions:
         descriptor_family=torch.tensor([0,2,3,4],device=e.device)[group]
         bins=torch.zeros(pairs,device=e.device,dtype=torch.long)
         bins[selected]=stratified_bins(descriptor_family[selected],self.counters)
+        if self.fresh:
+            # Exposure-conditioned proposals with bounded weights. Impossible
+            # strata remain reported, not silently replaced by easy poses.
+            seconds=self.exposure.sum((-1,-2))*e.dt
+            weights_bin=(1+seconds[descriptor_family]).rsqrt()
+            bins=torch.multinomial(weights_bin,1).squeeze(-1)
         # Protected counterparts inherit the yielding descriptor's stratum.
         self.counters[1]=self.counters[0]
         pose=sample_poses(bins,e.compliance.bounds)
         forces=torch.empty(pairs,device=e.device).uniform_(*self.cfg.force_range)
         plateaus=torch.empty(pairs,device=e.device).uniform_(*self.cfg.plateau_range)
-        coefficient=torch.empty(pairs,device=e.device).uniform_(*self.cfg.coefficient_range)
+        coefficient=torch.empty(pairs,device=e.device).uniform_(*e.cfg.profile_finetune.get('coefficient_range',self.cfg.coefficient_range))
         parity=(torch.arange(len(ids),device=e.device)%2)^torch.randint(2,(pairs,),device=e.device)[index]
         family=descriptor_family[index].clone()
         family[(group[index]==0)&parity.bool()]=1
@@ -134,6 +161,7 @@ class TargetedInteractions:
         if not len(chosen):return
         self.target_family[chosen]=family;self.bin[chosen]=bins[idx]
         self.force[chosen]=forces[idx];self.plateau[chosen]=plateaus[idx]
+        if self.fresh:self.coefficient[chosen]=coefficient[idx]
         self.attempted.index_put_((family,self.bin[chosen]),torch.ones(len(chosen),device=e.device),accumulate=True)
         old=e.ee_goal_sphere[chosen].clone()
         valid=torch.zeros(len(chosen),device=e.device,dtype=torch.bool)
@@ -142,6 +170,13 @@ class TargetedInteractions:
         axes=torch.cat((torch.eye(3,device=e.device),-torch.eye(3,device=e.device)))
         second=(torch.arange(6,device=e.device)%3+1)%3
         diagonals=(axes+torch.nn.functional.one_hot(second,3))/2**.5
+        if self.fresh:
+            axes=force_directions(e.device)
+            diagonals=axes
+        base_enabled=None
+        if self.fresh:
+            base_exposure=self.exposure.sum(2)[descriptor_family,bins]*e.dt
+            base_enabled=torch.multinomial((1+base_exposure).rsqrt(),1).squeeze(-1).bool()
         gains=torch.tensor(e.cfg.compliance.ee_gain,device=e.device)
         for attempt in range(self.max_attempts):
             if attempt:pose=sample_poses(bins,e.compliance.bounds)
@@ -158,9 +193,20 @@ class TargetedInteractions:
             mixed_demand=diagonals[None]*mixed_coeff*forces[idx,None,None]*gains
             mixed_ok=displacement_feasible(start,mixed_demand,e)
             options=torch.where((family==3)[:,None],mixed_ok,options)
+            if self.fresh:
+                options &= (family!=3)[:,None] | (torch.arange(18,device=e.device)[None]>=6)
             options=pair_all(options,idx,pairs)
             # Shared random direction scores for corresponding pair members.
-            scores=torch.rand(pairs,6,device=e.device)[idx].masked_fill(~options,-1)
+            scores=torch.rand(pairs,len(axes),device=e.device)[idx]
+            if self.fresh:
+                coverage=self.exposure.sum(-1)[family,self.bin[chosen]]*e.dt
+                scores=scores.pow(1/(1+coverage).rsqrt().clamp_min(.05))
+                # Pair members use one score vector, even when their previous
+                # exposure differs, so accepted descriptors remain matched.
+                shared=torch.zeros(pairs,len(axes),device=e.device)
+                shared.index_add_(0,idx,scores)
+                scores=shared[idx]
+            scores=scores.masked_fill(~options,-1)
             which=scores.argmax(-1);d=axes[which]
             mixed=family==3
             d=torch.where(mixed[:,None],diagonals[which],d)
@@ -171,6 +217,8 @@ class TargetedInteractions:
         # failures with no targeted force/exposure, never a zero-elevation fallback.
         e.ee_goal_sphere[chosen]=torch.where(valid[:,None],goals,old)
         self.direction[chosen]=direction
+        if self.fresh:
+            self.direction_id[chosen]=(direction[:,None]-axes[None]).square().sum(-1).argmin(-1)
         self.accepted.index_put_((family,self.bin[chosen]),valid.float(),accumulate=True)
         self.rejections.index_put_((family,self.bin[chosen]),(~valid).float(),accumulate=True)
         p=e.compliance.profile;p[chosen]=0
@@ -181,6 +229,11 @@ class TargetedInteractions:
         p[chosen[:,None],2*torch.arange(3,device=e.device)[None]+signs]=value
         p[chosen,6:10]=self.cfg.base_coefficient
         p[chosen[(family==2)&parity[mask].bool()],6:]=0
+        if self.fresh:
+            enabled=torch.where(family==2,~parity[mask].bool(),base_enabled[idx])
+            p[chosen[~enabled],6:]=0
+            self.base_enabled[chosen]=enabled
+            self.pose_acceptance.index_put_((family,self.bin[chosen],self.direction_id[chosen],enabled.long()),valid.float(),accumulate=True)
         # The nominal trajectory completes before loading; no new goals during recovery.
         e.traj_total_timesteps[chosen]=e.max_episode_length+1
         if e.cfg.profile_finetune['smoke']:
@@ -199,6 +252,16 @@ class TargetedInteractions:
         settled=((measured-nominal).norm(dim=-1)<e.cfg.profile_finetune['settle_tolerance_m'])&(e.goal_timer>=e.traj_timesteps)
         pending=self.targeted&torch.isinf(self.onset)&~self.rejected
         ready=pending&(age>=e.cfg.profile_finetune['onset_s'])&settled
+        if self.fresh:
+            candidates=ready.nonzero().flatten()
+            if len(candidates):
+                from .dico_capability import qualify
+                adequate,components=qualify(e,candidates,self.direction[candidates],self.force[candidates],self.target_family[candidates],self.coefficient[candidates])
+                self.qualification[candidates]=components
+                failed=candidates[~adequate]
+                self.qualification_failed.index_put_((self.target_family[failed],self.bin[failed]),torch.ones(len(failed),device=e.device),accumulate=True)
+                self.rejected[failed]=True
+                ready[failed]=False
         timeout=pending&(age>=self.settling_timeout)&~ready
         self.onset[ready]=age[ready]
         self.timed_out|=timeout
@@ -217,7 +280,22 @@ class TargetedInteractions:
 
     def record(self):
         self.native.record()
-        e=self.env;ids=self.targeted.nonzero().flatten()
+        e=self.env
+        if self.fresh:
+            measured=task_position(e.simulator.ee_pos,e.simulator.base_pos,heading(e.simulator.base_quat))
+            unloaded=(e.ee_force_ext_world.norm(dim=-1)<.5)&(e.base_force_ext_world.norm(dim=-1)<.5)
+            quality=torch.exp(-2*(measured-e.compliance.nominal(0)[0]).abs().sum(-1))
+            self.nominal_quality+=torch.stack(((quality*unloaded).sum(),unloaded.sum()))
+            reference=e.compliance.reference
+            offset=reference.delta.norm(dim=-1)
+            self.reference_health[:4]+=torch.stack((offset.new_tensor(len(offset)),
+                reference.constraint_invalid.sum(),(offset>.30001).sum(),(~torch.isfinite(offset)).sum()))
+            self.reference_health[4]=torch.maximum(self.reference_health[4],offset.max())
+            valid=~reference.constraint_invalid&~e.compliance.recovery_failed
+            self.reference_health[5]+=(valid&(offset>.30001)).sum()
+            self.reference_health[6]=torch.maximum(self.reference_health[6],torch.where(valid,offset,0.).max())
+            self.reference_health[7]+=e.compliance.recovery_failed.sum()
+        ids=self.targeted.nonzero().flatten()
         if not len(ids):return
         key=(self.target_family[ids],self.bin[ids])
         active=e.ee_force_ext_world[ids].norm(dim=-1)>.5
@@ -229,10 +307,21 @@ class TargetedInteractions:
         for dest,value in ((self.loaded,active),(self.recovery,released),(self.invalid,invalid)):
             dest.index_put_(key,value.float(),accumulate=True)
         self.active_offset_sum.index_put_(key,active*e.compliance.reference.delta[ids].norm(dim=-1),accumulate=True)
+        if self.fresh:
+            self.exposure.index_put_((self.target_family[ids],self.bin[ids],self.direction_id[ids],self.base_enabled[ids].long()),active.float(),accumulate=True)
+            phase=torch.where(released,2,active.long())
+            target=e.compliance.target
+            error=(measured[ids]-target.position[ids]).norm(dim=-1)
+            base=e.simulator.base_lin_vel[ids,:2].norm(dim=-1)
+            values=torch.stack((torch.ones_like(error),error,error.square(),
+                e.compliance.reference.delta[ids].norm(dim=-1),target.gates[ids].amax(-1),
+                target.base[ids,:2].norm(dim=-1),base,target.joint[ids].amax(-1),
+                target.workspace[ids].amax(-1),target.collision[ids].amax(-1)),-1)
+            self.conditional.index_put_((self.target_family[ids],phase),values,accumulate=True)
 
     def summary(self):
         accepted=self.accepted.tolist();loaded=self.loaded_episodes.tolist()
-        return dict(families=FAMILIES,bins='elevation index=floor(bin/2), radius index=bin%2',
+        result=dict(families=FAMILIES,bins='elevation index=floor(bin/2), radius index=bin%2',
             attempted=self.attempted.tolist(),accepted=self.accepted.tolist(),pose_rejected=self.rejections.tolist(),
             loaded_samples=self.loaded.tolist(),recovery_samples=self.recovery.tolist(),
             invalid_reference_samples=self.invalid.tolist(),active_offset_sum_m=self.active_offset_sum.tolist(),
@@ -244,6 +333,20 @@ class TargetedInteractions:
                 'Loaded episodes count once at actual EE force norm >0.5 N; denominator is pose-accepted episodes per family/bin, including settling timeouts. Empty bins are null.',
             legacy_grouping=self.native.summary(),
             legacy_grouping_note='Legacy counters include overlaid rows; use target-family/bin tables above for the new population.')
+        if self.fresh:
+            result.update(directions=force_directions().tolist(),
+                exposure_axes=['family','pose_bin','direction','base_enabled'],
+                accepted_by_condition=self.pose_acceptance.tolist(),
+                loaded_seconds_by_condition=(self.exposure*self.env.dt).tolist(),
+                qualification_failed=self.qualification_failed.tolist(),
+                conditional_sums=self.conditional.tolist(),
+                estimator_sums=self.estimator_sums.tolist(),
+                reference_health=dict(zip(('samples','constraint_invalid','over_30cm_including_invalid','nonfinite',
+                    'maximum_offset_including_invalid_m','valid_over_30cm','maximum_valid_offset_m','terminal_recovery_failures'),self.reference_health.tolist())),
+                estimator_columns='count, absolute errors then squared errors for base [vx,vy,yaw_rate], Cartesian EE [x,y,z] in arm command frame, EE force [x,y,z] in heading frame; units m/s,m/s,rad/s,m,m,m,N,N,N',
+                conditional_axes=['family','phase:preload/loading/recovery','count,EE_norm_error_m,EE_squared_norm_error_m2,offset_m,gate,base_reference_mps,base_measured_mps,joint_gate,workspace_gate,collision_gate'],
+                qualification_columns=['joint_gate','workspace_gate','collision_gate','finite_travel_error_m'])
+        return result
 
 
 def environment_class(parent):

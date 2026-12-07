@@ -904,9 +904,9 @@ class B1Z1PACTCfgPPO(LeggedRobotCfgPPO):
 
         # Match UniFP's history VAE and latent-only explicit estimator sizes.
         cenet_enc_layers = [512, 256, 128]                                              # History encoder hidden-layer widths.
-        explicit_decoder_layers = [128, 128]                                            # Deterministic history-feature estimator, matching HardPACT.
-        force_decoder_layers = [128, 128]                                               # Torso-wrench/EE-force decoder hidden-layer widths.
-        grf_decoder_layers = [128, 128]                                                 # Torque-conditioned GRF decoder hidden-layer widths.
+        explicit_decoder_layers = [128, 128, 64, 32]                                            # Deterministic history-feature estimator, matching HardPACT.
+        force_decoder_layers = [128, 128, 64, 32]                                               # Torso-wrench/EE-force decoder hidden-layer widths.
+        grf_decoder_layers = [128, 128, 64, 32]                                                 # Torque-conditioned GRF decoder hidden-layer widths.
         grf_torque_scale = 100.0                                                        # Divide detached physical Nm before GRF conditioning.
         grf_decoder_weight = 1.0                                                        # Supervised normalized GRF reconstruction coefficient.
         cenet_latent_dim = 64                                                           # Dimension of sampled VAE context z.

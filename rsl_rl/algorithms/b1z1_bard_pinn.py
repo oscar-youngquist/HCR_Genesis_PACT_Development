@@ -36,7 +36,8 @@ def mechanics(backend, batch):
     terms = backend.evaluate(initial[:, :3], initial[:, 3:7], initial[:, 7:26],
         initial[:, 26:29], initial[:, 29:32], initial[:, 32:51],
         zeros((len(initial), 4, 3)), zeros((len(initial), 3)), zeros((len(initial), 6)),
-        state[:, 175:176], state[:, 176:179], state[:, 179:180])
+        state[:, 175:176], state[:, 176:179], state[:, 179:180],
+        **({'joint_mechanics':state[:,180:]} if state.shape[-1]>180 else {}))
     result = SimpleNamespace(**{name: getattr(terms, name).detach().clone() for name in
         ("mass_matrix", "bias", "foot_jacobians", "ee_jacobian", "base_jacobian")})
     result.foot_jacobians = result.foot_jacobians[:, :, :3]
@@ -52,6 +53,9 @@ def physical_metrics(kind, loss, residual, metrics):
               ("legs", slice(6, 18)), ("arm_gripper", slice(18, 25)))
     for (name, block), unit in zip(blocks, units):
         metrics[f"{kind}/{name}_mae_{unit}"] = residual[:, block].abs().mean()
+    unit='Nm' if kind=='inverse' else 'radps'
+    metrics[f'{kind}/controlled_arm_mae_{unit}']=residual[:,18:23].abs().mean()
+    metrics[f'{kind}/held_wrist_gripper_mae_{unit}']=residual[:,23:25].abs().mean()
 
 
 def losses(model, context, batch, fixed, cfg, metrics=None):
@@ -93,6 +97,10 @@ def losses(model, context, batch, fixed, cfg, metrics=None):
     if metrics is not None:
         physical_metrics("inverse", inverse.loss, inverse.residual, metrics)
         metrics["valid_samples"] = len(state)
+        if state.shape[-1]>180:
+            from legged_gym.dynamics.b1z1_joint_mechanics import stiction_uncertain
+            metrics['mechanics/static_friction_uncertain_joint_fraction']=stiction_uncertain(
+                state[:,180:],pre_v).float().mean()
     if not cfg.get("use_pinn_rollout_loss", True):
         return inverse.loss, inverse.loss * 0
     # Detached M makes torch.linalg.solve's backward an RHS-only M^-T solve.

@@ -174,6 +174,11 @@ class RobotGeometry:
         """
         from .directional_compliance import directional_probe
         dq,_,_=directional_probe(j,q,limits,candidate-measured,self.cfg)
+        travel_ok=torch.ones(len(q),device=q.device,dtype=torch.bool)
+        if getattr(self.cfg,'full_travel_check',False):
+            # Separate finite-displacement witness, NOT a larger recruitment
+            # probe. One weighted DLS solve + FK, no iterative IK certification.
+            dq,travel_ok,_=self.travel_witness(candidate,q,j,limits,measured,base_pos,base_quat,yaw)
         probe=q[:,None]+dq[:,None]*self.probe_fractions[None,:,None]
         leg_probe=legs[:,None].expand(-1,self.cfg.collision_probe_steps,-1,-1,-1)
         minimum=self._probe_clearance(probe.flatten(0,1),leg_probe.flatten(0,1)).reshape(
@@ -189,7 +194,27 @@ class RobotGeometry:
         local=candidate-center
         allowed &= ~((local>lower)&(local<upper)).all(-1) & (local[:,2]>=underground)
         swept=segment_box(previous-center,local,(lower+upper)/2,(upper-lower)/2)
-        return allowed & (swept>=0)
+        return allowed & (swept>=0) & travel_ok
+
+    def travel_witness(self,candidate,q,j,limits,measured,base_pos,base_quat,yaw):
+        demand=candidate-measured
+        # The local probe supplies directional headroom weighting; recompute
+        # the finite displacement without its 4-cm / dq probe-size restriction.
+        seed=torch.linalg.solve(j@j.transpose(-1,-2)+self.cfg.dls_damping**2*
+            torch.eye(3,device=j.device,dtype=j.dtype),demand.unsqueeze(-1))
+        raw=(j.transpose(-1,-2)@seed).squeeze(-1)
+        margin=self.cfg.joint_margin
+        headroom=torch.where(raw>=0,limits[...,1]-q-margin,q-limits[...,0]-margin).clamp_min(0)
+        weights=(headroom/self.cfg.joint_headroom).clamp(0,1).square()
+        jw=j*weights[:,None]
+        dq=(jw.transpose(-1,-2)@torch.linalg.solve(jw@j.transpose(-1,-2)+
+            self.cfg.dls_damping**2*torch.eye(3,device=j.device,dtype=j.dtype),demand.unsqueeze(-1))).squeeze(-1)*weights
+        end=torch.maximum(torch.minimum(q+dq,limits[...,1]-margin),limits[...,0]+margin)
+        achieved=self.arm_points(end)[:,-1]
+        desired=self.task_to_body(candidate,base_pos,base_quat,yaw)
+        error=(achieved-desired).norm(dim=-1)
+        ok=error<=self.cfg.full_travel_tolerance
+        return end-q,ok,error
 
     def forward(self,q):
         n=len(q); eye=torch.eye(3,device=q.device,dtype=q.dtype).expand(n,3,3)
