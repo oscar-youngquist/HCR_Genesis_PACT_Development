@@ -10,6 +10,7 @@ from sysid.config import (
     ParameterSpace,
     permutation,
     digest,
+    gains,
 )
 from sysid.collection import metadata, dry_run, SafetyGuard, hardware_authorization
 from sysid.data import (
@@ -37,7 +38,7 @@ def cfg():
     c["motor_ids"] = [5, 2]
     c["sign"] = [-1, 1]
     c["phase"] = [0, 1]
-    c["excitation"].update(duration=0.12, ramp_s=0.12, f0=0.1, f1=0.5)
+    c["excitation"].update(duration=0.12, ramp_s=0.12, settle_s=0.0, f0=0.1, f1=0.5)
     c["excitation_amplitude"] = [0.005, 0.005]
     for key, spec in c["parameters"].items():
         g = copy.deepcopy(spec["groups"][0])
@@ -112,7 +113,7 @@ def test_invalid_config(cfg, kind):
     elif kind == "units":
         cfg["parameters"]["armature"]["unit"] = "N m s/rad"
     elif kind == "nan":
-        cfg["kp"][0] = float("nan")
+        cfg["gain_profiles"]["deployment_30"]["kp"] = float("nan")
     elif kind == "motor":
         cfg["motor_ids"] = [1, 1]
     elif kind == "limits":
@@ -168,7 +169,6 @@ def test_nonzero_initial_velocity_bias_sign(cfg, record):
             )
         ],
     )
-    record.meta["config_hash"] = digest(cfg)
     record.arrays["dq"][0] = [0.8, -0.4]
     b = Rotor(cfg)
     tr = replay(b, cfg, record, [ParameterSpace(cfg).nominal])
@@ -265,11 +265,24 @@ def test_filter_applied_once(cfg):
 def save_sessions(cfg, record, tmp_path, count=5):
     paths = []
     for i in range(count):
-        r = copy.deepcopy(record)
-        r.meta["session_id"] = f"s{i}"
-        path = tmp_path / f"{i}.npz"
-        r.save(path)
-        paths.append(path)
+        for profile in cfg["gain_profiles"]:
+            for mode in ("position_only", "position_ff"):
+                r = dry_run(
+                    cfg,
+                    metadata(
+                        cfg,
+                        record.meta["robot_id"],
+                        f"s{i}",
+                        f"{profile}-{mode}",
+                        "synthetic",
+                        record.meta["condition"],
+                    ),
+                    feedforward=0.1 if mode == "position_ff" else 0.0,
+                    trial={"gain_profile": profile},
+                )
+                path = tmp_path / f"{i}-{profile}-{mode}.npz"
+                r.save(path)
+                paths.append(path)
     return paths
 
 
@@ -281,7 +294,7 @@ def test_splits_no_leakage_and_identity(cfg, record, tmp_path):
     for name in ("fit", "validation", "test"):
         _, rows = load_split(p, cfg, name)
         seen.extend(r.meta["session_id"] for r in rows)
-    assert len(seen) == len(set(seen)) == 5
+    assert len(seen) == 20 and len(set(seen)) == 5
     m["recordings"][1]["group"] = m["recordings"][0]["group"]
     m["recordings"][1]["split"] = (
         "test" if m["recordings"][0]["split"] != "test" else "fit"
@@ -373,12 +386,32 @@ def test_cma_resume_and_evaluated_pair(cfg, record, tmp_path):
     params = ParameterSpace(cfg).decode(np.zeros(4))
     tr = replay(b, cfg, record, [params])
     record.arrays.update(q=tr["q"][0], dq=tr["dq"][0])
-    a = fit(b, cfg, [record], tmp_path / "all", {"data": "fixture"}, 3, 4, 42)
-    fit(b, cfg, [record], tmp_path / "resume", {"data": "fixture"}, 1, 4, 42)
+    ff = dry_run(
+        cfg,
+        metadata(cfg, "serial-one", "session", "ff", "synthetic", "cold"),
+        feedforward=0.1,
+    )
+    ff_tr = replay(b, cfg, ff, [params])
+    ff.arrays.update(q=ff_tr["q"][0], dq=ff_tr["dq"][0])
+    records = [record, ff]
+    for mode in ("position_only", "position_ff"):
+        r = dry_run(
+            cfg,
+            metadata(
+                cfg, "serial-one", "session", f"reference-{mode}", "synthetic", "cold"
+            ),
+            feedforward=0.1 if mode == "position_ff" else 0.0,
+            trial={"gain_profile": "reference_20"},
+        )
+        tr = replay(b, cfg, r, [params])
+        r.arrays.update(q=tr["q"][0], dq=tr["dq"][0])
+        records.append(r)
+    a = fit(b, cfg, records, tmp_path / "all", {"data": "fixture"}, 3, 4, 42)
+    fit(b, cfg, records, tmp_path / "resume", {"data": "fixture"}, 1, 4, 42)
     r = fit(
         b,
         cfg,
-        [record],
+        records,
         tmp_path / "resume",
         {"data": "fixture"},
         3,
@@ -387,15 +420,16 @@ def test_cma_resume_and_evaluated_pair(cfg, record, tmp_path):
         resume=True,
     )
     assert a["history"] == r["history"]
+    assert len(r["best_trajectories"]) == 4
     assert a["best"] == r["best"]
-    score, trs, _ = evaluate(b, cfg, [record], [r["best"]["parameters"]])
+    score, trs, _ = evaluate(b, cfg, records, [r["best"]["parameters"]])
     assert score[0] == pytest.approx(r["best"]["score"])
     np.testing.assert_allclose(trs[0]["q"][0], r["best_trajectories"][0]["q"])
     with pytest.raises(ValueError, match="provenance"):
         fit(
             b,
             cfg,
-            [record],
+            records,
             tmp_path / "resume",
             {"data": "changed"},
             4,
@@ -445,6 +479,8 @@ def test_bootstrap_complete_group_refits(cfg, record, tmp_path):
     b = json.loads((tmp_path / "boot/bootstrap.json").read_text())
     assert b["independent_groups"] == 3 and len(b["refits"]) == 2
     assert all(len(row["groups"]) == 3 for row in b["refits"])
+    assert all(row["trial_modes"].count("position_ff") == 6 for row in b["refits"])
+    assert all(not row["convergence"]["assessed_converged"] for row in b["refits"])
     assert len(b["condition_refits"]) == 1
     assert b["condition_refits"][0]["independent_groups"] == 3
 
@@ -467,6 +503,17 @@ def test_frozen_model_test_provenance(cfg, record, tmp_path):
     assert "insufficient" in frozen["uncertainty_status"]
     result = final_test(b, cfg, manifest, model, tmp_path / "final.json")
     assert result["model_hash"] == frozen["model_hash"]
+    assert result["frozen_ensemble_hash"] == digest(frozen["ensemble"])
+    assert len(result["ensemble"]["models"]) == len(frozen["ensemble"])
+    assert set(result["grouped_metrics"]["excitation_mode"]) == {
+        "position_only",
+        "position_ff",
+    }
+    assert result["physical_validation"] is False
+    assert read_bundle(model, cfg) == frozen
+    selection = frozen["validation_selection"]
+    assert max(selection["retained_fit_scores"]) <= selection["fit_limit"]
+    assert max(selection["retained_validation_scores"]) <= selection["validation_limit"]
     with pytest.raises(ValueError):
         final_test(b, cfg, manifest, model, tmp_path / "final.json")
     changed = json.loads(model.read_text())
@@ -587,15 +634,772 @@ def test_go2_configuration_matches_nominal_urdf():
 def test_simulator_cli_exception_cannot_exit_zero(tmp_path):
     import subprocess
     import sys
+
     # A fake native close that exits zero reproduces Kit's dangerous finally
     # behavior. Failed replay must never call this success-only shutdown.
-    script = '''
+    script = """
 from types import SimpleNamespace
 import sysid.adapters.isaaclab as adapter
 from sysid.cli import main
 adapter.IsaacLabBackend=lambda *a,**k: SimpleNamespace(close=lambda:exit(0))
 main(['replay','--recording','/definitely-missing-sysid-record.npz','--out','/tmp/unused.npz'])
-'''
-    result=subprocess.run([sys.executable,'-c',script],capture_output=True,text=True)
-    assert result.returncode==1
-    assert 'FileNotFoundError' in result.stderr
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True
+    )
+    assert result.returncode == 1
+    assert "FileNotFoundError" in result.stderr
+
+
+def test_trial_variation_compatible_but_contract_immutable(cfg, record):
+    varied = copy.deepcopy(cfg)
+    varied["phase"] = [0.2, -0.7]
+    varied["excitation_amplitude"] = [0.004, 0.003]
+    varied["excitation"]["f1"] = 0.8
+    record.validate(varied)
+    assert record.meta["config_hash"] == digest(record.meta["config"])
+    varied["gain_profiles"]["deployment_30"]["kp"] += 1
+    with pytest.raises(ValueError, match="gain profile"):
+        record.validate(varied)
+    record.meta["config"]["phase"][0] += 1
+    with pytest.raises(ValueError, match="integrity"):
+        record.validate(cfg)
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("units", {}),
+        ("sign", [1, 1]),
+        ("desired_velocity", "derivative"),
+        ("filter_alpha", 0.5),
+        ("joint_names", ["axis_a", "axis_z"]),
+        ("model_version", "other"),
+    ],
+)
+def test_compatibility_strict(cfg, record, key, value):
+    varied = copy.deepcopy(cfg)
+    varied[key] = value
+    with pytest.raises(ValueError, match="compatibility"):
+        record.validate(varied)
+
+
+def test_independent_zero_mean_ff_and_protocol(cfg):
+    from sysid.protocol import expand_protocol
+
+    spec = dict(
+        id="pair",
+        joints=["axis_z"],
+        kind="chirp",
+        position=dict(duration=1.0, ramp_s=0.12, settle_s=0.04),
+        feedforward=dict(
+            amplitude=[0.3, 0.2],
+            f0=1.3,
+            f1=2.1,
+            phase=[0.4, -0.2],
+            seed=99,
+            slew_limit=1.5,
+        ),
+    )
+    jobs = expand_protocol(cfg, dict(version=2, pairs=[spec]))
+    assert [s["excitation_mode"] for _, s in jobs] == [
+        "position_only",
+        "position_ff",
+        "position_ff",
+        "position_only",
+    ]
+    c, ff_spec = jobs[1]
+    tr = Excitation(c, c["home"], trial=ff_spec)
+    np.testing.assert_allclose(
+        np.trapz(tr.ff_values, tr.ff_times, axis=0), 0, atol=1e-15
+    )
+    assert (
+        np.max(np.abs(np.diff(tr.ff_values, axis=0)) / np.diff(tr.ff_times)[:, None])
+        <= 1.5 + 1e-10
+    )
+    assert np.max(np.abs(tr.ff_values[:, 0])) <= 0.3 + 1e-10
+    other = copy.deepcopy(c)
+    other["phase"] = [1.7, 0.1]
+    other["excitation"]["f1"] = 1.2
+    different_position = Excitation(other, other["home"], trial=ff_spec)
+    np.testing.assert_array_equal(tr.ff_values, different_position.ff_values)
+    ff_spec["feedforward"]["seed"] += 1
+    assert not np.allclose(
+        tr.ff_values, Excitation(c, c["home"], trial=ff_spec).ff_values
+    )
+    r = dry_run(
+        c, metadata(c, "serial", "s", "ff", "synthetic", "cold"), trial=jobs[1][1]
+    )
+    assert np.all(r.arrays["tau_ff"][:, 1] == 0)
+    assert r.meta["trial_spec"]["feedforward"]["seed"] == 100
+    impulse = np.sum(
+        r.arrays["tau_ff"][:-1] * np.diff(r.arrays["command_t"])[:, None], axis=0
+    )
+    np.testing.assert_allclose(impulse, 0, atol=1e-12)
+    position = dry_run(
+        jobs[0][0],
+        metadata(jobs[0][0], "serial", "s", "p", "synthetic", "cold"),
+        trial=jobs[0][1],
+    )
+    assert np.all(position.arrays["tau_ff"] == 0)
+
+
+def test_split_rejects_unpaired_sessions(cfg, record, tmp_path):
+    paths = save_sessions(cfg, record, tmp_path)
+    with pytest.raises(ValueError, match="condition coverage"):
+        split_recordings(paths[:-1], cfg, tmp_path / "missing.json")
+    with pytest.raises(ValueError, match="whole session"):
+        split_recordings(paths, cfg, tmp_path / "trial.json", group="trial_id")
+    m = split_recordings(paths, cfg, tmp_path / "good.json")
+    for row in m["recordings"]:
+        if row["split"] == "validation":
+            row["excitation_mode"] = "position_only"
+    write_json(tmp_path / "bad.json", m)
+    with pytest.raises(ValueError, match="condition coverage"):
+        load_split(tmp_path / "bad.json", cfg, "fit")
+
+
+def test_mode_weighting_not_trial_count(cfg, record):
+    ff = dry_run(
+        cfg, metadata(cfg, "serial", "s", "ff", "synthetic", "cold"), feedforward=0.1
+    )
+    p = [ParameterSpace(cfg).nominal]
+    cfg["mode_weights"] = dict(position_only=3.0, position_ff=1.0)
+    a, _, _ = evaluate(Rotor(cfg), cfg, [record], p)
+    b, _, _ = evaluate(Rotor(cfg), cfg, [ff], p)
+    combined, _, _ = evaluate(Rotor(cfg), cfg, [record, ff, ff, ff], p)
+    np.testing.assert_allclose(combined, (3 * a + b) / 4)
+
+
+def test_no_unconditional_best_override():
+    from sysid.analysis import acceptable_models
+
+    with pytest.raises(ValueError, match="Empty acceptable"):
+        acceptable_models(np.array([100.0, 1.0]), np.array([1.0, 100.0]), 0.1, 0)
+    mask, best, _ = acceptable_models(
+        np.array([100.0, 1.0, 1.01]), np.array([1.0, 1.05, 1.1]), 0.1, 0
+    )
+    assert not mask[0] and best == 1
+
+
+def test_convergence_is_not_bootstrap_uncertainty(cfg):
+    from sysid.optim import convergence_diagnostic
+
+    short = convergence_diagnostic([[1.0, 1.0]] * 2, cfg, True)
+    assert not short["assessed_converged"]
+    stalled = convergence_diagnostic([[1.0, 1.0]] * 40, cfg, False)
+    assert not stalled["assessed_converged"]
+    progressing = convergence_diagnostic(
+        [[1.0 / i, 1.0 / i] for i in range(1, 41)], cfg, True
+    )
+    assert not progressing["assessed_converged"]
+
+
+def test_adapter_selection_rejects_unknown_before_sdk(cfg):
+    from sysid.adapters import create_transport
+
+    cfg["transport"]["adapter"] = "not_implemented"
+    with pytest.raises(ValueError, match="Unsupported transport"):
+        create_transport(cfg, "unopened", lambda _: None)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "blocked_log",
+        "overflow",
+        "write_failure",
+        "stale_state",
+        "stalled_producer",
+        "transport_failure",
+        "stalled_transport",
+        "estop",
+    ],
+)
+def test_collection_fault_injection(cfg, tmp_path, monkeypatch, fault):
+    """All transports below are in-memory fakes; no DDS/SDK/hardware is opened."""
+    import threading
+    import time
+    import io
+    import sysid.collection as collection
+    import sysid.adapters as adapters
+
+    stopped, release = threading.Event(), threading.Event()
+    transports = []
+
+    class FakeTransport:
+        def __init__(self, c, interface, on_state, on_stop=None):
+            self.estop = False
+            self.diagnostics = dict(missed_publication_slots=0)
+            self.count = 0
+            self.on_stop = on_stop
+            transports.append(self)
+
+            def receive():
+                seq = 0
+                while not stopped.is_set():
+                    on_state(
+                        dict(
+                            t=time.monotonic(),
+                            seq=seq,
+                            q=c["home"],
+                            dq=[0.1] * len(c["home"]),
+                            base_quaternion_wxyz=[1, 0, 0, 0],
+                        )
+                    )
+                    seq += 1
+                    if fault == "stale_state":
+                        return
+                    stopped.wait(0.002)
+
+            threading.Thread(target=receive, daemon=True).start()
+
+        def publish(self, cmd):
+            self.count += 1
+            if self.count == 3:
+                if fault == "transport_failure":
+                    raise RuntimeError("injected DDS rejection")
+                if fault == "stalled_transport":
+                    release.wait(2)
+                if fault == "estop":
+                    self.estop = True
+            return dict(
+                t=time.monotonic(),
+                write_end_t=time.monotonic(),
+                **{k: np.asarray(v, dtype=np.float32).tolist() for k, v in cmd.items()},
+            )
+
+        def stop(self):
+            self.estop = True
+            stopped.set()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(adapters, "create_transport", FakeTransport)
+    if fault in ("blocked_log", "overflow", "write_failure"):
+        original = collection.AsyncJournal
+
+        class Sink(io.StringIO):
+            def write(self, text):
+                if fault == "write_failure":
+                    raise OSError("injected disk failure")
+                release.wait(2)
+                return super().write(text)
+
+        def journal(path, on_failure, capacity, timeout):
+            return original(
+                path,
+                on_failure,
+                1 if fault == "overflow" else 10000,
+                0.03,
+                opener=lambda: Sink(),
+            )
+
+        monkeypatch.setattr(collection, "AsyncJournal", journal)
+    if fault == "stalled_producer":
+        update = CommandProcessor.update
+        calls = [0]
+
+        def stall(self, *args):
+            calls[0] += 1
+            if calls[0] == 3:
+                release.wait(2)
+            return update(self, *args)
+
+        monkeypatch.setattr(CommandProcessor, "update", stall)
+    failures = []
+
+    def run():
+        try:
+            collection.collect_hardware(
+                cfg,
+                metadata(cfg, "fake-serial", "s", "t", "mock", "cold"),
+                tmp_path / "r.npz",
+                "fake",
+                tmp_path / "estop",
+                enabled=True,
+                fixture_confirmed=True,
+            )
+        except BaseException as exc:
+            failures.append(exc)
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    try:
+        # Stop must happen while the producer/writer/transport remains blocked.
+        assert stopped.wait(1.0), f"No independent stop for {fault}"
+    finally:
+        release.set()
+        worker.join(2)
+    assert not worker.is_alive()
+    assert failures and "aborted" in str(failures[0])
+    assert not (tmp_path / "r.npz").exists()
+
+
+def test_paired_cli_preview_and_default_dry_run(cfg, tmp_path, monkeypatch):
+    from sysid.cli import main
+    import sysid.adapters as adapters
+
+    def never_transport(*args, **kwargs):
+        pytest.fail("Preview/dry-run must never open transport")
+
+    monkeypatch.setattr(adapters, "create_transport", never_transport)
+    config = tmp_path / "config.json"
+    write_json(config, cfg)
+    protocol = tmp_path / "protocol.json"
+    write_json(
+        protocol,
+        dict(
+            version=2,
+            pairs=[
+                dict(
+                    id="pair",
+                    kind="sine",
+                    feedforward=dict(
+                        amplitude=0.1, f0=0.7, f1=1.3, phase=0.2, seed=4, slew_limit=2.0
+                    ),
+                )
+            ],
+        ),
+    )
+    args = [
+        "--config",
+        str(config),
+        "collect",
+        "--protocol",
+        str(protocol),
+        "--session",
+        "s",
+        "--session-index",
+        "0",
+    ]
+    main(args + ["--out", str(tmp_path / "preview"), "--preview", "--mode", "hardware"])
+    preview = json.loads((tmp_path / "preview/preview.json").read_text())
+    assert len(preview) == 4
+    assert not list((tmp_path / "preview").glob("*.npz"))
+    main(args + ["--out", str(tmp_path / "dry")])
+    rs = [Recording.load(p).validate(cfg) for p in (tmp_path / "dry").glob("*.npz")]
+    assert {r.meta["excitation_mode"] for r in rs} == {"position_only", "position_ff"}
+    assert all(r.meta["source"] == "dry-run-kinematic" for r in rs)
+    assert all(r.meta["protocol_hash"] == digest(r.meta["protocol"]) for r in rs)
+
+
+def test_async_journal_success_preserves_actual_packets(tmp_path):
+    from sysid.collection import AsyncJournal
+
+    failures = []
+    logger = AsyncJournal(tmp_path / "stream.jsonl", failures.append, timeout=1.0)
+    packet = dict(
+        t=1.1234,
+        seq=17,
+        q_des=[float(np.float32(0.123456789))],
+        dq_des=[0.0],
+        tau_ff=[0.27],
+        kp=[20.0],
+        kd=[0.5],
+        update_seq=4,
+        update_t=1.12,
+    )
+    original = copy.deepcopy(packet)
+    assert logger.submit("command", packet)
+    packet["q_des"][0] = 999
+    assert logger.close()
+    assert not failures
+    assert logger.commands == [original]
+    saved = json.loads((tmp_path / "stream.jsonl").read_text())
+    assert saved == dict(type="command", **original)
+
+
+def test_collection_success_with_fake_serialized_transport(cfg, tmp_path, monkeypatch):
+    import threading
+    import time
+    import sysid.adapters as adapters
+    from sysid.collection import collect_hardware
+
+    class Fake:
+        def __init__(self, c, interface, on_state, on_stop=None):
+            self.estop = False
+            self.done = threading.Event()
+            self.diagnostics = dict(missed_publication_slots=0)
+            self.seq = 0
+
+            def receive():
+                while not self.done.is_set():
+                    on_state(
+                        dict(
+                            t=time.monotonic(),
+                            seq=self.seq,
+                            q=c["home"],
+                            dq=[0.1, -0.1],
+                            base_quaternion_wxyz=[1, 0, 0, 0],
+                            temperature=[25, 26],
+                            voltage=28.0,
+                        )
+                    )
+                    self.seq += 1
+                    self.done.wait(0.002)
+
+            self.thread = threading.Thread(target=receive, daemon=True)
+            self.thread.start()
+
+        def publish(self, cmd):
+            return dict(
+                t=time.monotonic(),
+                write_end_t=time.monotonic(),
+                **{k: np.asarray(v, dtype=np.float32).tolist() for k, v in cmd.items()},
+            )
+
+        def stop(self):
+            self.estop = True
+            self.done.set()
+
+        def close(self):
+            self.thread.join(0.1)
+
+    monkeypatch.setattr(adapters, "create_transport", Fake)
+    out = tmp_path / "r.npz"
+    record = collect_hardware(
+        cfg,
+        metadata(cfg, "fake-serial", "s", "t", "mock", "cold"),
+        out,
+        "fake",
+        tmp_path / "stop",
+        enabled=True,
+        fixture_confirmed=True,
+        feedforward=0.1,
+    )
+    np.testing.assert_array_equal(record.arrays["dq"][0], [0.1, -0.1])
+    np.testing.assert_array_equal(record.arrays["q"][0], cfg["home"])
+    assert record.arrays["temperature"][0].tolist() == [25, 26]
+    assert record.meta["excitation_mode"] == "position_ff"
+    assert "drained" in record.meta["logging_status"]
+    rows = [
+        json.loads(line)
+        for line in out.with_suffix(".journal.jsonl").read_text().splitlines()
+    ]
+    commands = [r for r in rows if r["type"] == "command"]
+    np.testing.assert_array_equal(
+        [r["q_des"] for r in commands], record.arrays["q_des"]
+    )
+    np.testing.assert_array_equal(
+        [r["tau_ff"] for r in commands], record.arrays["tau_ff"]
+    )
+    assert rows[0]["fit_ready"] is False
+
+
+def four_trial_records(cfg, session="s"):
+    from sysid.protocol import expand_protocol
+
+    spec = dict(
+        version=2,
+        pairs=[
+            dict(
+                id="matched",
+                kind="chirp",
+                feedforward=dict(
+                    amplitude=0.1, f0=1.1, f1=2.1, phase=0.4, seed=17, slew_limit=2.0
+                ),
+            )
+        ],
+    )
+    return [
+        dry_run(
+            tc,
+            metadata(tc, "serial", session, trial["trial_id"], "synthetic", "cold"),
+            trial=trial,
+        )
+        for tc, trial in expand_protocol(cfg, spec)
+    ]
+
+
+def test_four_condition_counterbalancing_and_matched_waveforms(cfg):
+    from sysid.protocol import counterbalanced_order, required_conditions, condition_key
+
+    orders = np.array([counterbalanced_order(4, i) for i in range(4)])
+    for column in orders.T:
+        assert sorted(column) == list(range(4))
+    transitions = [(a, b) for row in orders for a, b in zip(row[:-1], row[1:])]
+    assert len(set(transitions)) == 12  # Every directed carryover pair exactly once.
+    assert counterbalanced_order(4, 4) == counterbalanced_order(4, 0)
+    records = four_trial_records(cfg)
+    assert {
+        condition_key(r.meta["gain_profile"], r.meta["excitation_mode"])
+        for r in records
+    } == set(required_conditions(cfg))
+    for r in records:
+        assert r.meta["trial_spec"]["schedule"]["session_index"] == 0
+        np.testing.assert_array_equal(r.arrays["q_des"], records[0].arrays["q_des"])
+        expected = gains(cfg, r.meta["gain_profile"])
+        np.testing.assert_allclose(
+            r.arrays["kp"], np.broadcast_to(expected["kp"], r.arrays["kp"].shape)
+        )
+        np.testing.assert_allclose(
+            r.arrays["kd"], np.broadcast_to(expected["kd"], r.arrays["kd"].shape)
+        )
+    ff = [r for r in records if r.meta["excitation_mode"] == "position_ff"]
+    np.testing.assert_array_equal(ff[0].arrays["tau_ff"], ff[1].arrays["tau_ff"])
+    assert any(np.any(r.arrays["tau_ff"]) for r in records)
+    assert all(
+        not np.any(r.arrays["tau_ff"])
+        for r in records
+        if r.meta["excitation_mode"] == "position_only"
+    )
+
+
+@pytest.mark.parametrize("profile", ["reference_20", "deployment_30"])
+def test_per_trial_gains_replay_and_safety(cfg, profile):
+    from sysid.protocol import trial_config
+
+    tc = trial_config(cfg, dict(gain_profile=profile))
+    r = dry_run(tc, metadata(tc, "serial", "s", "t", "synthetic", "cold"))
+    r.validate(cfg)  # Analysis config need not select the trial's active profile.
+    backend = Rotor(cfg)
+    replay(backend, cfg, r, [ParameterSpace(cfg).nominal])
+    for cmd in backend.commands:
+        np.testing.assert_array_equal(cmd["kp"][0], gains(cfg, profile)["kp"])
+        np.testing.assert_array_equal(cmd["kd"][0], gains(cfg, profile)["kd"])
+    guard = SafetyGuard(tc)
+    cmd = CommandProcessor(tc, tc["home"]).update(tc["home"], [0, 0])
+    state = dict(t=1.0, q=tc["home"], dq=[0, 0])
+    guard.check(1.0, state, 1.0, cmd)
+    cmd["kp"][0] += 1
+    with pytest.raises(RuntimeError, match="gain"):
+        guard.check(1.0, state, 1.0, cmd)
+    r.arrays["kp"][3, 0] += 1
+    with pytest.raises(ValueError, match="gain profile"):
+        r.validate(cfg)
+
+
+def test_gain_profile_labels_cannot_silently_relabel_packets(cfg):
+    r = four_trial_records(cfg)[0]
+    r.meta["gain_profile"] = "deployment_30"
+    with pytest.raises(ValueError, match="metadata mismatch"):
+        r.validate(cfg)
+    r.meta["gain_profile"] = "undeclared"
+    with pytest.raises(ValueError, match="undeclared"):
+        r.validate(cfg)
+
+
+def test_nonuniform_joint_profile_and_global_gain_rejection(cfg):
+    cfg["gain_profiles"]["reference_20"] = dict(kp=[19.0, 21.0], kd=[0.4, 0.6])
+    r = four_trial_records(cfg)[0]
+    r.meta["joint_names"] = r.meta["joint_names"][::-1]
+    for k in ("q", "dq") + COMMAND_FIELDS:
+        r.arrays[k] = r.arrays[k][:, ::-1]
+    canonical = r.canonical(cfg)
+    np.testing.assert_array_equal(canonical.arrays["kp"][0], [19.0, 21.0])
+    cfg["kp"] = [20.0, 20.0]
+    with pytest.raises(ValueError, match="not global"):
+        validate_config(cfg)
+
+
+def test_four_condition_balanced_aggregation(cfg):
+    from sysid.analysis import comparison, grouped_metrics
+
+    records = four_trial_records(cfg)
+    params = [ParameterSpace(cfg).nominal]
+    scores = [evaluate(Rotor(cfg), cfg, [r], params)[0] for r in records]
+    duplicated = records + [records[1]] * 7
+    score, _, _ = evaluate(Rotor(cfg), cfg, duplicated, params)
+    np.testing.assert_allclose(score, np.mean(scores, axis=0))
+    rows = comparison(Rotor(cfg), cfg, duplicated, params[0])
+    summary = grouped_metrics(rows, cfg)
+    assert len(summary["gain_excitation"]) == 4
+    assert summary["deployment"]["gain_profile"] == "deployment_30"
+    assert summary["deployment"]["gains"] == dict(kp=30.0, kd=0.75)
+    np.testing.assert_allclose(
+        np.sum(np.square(summary["aggregate"]["identified"]["position_rmse"])), score[0]
+    )
+
+
+def test_incomplete_requires_explicit_override_and_reports_missing(
+    cfg, record, tmp_path
+):
+    from sysid.optim import fit, provenance
+    from sysid.analysis import freeze, final_test
+
+    paths = save_sessions(cfg, record, tmp_path)
+    # Remove one condition from every session; never move it to another split.
+    paths = [p for p in paths if "reference_20-position_ff" not in p.name]
+    manifest = tmp_path / "split.json"
+    with pytest.raises(ValueError, match="allow-incomplete"):
+        split_recordings(paths, cfg, manifest)
+    with pytest.warns(RuntimeWarning, match="INCOMPLETE"):
+        m = split_recordings(paths, cfg, manifest, allow_incomplete=True)
+    assert not m["coverage"]["complete"]
+    assert m["coverage"]["missing"] == ["reference_20/position_ff"]
+    with pytest.raises(ValueError, match="allow-incomplete"):
+        load_split(manifest, cfg, "fit")
+    with pytest.warns(RuntimeWarning, match="INCOMPLETE"):
+        _, records = load_split(manifest, cfg, "fit", allow_incomplete=True)
+    with pytest.raises(ValueError, match="allow-incomplete"):
+        fit(Rotor(cfg), cfg, records, tmp_path / "fit", provenance(cfg, m), 1, 4)
+    with pytest.warns(RuntimeWarning, match="INCOMPLETE"):
+        state = fit(
+            Rotor(cfg),
+            cfg,
+            records,
+            tmp_path / "fit",
+            provenance(cfg, m),
+            1,
+            4,
+            allow_incomplete=True,
+        )
+    assert not state["coverage"]["complete"]
+    with pytest.warns(RuntimeWarning, match="INCOMPLETE"):
+        bundle = freeze(
+            Rotor(cfg),
+            cfg,
+            manifest,
+            tmp_path / "fit",
+            tmp_path / "model.json",
+            allow_incomplete=True,
+        )
+    assert (
+        "INCOMPLETE" in bundle["coverage_status"]
+        and "insufficient" in bundle["uncertainty_status"]
+    )
+    with pytest.raises(ValueError, match="allow-incomplete"):
+        final_test(
+            Rotor(cfg), cfg, manifest, tmp_path / "model.json", tmp_path / "test.json"
+        )
+    with pytest.warns(RuntimeWarning, match="INCOMPLETE"):
+        report = final_test(
+            Rotor(cfg),
+            cfg,
+            manifest,
+            tmp_path / "model.json",
+            tmp_path / "test.json",
+            allow_incomplete=True,
+        )
+    assert "INCOMPLETE" in report["coverage_status"]
+
+
+def test_default_cli_session_runs_four_conditions(tmp_path):
+    from sysid.cli import main
+
+    main(
+        [
+            "collect",
+            "--session",
+            "default-0",
+            "--session-index",
+            "0",
+            "--out",
+            str(tmp_path),
+        ]
+    )
+    paths = list(tmp_path.glob("*.npz"))
+    assert len(paths) == 4
+    records = [Recording.load(p) for p in paths]
+    assert {r.meta["gain_profile"] for r in records} == {
+        "reference_20",
+        "deployment_30",
+    }
+    assert all(r.meta["source"] == "dry-run-kinematic" for r in records)
+
+
+def test_four_trial_hardware_orchestration_keeps_pd_active_with_fake(
+    cfg, tmp_path, monkeypatch
+):
+    """Exercise the hardware orchestration with an in-memory transport only."""
+    import threading, time
+    import sysid.adapters as adapters
+    from sysid.collection import collect_hardware
+    from sysid.protocol import expand_protocol
+
+    instances = []
+
+    class Fake:
+        def __init__(self, c, interface, on_state, on_stop=None):
+            self.estop = False
+            self.stop_count = 0
+            self.packets = []
+            self.done = threading.Event()
+            self.diagnostics = dict(missed_publication_slots=0)
+            instances.append(self)
+
+            def receive():
+                seq = 0
+                while not self.done.is_set():
+                    on_state(
+                        dict(
+                            t=time.monotonic(),
+                            seq=seq,
+                            q=c["home"],
+                            dq=[0.0, 0.0],
+                            base_quaternion_wxyz=[1, 0, 0, 0],
+                        )
+                    )
+                    seq += 1
+                    self.done.wait(0.002)
+
+            self.thread = threading.Thread(target=receive, daemon=True)
+            self.thread.start()
+
+        def publish(self, cmd):
+            assert not self.estop
+            assert np.all(cmd["kp"] > 0) and np.all(cmd["kd"] > 0)
+            packet = dict(
+                t=time.monotonic(),
+                write_end_t=time.monotonic(),
+                **{k: v.tolist() for k, v in cmd.items()},
+            )
+            self.packets.append(packet)
+            return packet
+
+        def stop(self):
+            self.stop_count += 1
+            self.estop = True
+            self.done.set()
+
+        def close(self):
+            self.thread.join(0.1)
+
+    monkeypatch.setattr(adapters, "create_transport", Fake)
+    protocol = dict(
+        version=2,
+        pairs=[
+            dict(
+                id="matched",
+                feedforward=dict(
+                    amplitude=0.1, f0=0.7, f1=1.3, seed=2, phase=0.0, slew_limit=2.0
+                ),
+            )
+        ],
+    )
+    jobs = []
+    for tc, spec in expand_protocol(cfg, protocol, session_index=2):
+        jobs.append(
+            (
+                tc,
+                metadata(tc, "fake-serial", "s", spec["trial_id"], "mock", "cold"),
+                spec,
+                tmp_path / (spec["trial_id"] + ".npz"),
+            )
+        )
+    tc, meta, spec, out = jobs[0]
+    rs = collect_hardware(
+        tc,
+        meta,
+        out,
+        "fake",
+        tmp_path / "estop",
+        enabled=True,
+        fixture_confirmed=True,
+        trial=spec,
+        session_trials=jobs,
+    )
+    assert len(instances) == 1 and instances[0].stop_count == 1
+    assert len(rs) == 4
+    assert len(list(tmp_path.glob("*.journal.jsonl"))) == 1
+    for r in rs:
+        r.validate(cfg)
+        assert r.meta["trial_spec"]["schedule"]["session_index"] == 2
+        assert np.all(r.arrays["kp"] > 0) and np.all(r.arrays["kd"] > 0)
+    packets = instances[0].packets
+    assert np.max(np.diff([p["t"] for p in packets])) < cfg["timing"]["command_timeout"]
+    # Each trial keeps its own publication prehistory; zero-effort stop appears
+    # only after all four, never among fit-ready commands or between profiles.
+    assert len(packets) == sum(len(r.arrays["command_t"]) for r in rs)

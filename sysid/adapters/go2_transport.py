@@ -136,8 +136,8 @@ class Go2Transport:
     def stop(self):
         # Latched zero-effort stop on rigidly fixed torso. A physical power-cut
         # remains necessary: Python/DDS cannot guarantee a stop during OS failure.
+        self.estop = True  # Latch before waiting for any outstanding DDS write.
         with self.lock:
-            self.estop = True
             for motor in self.cmd.motor_cmd:
                 motor.q = 2.146e9
                 motor.dq = 16000.0

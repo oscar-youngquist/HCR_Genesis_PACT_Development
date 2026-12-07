@@ -5,7 +5,7 @@ Scope and status
 ----------------
 
 This is a standalone, policy-free pipeline on ``go2_sys_id``, implemented over
-reviewed ``rescaled_qp_exps`` commit ``e7f0dc3``. It collects fixed-torso Go2
+reviewed ``rescaled_qp_exps`` commit ``e7f0dc3``, refining Stage 1 from ``882e713``. It collects fixed-torso Go2
 in-air excitation and fits/refines passive joint parameters in IsaacLab.
 It does not execute hardware as part of implementation/testing, refine ground
 policies, implement other robots, or train RL. No training default is changed.
@@ -29,7 +29,7 @@ Layout and old-entry-point review
 
 ``sysid/config.py`` and ``configs/go2.json`` validate robot contracts and explicit
 parameter-sharing groups. ``data.py`` owns recordings and complete-group splits;
-``trajectory.py`` excitation and deployment processing; ``collection.py`` guards
+``protocol.py`` paired session specifications; ``trajectory.py`` independent position/FF excitation and deployment processing; ``collection.py`` guards
 and recording; ``replay.py`` timestamp orchestration and objectives; ``optim.py``
 CMA-ES/checkpoints; ``analysis.py`` bootstrap, condition refits, sensitivity,
 selection, correlated ensembles and final test; ``plot.py`` plots. Narrow
@@ -64,6 +64,13 @@ policy deployment also uses SDK2 and zero desired velocity but publishes at
 50 Hz; it is not silently conflated with the C++ 500 Hz publisher. The Nov29
 HardPACT policy export in this repository is not itself a DDS transport.
 
+The audited 20/0.5 settings are retained as ``reference_20``. The requested
+**deployment profile is now 30/0.75**, named ``deployment_30``. This is an explicit
+Stage-1 protocol choice, not a claim that the previously inspected external YAML
+changed. No training or deployment policy configuration is modified. Gain-profile
+values may be scalars (broadcast to configured joint names) or per-joint arrays;
+positive Kp and Kd are mandatory. Global ``kp``/``kd`` config fields are rejected.
+
 The adapter reuses these DDS message types, field conventions, CRC and topics
 through SDK2 Python; it does not import a policy/controller. Hardware interface,
 robot serial and operator confirmation are explicit inputs. The remote **select**
@@ -84,9 +91,15 @@ use singleton groups. Every parameter kind must partition all joints exactly.
 Shared algorithms derive dimensions and permutations from names, not robot
 anatomy or motor indices. A compatible all-revolute, torque-controlled robot
 with the same interfaces requires a config; a different transport requires a
-small adapter. No other physical robot config or adapter is included. Fit every
-physical robot serial separately. Different gain/filter/timing profiles require
-a separate config and fit; known gains are checked against every recording.
+small adapter and a reviewed entry in ``adapters/__init__.py``. The validated
+``transport.adapter=go2_sdk2`` selects the only implemented transport; arbitrary
+module paths and unknown adapters are rejected before SDK import. Future B1/Z1
+configuration/transport work belongs at these boundaries, not in shared loops.
+Neither robot is implemented. No other physical robot config or adapter is included. Fit every
+physical robot serial separately. Declared gain profiles are known inputs to one
+shared fit. Filtering/timing conventions remain strict compatibility requirements.
+The transmitted gains in every packet must match that trial's declared profile;
+gains are never optimized or inferred from the mode label.
 The default bounds are broad engineering priors, not measured Go2 uncertainty.
 
 Collection procedure
@@ -96,20 +109,31 @@ Collection procedure
    allows swinging invalidates fixed-base replay. Keep a physical power-cut
    available; software/DDS watchdogs cannot guarantee safety on OS/network failure.
 2. Verify motor mapping/sign, fixture orientation and clearance throughout the
-   ENTIRE combined trajectory, including startup/return. Joint bounds do not
+   ENTIRE combined trajectory, including startup/return, settling and passive
+   shutdown. Underbody support is allowed only outside the full limb swept volume;
+   it must not obstruct or contact any moving limb, including a freely dropping leg. Joint bounds do not
    prove foot/limb self-clearance. Replay has no ground and disables self-contact;
    recordings with any fixture/limb/ground contact are out of scope.
 3. Start with small amplitudes and selected joints; then coordinated phases and
    varied bandwidth/amplitude, both motion directions, temperatures and voltages.
-   Record repeated independent sessions. Keep PD active for optional feedforward;
-   the FF fraction is in [0,1] of configured per-joint limits, default zero.
+   Record repeated independent sessions. Every session must include all FOUR
+   gain/excitation configurations below, with stabilizing PD active throughout.
+   Use consecutive ``--session-index`` values for counterbalancing.
+   Single-trial collection remains a diagnostic tool,
+   and cannot alone form a Stage-1 split.
 4. Preview with default dry-run, then IsaacLab. Commands use quintic startup,
    excitation envelope and return to the measured starting pose. Selected-joint
    excitation still brings every joint to the configured safe home pose first.
+   The session uses one transport/publisher/watchdog; it does not passively stop
+   between trials. Gains switch at a zero-FF, held-position boundary after return
+   and final settling, with the next packet checked against its known profile
+   and predicted effort. Only final completion or a fault sends passive stop.
 5. For a separately authorized future hardware session, set the serial, fixture
    confirmation, interface and stop-file path. Keep an operator at the physical
-   stop. A publisher thread independently checks fresh state and command-producer
-   timestamps, finite q/dq, fixture rotation, position/speed and predicted PD+FF torque. Any error
+   stop. An independent watchdog checks fresh state, command-production and
+   publication timestamps, finite q/dq, fixture rotation, position/speed, predicted
+   PD+FF torque and asynchronous logging progress. The publisher also checks
+   safety immediately before transmission. Any error
    latches zero-effort stop and retains a partial JSONL journal, not a fit-ready
    recording. Stop packets release motor torque; the rigid fixture must carry
    the torso and allow passive leg motion. Never use this shutdown on a standing
@@ -126,7 +150,69 @@ command timestamps are host dispatch time on one monotonic clock. Effective
 identified delay includes transport/firmware and state-receipt latency; it is not
 an independent estimate of firmware latency.
 
-Recording schema v1
+Four-condition session protocol
+-------------------------------
+
+``sysid/configs/go2_paired.json`` is now a version-2 protocol, selected by
+``default_protocol`` in the Go2 config. A normal ``collect`` invocation without
+``--trial`` runs a complete session. One matched coordinated chirp block expands
+into four separate recordings:
+
+===================  ========  ========  =================  ====================
+Gain profile         Kp        Kd        Excitation         Feedforward
+===================  ========  ========  =================  ====================
+reference_20         20        0.5       position_only      exactly zero
+reference_20         20        0.5       position_ff        independent bounded FF
+deployment_30        30        0.75      position_only      exactly zero
+deployment_30        30        0.75      position_ff        independent bounded FF
+===================  ========  ========  =================  ====================
+
+Kp units are Nm/rad and Kd units Nm s/rad. Each ``pairs`` entry defines a matched
+waveform block: ID, sine/chirp kind, optional selected joint names (omitted =
+coordinated excitation), optional operating condition, position settings and FF
+settings. Expansion crosses its specification with declared ``gain_profiles`` and
+both modes. Trial IDs are ``ID-PROFILE-MODE``. To add individual-joint excitation,
+add a block with ``joints`` listing configured names; that block also expands
+across all four conditions. No anatomy or joint-count assumptions enter scheduling.
+
+All four trials share the same position settings. Both FF trials share their
+independently generated, reproducible FF waveform/seed, so changing PD gains does
+not change the intended excitation. Gains remain constant within each trial.
+The session's initial measured q anchors startup and return targets continuously
+between trials; each replay still initializes from its own measured initial q/dq.
+
+``--session-index`` is mandatory for session collection. For indices 0,1,2,3,
+the Williams design uses orders [0,1,3,2], [1,2,0,3], [2,3,1,0], [3,0,2,1], with
+conditions numbered by the protocol's profile order and position_only/position_ff.
+Across this four-session cycle, each condition occupies every ordinal position
+and every directed adjacent pair occurs once. Continue with index 4 (cycle repeats),
+5, etc.; do not reuse index 0 for every new session. Metadata records the index,
+ordinal position and full condition order. Prefer complete cycles when practical.
+The scheduler supports other configured condition counts without robot assumptions.
+
+Position settings may override f0/f1 (Hz), duration/ramp_s/settle_s (seconds),
+amplitude (rad per joint) and phase (rad per joint). Each trial smoothly approaches
+home from measured q, settles, ramps excitation on/off, settles, and smoothly
+returns to the session's initial target, then settles again with PD active.
+Fixture restraint is required through all stages.
+FF independently specifies amplitude (Nm), f0/f1 (Hz), phase (rad), seed and
+slew_limit (Nm/s); scalars broadcast to the configured joint count. Seeded phase
+is independent of the position waveform. An envelope-weighted DC component is
+removed before scaling the whole waveform to its amplitude AND slew limits.
+Linear interpolation preserves a zero continuous torque integral and zero
+endpoints. Choose active duration as an integer multiple of command_dt for
+zero-mean ideal update holds. Real scheduling/publication jitter can perturb the
+transmitted mean; preview reports the ideal publication integral and hardware
+records the actual published integral. Replay always uses those actual packets.
+
+Each recording includes the full protocol/hash, resolved trial specification,
+gain profile and resolved gain arrays, mode, pair ID, counterbalance schedule,
+seed, realized FF phases/scales/grid and startup target q. FF is
+not proportional to the position wave, and changing position frequency/phase
+leaves the FF realization unchanged. Position-only trials contain exactly zero
+FF. Within a gain profile, known PD gains remain identical in both modes.
+
+Recording schema v3
 -------------------
 
 NPZ contains JSON ``metadata`` and numeric arrays, never pickled data:
@@ -139,12 +225,42 @@ NPZ contains JSON ``metadata`` and numeric arrays, never pickled data:
 * Available source tick, base quaternion/gyro/acceleration, temperatures,
   voltage and estimated torque are independent state-stream telemetry.
 * Metadata preserves serial/session/trial, source label, joint order, complete
-  config/hash, model version, units, timing/filter conventions, fixture orientation,
-  condition, dropped-sequence counts, duplicate/tick-gap/publication diagnostics.
+  config/hash, separate compatibility contract/hash (including asset SHA256),
+  model version, units, timing/filter conventions, fixture orientation, complete
+  trial specification, gain profile, expected gains, excitation mode and schedule,
+  operating condition, dropped-sequence counts,
+  duplicate/tick-gap/publication diagnostics.
 
-A flushed JSONL journal retains hardware metadata and actual callback/publication
-packets during collection, including raw zero-effort stop packets and
-partial/aborted sessions. Complete NPZ output
+Recording config hashes are checked against their own immutable embedded config,
+not the fitting trial configuration. Excitation bandwidth/amplitude/phase, FF
+settings, active declared gain profile, parameter priors, objective weights and
+logging settings may differ. The header, trial specification, embedded config and
+ALL actual transmitted Kp/Kd samples are checked against the analysis config's
+registry for that profile. Editing a profile definition under the same name is
+rejected when its gains disagree with a recording. Profile arrays follow the
+configured joint order, with explicit stream permutation by joint names.
+Robot identity, units, canonical ordering/mapping, assets, command convention,
+filtering, timing, fixture declaration and limits must remain compatible. Stream
+joint order may be permuted explicitly by names; its joint set must match exactly.
+Fitting configuration, objective and input-file hashes remain pinned for resume.
+Older artifacts that lack declared profile metadata cannot be silently treated
+as four-condition data. Original files/hashes remain untouched; this change does
+not automatically rewrite or relabel legacy recordings.
+
+A bounded queue hands copied callback/publication packets to a daemon JSONL
+writer. Only that writer opens/writes/flushes/closes the journal; no disk operation
+holds the shared state/command lock. Queue overflow, write failure, blocked writes
+or drain timeout invalidate the entire session and latch stop. The watchdog dispatches stop
+independently of disk, trajectory production and DDS publication. Shutdown joins
+are bounded; a blocked OS/transport still requires the physical power cut.
+Metadata journals are marked ``fit_ready=false`` throughout, including complete
+trials. They preserve raw zero-effort stop packets when logging remains healthy.
+One shared journal (named after the first scheduled output) retains all session
+packets plus per-trial specifications. Publications carry trial indices and gain
+profiles. Each NPZ segment starts with its own actual new-profile command
+prehistory, and only states with sufficient prehistory are scored. Every segment
+is validated before any fit-ready NPZ is written. Only fully drained, fault-free
+streams become validated output. Complete NPZ output
 is exclusive-create. Partial journals require manual investigation and are never
 automatically converted into fit data. Old CSV files lack the required timestamps,
 velocities, gain and publication history and are deliberately not auto-imported.
@@ -207,22 +323,37 @@ further ahead in the simulated velocity trace to match the measured trace; it
 is a diagnostic, not a replacement for the fitted command delay.
 
 The objective is the integral of summed squared encoder-position errors divided
-by trial duration, then equally averaged across complete trials, as PACE's
-position objective generalized to irregular timestamps. Optional
+by trial duration, as PACE's position objective generalized to irregular timestamps.
+Trials are equally averaged WITHIN each gain-profile × excitation-mode cell,
+then the cell means are combined using the product of positive ``mode_weights``
+and ``gain_profile_weights`` (all default to 1). Thus all four cells have equal
+influence regardless of unequal counts or repeated trials. One shared physical
+parameter vector fits all four jointly for each physical robot. Every replay
+uses actual recorded gains/commands/timestamps, its measured initial q/dq and
+fixed-base orientation; gains and nominal link inertias are never fitted. Optional
 ``--velocity-weight w --velocity-scale s`` adds w*sum(MSE_dq/s^2); defaults are
 w=0, s=1 rad/s. Always report position RMSE (rad) and velocity RMSE (rad/s)
-separately. This velocity term and equal-trial aggregation are explicit extensions
+separately and by mode. This velocity term and within-cell trial aggregation are explicit extensions
 to PACE. Use identical objective settings for fit and bootstrap.
 
 Splitting, reproducibility and uncertainty
 -----------------------------------------
 
 Create the immutable manifest BEFORE fitting. Default splitting is complete
-sessions; optional complete-trial splits are only appropriate when trials are
-independent. The manifest reserves at least one group each for validation and
+sessions; trial-level splitting is rejected. Every session and every split must
+contain all four gain/mode cells, and every declared waveform block must be complete. The manifest reserves at least one group each for validation and
 untouched final test, rejects duplicate trial identities and mixed robot serials,
 and hashes every recording. Fitting opens only fit recordings; selection opens
 only validation, and final test is read only after a model has been frozen.
+
+Incomplete datasets require ``--allow-incomplete`` explicitly at EACH of split,
+fit, bootstrap, freeze and validate. The API defaults are also strict. Overrides
+emit warnings, retain required/observed/missing coverage by session, block and
+split, and mark frozen/exported results INCOMPLETE. Missing conditions are not
+imputed or counted as validated; objective weights are renormalized over observed
+cells. Incomplete evidence cannot pass the uncertainty sufficiency gate. Manifest
+coverage is recomputed and checked on load; the manifest does not silently
+authorize later commands. Single-trial replay/plot remain diagnostic operations.
 
 Bounded normalized CMA-ES uses cmaes 0.12.0, parallel articulation candidates and
 serial complete trials. Every generation checkpoint stores full optimizer state,
@@ -234,13 +365,22 @@ total target, so resuming from 10 with --generations 30 runs 20 more. Checkpoint
 are trusted local pickle files; do not load an untrusted checkpoint. Exact GPU
 bitwise reproducibility is not promised across hardware/PhysX versions.
 
-Bootstrap resamples whole fit sessions/trials WITH replacement and runs a new
+Bootstrap resamples whole fit sessions (including all four gain/mode cells) WITH replacement and runs a new
 complete fit for every sample. It records group draws, seeds and optimizer
 provenance, and separately refits each operating-condition subset. Compare those
 condition estimates and held-out errors. One session is not sufficient for
 session uncertainty; more optimizer seeds cannot repair this. Use at least five
 independent fit groups and at least twenty bootstrap refits for even the basic
 evidence gate (these counts are not a statistical coverage guarantee).
+Every fit/refit reports minimum-budget, recent relative improvement and positive
+CMA function/step-size termination diagnostics; divergence termination is not
+convergence. Diagnostics inspect a copy so eigendecomposition cannot change
+checkpoint/resume behavior. Default gate: >=30 generations, last 10 generations
+improve <=0.001 relatively, and positive optimizer termination. Budget-limited
+refits are explicitly unresolved search error, not experimental variability.
+Resume them with a larger total generation target before interpreting their
+spread. Even this local convergence assessment cannot certify a global optimum;
+condition refits and the main fit must also pass before the evidence gate opens.
 
 Finite differences build a residual sensitivity Jacobian in normalized parameter
 coordinates; delay perturbations span at least one physics step. Singular values,
@@ -249,21 +389,36 @@ weak identifiability and tradeoffs. Freeze also evaluates whole-vector profiles
 along these directions toward the prior boundaries. Validation selects an evaluated
 vector from generation champions, nominal, bootstrap/condition refits and profiles.
 The plausible ensemble retains full vectors passing declared fit/validation score
-tolerances; the selected vector is retained even when those criteria disagree.
+tolerances. There is NO exemption for the validation winner. Nominal selection
+occurs only within the intersection. An empty intersection fails explicitly;
+no frozen model is written. Investigate inconsistent fit/validation evidence or
+revise predeclared criteria in a new experiment before opening final test.
 This is a practical model-plausibility set, not a Bayesian posterior or confidence
 region. Repeated optimizer seeds/covariance are never labelled parameter uncertainty.
 
 The sampler chooses COMPLETE ensemble rows, preserving correlations. It does not
 sample marginal bounds independently. Marginal bounds remain the full configured
 prior, even when the finite ensemble is narrower. Insufficient sessions, bootstrap
-replicates, rank, boundary behavior or ensemble diversity keeps an explicit
+replicates, optimizer convergence, rank, boundary behavior or ensemble diversity keeps an explicit
 ``insufficient evidence`` label; the sampler then requires exploratory opt-in.
 Finite profiles can still miss nonlinear/disconnected plausible regions. Gather
 more excitation/operating-condition evidence instead of claiming narrow bounds.
 
 Freeze saves an integrity-hashed model and its matching evaluated validation
-trajectories. Final test compares original nominal vs frozen identified parameters
-per joint/trial/condition, with timing-mismatch diagnostics and no refitting.
+trajectories. BOTH identified nominal and entire ensemble are frozen before test.
+Final test compares the original nominal, identified nominal and EVERY frozen
+ensemble member per joint/trial/session/operating-condition/gain/mode, with
+position/velocity RMSE and timing-mismatch diagnostics. Condition-balanced
+aggregate summaries use the same weights as fitting. ``grouped_metrics`` includes
+``gain_excitation`` (all four cells), ``gain_profile``, ``excitation_mode`` and a
+prominent ``deployment`` entry for 30/0.75; missing deployment data are flagged.
+Inspect that deployment section as well as the overall aggregate. Ensemble predictive 5–95% ranges and sample coverage are empirical,
+uncalibrated diagnostics. Test results never select or prune members. Export
+includes complete vectors, their empirical covariance/correlation (null for
+constant coordinates), provenance, evidence status, tested conditions, SI units,
+simulator mappings, metrics, empirical bounds AND separate unchanged prior bounds.
+Empirical bounds are not confidence intervals. Synthetic data never establish
+hardware validation.
 Final-test reports cannot overwrite an existing report. The software cannot stop
 an operator repeatedly creating new directories to tune on test results; doing so
 invalidates the experimental protocol. Export includes both the immutable model
@@ -279,32 +434,57 @@ optimizer dependencies into your chosen environment::
     python -m sysid --help
     python legged_gym/scripts/sysid/run_go2_sysid.py --help
 
-Default dry-run and an IsaacLab synthetic recording::
+Default four-condition preview and collection (one command, four NPZ files)::
 
-    python -m sysid collect --out /tmp/go2-dry.npz --session preview --trial chirp
-    python -m sysid collect --mode isaaclab --out /tmp/go2-sim.npz \
-      --robot-id synthetic --session sim1 --trial selected \
-      --joints FR_hip_joint FR_thigh_joint --feedforward 0.2
+    python -m sysid collect --session preview --session-index 0 \
+      --out /tmp/go2-four-preview --preview
+    python -m sysid collect --session dry01 --session-index 0 \
+      --out /tmp/go2-four-dry
+    python -m sysid collect --mode isaaclab --robot-id synthetic \
+      --session sim01 --session-index 0 --out /tmp/go2-four-sim
+
+For the next independent session, increment the index; the explicit protocol
+option is useful when previewing an edited copy::
+
+    python -m sysid collect --protocol sysid/configs/go2_paired.json \
+      --session dry02 --session-index 1 --out /tmp/go2-four-dry02
+
+A single diagnostic trial must be requested explicitly. This is not a complete
+Stage-1 dataset::
+
+    python -m sysid collect --trial diagnostic --gain-profile deployment_30 \
+      --session diagnostic --joints FR_thigh_joint --kind sine \
+      --out /tmp/go2-diagnostic.npz
+
+Preview writes ``preview.json`` with resolved specifications, duration, q ranges,
+FF peaks and ideal published torque integrals. It never opens a transport, even
+if ``--mode hardware`` is supplied. Protocol collection writes separate NPZ files
+for each paired trial under ``--out``. Edit a copy of the protocol for different
+bandwidth, amplitude, phases, seeds or joint selections; keep the robot/controller
+contract fixed. Preview every changed protocol and inspect clearance separately.
 
 Future hardware procedure (NOT executed or hardware-validated here)::
 
     python -m sysid collect --mode hardware --enable-hardware \
+      --protocol sysid/configs/go2_paired.json \
       --fixture-confirmed --interface eth0 --robot-id GO2-SERIAL-REPLACE \
-      --session cold-session-01 --trial chirp-01 --condition cold-28V \
-      --estop-file /tmp/go2-sysid-stop --out data/serial/cold01.npz
+      --session cold-session-01 --session-index 0 --condition cold-28V \
+      --estop-file /tmp/go2-sysid-stop --out data/serial/cold01
     # In another terminal, touch /tmp/go2-sysid-stop to latch a stop.
 
 Repeat independently across sessions/conditions. Put paths to only one physical
 robot's complete recordings in a split manifest; do not fit dry-run fixtures as
 physical evidence::
 
-    python -m sysid split data/serial/*.npz --out results/split.json --seed 17
+    python -m sysid split data/serial/*/*.npz --out results/split.json --seed 17
     python -m sysid fit --manifest results/split.json --out results/fit \
       --population 16 --generations 30 --seed 3
     python -m sysid fit --manifest results/split.json --out results/fit \
       --population 16 --generations 60 --seed 3 --resume
     python -m sysid bootstrap --manifest results/split.json --out results/bootstrap \
       --population 16 --generations 60 --repeats 20 --seed 31
+    python -m sysid bootstrap --manifest results/split.json --out results/bootstrap \
+      --population 16 --generations 120 --repeats 20 --seed 31 --resume
     python -m sysid freeze --manifest results/split.json --fit-dir results/fit \
       --bootstrap results/bootstrap/bootstrap.json --out results/model.json \
       --tolerance 0.25 --absolute-tolerance 0.00001
@@ -312,9 +492,9 @@ physical evidence::
       --out results/final_test.json
     python -m sysid export --model results/model.json --report results/final_test.json \
       --out results/export.json
-    python -m sysid replay --recording data/serial/cold01.npz \
+    python -m sysid replay --recording data/serial/cold01/coordinated-deployment_30-position_ff.npz \
       --model results/model.json --out results/replay.npz
-    python -m sysid plot --recording data/serial/cold01.npz \
+    python -m sysid plot --recording data/serial/cold01/coordinated-deployment_30-position_ff.npz \
       --trajectory results/replay.npz --out results/plots
 
 Pass ``--config my_config.json`` BEFORE the subcommand for another configuration.
@@ -332,9 +512,13 @@ fast shutdown in a finally block can hide Python failures::
     export ISAACLAB_SIF=/home/oyoungquist/isaaclab-apptainer-build/isaaclab-hcr-v2.sif
     bash scripts/run_sysid_isaaclab.sh smoke --population 4 --out /tmp/sysid-smoke-new
 
-The smoke command uses five short synthetic Go2 sessions, measured nonzero initial
-velocities, a four-candidate CMA-ES population, bootstrap/condition refits,
-validation selection, diagnostics/profiles and final test. It runs no hardware
+The smoke command uses five short synthetic Go2 sessions with BOTH profiles and
+BOTH modes (twenty trials), using the same counterbalanced protocol expansion.
+Recordings are generated from known passive parameters/delay with measured nonzero
+initial velocities. The check uses a four-candidate CMA-ES population, bootstrap/condition refits,
+validation selection, diagnostics/profiles and final testing of the nominal AND
+ensemble. This tiny optimization budget tests execution, not recovery accuracy
+or uncertainty coverage; it must retain an insufficient-evidence label. It runs no hardware
 and no RL. It creates its short-duration config alongside results. This command
 must fail clearly when IsaacLab is unavailable; no other simulator is substituted.
 
@@ -360,8 +544,17 @@ when using the temporary dependency directory, or simply pytest with the sysid
 extra installed. The tests cover permutations/non-12 dimensions, timestamp holds,
 delay prehistory, measured nonzero dq, bias signs, native parameter mappings,
 controller saturation, checkpoint/RNG resume, split leakage, grouped uncertainty,
-correlated sampling and hardware guards. Parameter ordering is deterministic across sorted-JSON round trips. A subprocess
+correlated sampling and hardware guards. Regressions include compatible trial
+variations versus immutable contracts, independent zero-mean FF and slew limits,
+mode weighting, paired session isolation, empty acceptance sets, frozen ensemble
+testing, and fault injection for blocked/overflowing/failed logging, stale data,
+stalled command production, failed/stalled transport and emergency stop. Parameter ordering is deterministic across sorted-JSON round trips. A subprocess
 regression checks that simulated failures cannot be hidden by Kit shutdown.
+Four-condition regressions verify balanced ordinal/carryover scheduling, matched
+waveforms across profiles, per-trial gain validation and replay, nonuniform gains
+under joint permutation, joint four-condition CMA resume, count-balanced metrics,
+whole-session isolation, explicit incomplete-data reporting, and one persistent
+PD-active hardware-session loop exercised only through an in-memory fake transport.
 The tiny rotor test fixture checks only
 orchestration and is not a substitute for IsaacLab. Exact results and runtime
 versions are recorded in ``docs/sysid/validation.rst``.

@@ -3,7 +3,8 @@ from dataclasses import dataclass
 from pathlib import Path
 import json
 import numpy as np
-from .config import digest, file_digest, permutation
+from .config import digest, file_digest, permutation, compatibility, gains, gain_profile
+from .protocol import MODES, require_coverage
 
 COMMAND_FIELDS = ("q_des", "dq_des", "kp", "kd", "tau_ff")
 
@@ -23,8 +24,29 @@ class Recording:
 
     def validate(self, c):
         m, a = self.meta, self.arrays
-        if m["schema_version"] != 1 or m["config_hash"] != digest(c):
-            raise ValueError("Recording schema/config mismatch")
+        if m["schema_version"] not in (1, 2, 3) or m["config_hash"] != digest(
+            m["config"]
+        ):
+            raise ValueError("Recording schema/config integrity mismatch")
+        if m["schema_version"] == 1:
+            # Legacy files lack an asset-content pin; require their exact config.
+            if m["config_hash"] != digest(c):
+                raise ValueError("Legacy recording requires exact config")
+        elif (
+            m["compatibility_hash"] != digest(m["compatibility"])
+            or m["compatibility"] != compatibility(c)
+            or m["compatibility"] != compatibility(m["config"])
+        ):
+            raise ValueError("Recording robot/model/controller compatibility mismatch")
+        if m["units"] != c["units"]:
+            raise ValueError("Recording units mismatch")
+        mode = m.get("excitation_mode")
+        if mode not in MODES:
+            raise ValueError("Recording must declare its excitation mode")
+        if mode == "position_only" and np.any(a["tau_ff"] != 0):
+            raise ValueError("Position-only recording contains feedforward torque")
+        if mode == "position_ff" and not np.any(a["tau_ff"] != 0):
+            raise ValueError("Position+FF recording has no feedforward excitation")
         for k in (
             "robot_id",
             "session_id",
@@ -87,11 +109,35 @@ class Recording:
                 "State gap exceeds watchdog; repair collection, do not interpolate across it"
             )
         order = permutation(m["joint_names"], c["joint_names"])
-        # Known gains are held fixed, never optimized. Different gain trials need a new config.
+        # Different declared profiles are compatible, but silently changing gains
+        # within a trial is not. Validate header, trial spec, embedded config and
+        # every transmitted packet against the analysis registry's known profile.
+        profile = m.get("gain_profile")
+        if profile not in c["gain_profiles"]:
+            raise ValueError("Missing/undeclared recording gain profile")
+        if (
+            m.get("trial_spec", {}).get("gain_profile") != profile
+            or gain_profile(m["config"]) != profile
+        ):
+            raise ValueError("Trial gain profile metadata mismatch")
+        expected = gains(c, profile)
+        recorded = gains(m["config"], profile)
         for field in ("kp", "kd"):
-            if not np.allclose(a[field][:, order], c[field], rtol=1e-6):
+            if (
+                not np.array_equal(expected[field], recorded[field])
+                or not np.array_equal(
+                    m.get("expected_gains", {}).get(field), expected[field]
+                )
+                or not np.array_equal(
+                    m["trial_spec"].get("expected_gains", {}).get(field),
+                    expected[field],
+                )
+                or not np.allclose(
+                    a[field][:, order], expected[field], rtol=1e-6, atol=1e-8
+                )
+            ):
                 raise ValueError(
-                    f"Recorded {field} does not match known deployment gains"
+                    f"Recorded {field} does not match declared trial gain profile {profile}"
                 )
         if not np.allclose(a["dq_des"], 0):
             raise ValueError(
@@ -133,14 +179,16 @@ class Recording:
         }
 
 
-def split_recordings(paths, c, output, seed=0, group="session_id"):
+def split_recordings(
+    paths, c, output, seed=0, group="session_id", allow_incomplete=False
+):
     """Assign complete sessions (default) before optimization. Never split time rows."""
     if Path(output).exists():
         raise ValueError(
             "Split manifest already exists; use a new experiment directory"
         )
-    if group not in ("session_id", "trial_id"):
-        raise ValueError("Split group must be session_id or trial_id")
+    if group != "session_id":
+        raise ValueError("Paired trials must split/bootstrap by whole session_id")
     rows, identities, trial_ids = [], set(), set()
     for p in paths:
         r = Recording.load(p).validate(c)
@@ -157,6 +205,9 @@ def split_recordings(paths, c, output, seed=0, group="session_id"):
                 trial_id=key[1],
                 condition=r.meta["condition"],
                 source=r.meta["source"],
+                excitation_mode=r.meta["excitation_mode"],
+                gain_profile=r.meta["gain_profile"],
+                pair_id=r.meta.get("trial_spec", {}).get("pair_id"),
                 group=key[0] if group == "session_id" else "/".join(key),
             )
         )
@@ -175,8 +226,11 @@ def split_recordings(paths, c, output, seed=0, group="session_id"):
     }
     for r in rows:
         r["split"] = assign[r["group"]]
+    coverage = require_coverage(c, rows, allow_incomplete)
     manifest = dict(
-        version=1,
+        version=2,
+        coverage=coverage,
+        allow_incomplete=allow_incomplete,
         config_hash=digest(c),
         robot_id=identities.pop(),
         group_by=group,
@@ -187,21 +241,32 @@ def split_recordings(paths, c, output, seed=0, group="session_id"):
     return manifest
 
 
-def load_split(path, c, split):
+def load_split(path, c, split, allow_incomplete=False):
     m = json.loads(Path(path).read_text())
-    if m["config_hash"] != digest(c) or m["version"] != 1:
+    if m["config_hash"] != digest(c) or m["version"] != 2:
         raise ValueError("Split provenance mismatch")
-    groups, identities = {}, set()
+    if m["group_by"] != "session_id":
+        raise ValueError("Paired trials require session grouping")
+    groups, identities, sessions = {}, set(), {}
     for row in m["recordings"]:
         key = (row["session_id"], row["trial_id"])
         if key in identities or (
             row["group"] in groups and groups[row["group"]] != row["split"]
         ):
             raise ValueError("Split leakage/duplicate identity")
+        if row["group"] != row["session_id"] or (
+            row["session_id"] in sessions
+            and sessions[row["session_id"]] != row["split"]
+        ):
+            raise ValueError("Session split leakage")
+        sessions[row["session_id"]] = row["split"]
         identities.add(key)
         groups[row["group"]] = row["split"]
     if set(groups.values()) != {"fit", "validation", "test"}:
         raise ValueError("All three splits must be nonempty")
+    coverage = require_coverage(c, m["recordings"], allow_incomplete)
+    if coverage != m["coverage"]:
+        raise ValueError("Manifest coverage provenance mismatch")
     result = []
     for row in m["recordings"]:
         if row["split"] != split:
@@ -214,5 +279,12 @@ def load_split(path, c, split):
             r.meta["trial_id"],
         ) != (row["session_id"], row["trial_id"]):
             raise ValueError("Recording identity mismatch")
+        if any(
+            r.meta[k] != row[k]
+            for k in ("excitation_mode", "gain_profile", "condition", "source")
+        ):
+            raise ValueError("Recording condition/profile metadata mismatch")
+        if r.meta.get("trial_spec", {}).get("pair_id") != row["pair_id"]:
+            raise ValueError("Recording pair identity mismatch")
         result.append(r)
     return m, result

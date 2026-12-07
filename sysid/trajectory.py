@@ -3,7 +3,9 @@
 # Modified for this repository: configuration-driven bounded trajectories, smooth
 # ramps, selected joints, deployment processing. See third_party/pace/NOTICE.
 """PACE linear-chirp phase adapted without robot-specific topology."""
+from copy import deepcopy
 import numpy as np
+from .config import gains, gain_profile
 
 
 def smooth(u):
@@ -12,7 +14,12 @@ def smooth(u):
 
 
 class Excitation:
-    def __init__(self, c, initial, selected=None, kind="chirp", feedforward=0.0):
+    def __init__(
+        self, c, initial, selected=None, kind="chirp", feedforward=0.0, trial=None
+    ):
+        trial = deepcopy(trial or {})
+        selected = trial.get("joints", selected)
+        kind = trial.get("kind", kind)
         self.c, self.initial, self.kind = c, np.asarray(initial), kind
         self.selected = c["joint_names"] if selected is None else selected
         if not self.selected or not set(self.selected) <= set(c["joint_names"]):
@@ -20,8 +27,102 @@ class Excitation:
         if kind not in ("sine", "chirp") or not 0 <= feedforward <= 1:
             raise ValueError("Invalid excitation or feedforward fraction")
         self.ff = feedforward
+        self.settle = c["excitation"].get("settle_s", 0.0)
+        if not np.isfinite(self.settle) or self.settle < 0:
+            raise ValueError("Invalid settling duration")
+        ff = deepcopy(trial.get("feedforward", c.get("feedforward_excitation", {})))
+        if set(ff) - {"amplitude", "f0", "f1", "phase", "seed", "slew_limit"}:
+            raise ValueError("Unknown feedforward settings")
+        ff.setdefault("amplitude", (feedforward * np.array(c["ff_limit"])).tolist())
+        ff.setdefault("f0", 0.7)
+        ff.setdefault("f1", 1.3)
+        ff.setdefault("phase", 0.0)
+        ff.setdefault("seed", 0)
+        ff.setdefault("slew_limit", 5.0)
+
+        # A scalar is shorthand for the configured joint count, never a topology.
+        def vector(key):
+            a = np.broadcast_to(
+                np.asarray(ff[key], dtype=float), (len(self.initial),)
+            ).copy()
+            if not np.isfinite(a).all():
+                raise ValueError(f"Invalid feedforward {key}")
+            return a
+
+        amplitude, f0, f1, phase, slew = [
+            vector(k) for k in ("amplitude", "f0", "f1", "phase", "slew_limit")
+        ]
+        if (
+            np.any(amplitude < 0)
+            or np.any(amplitude > c["ff_limit"])
+            or np.any(slew <= 0)
+        ):
+            raise ValueError("Invalid feedforward amplitude/slew limits")
+        if (
+            np.any(f0 <= 0)
+            or np.any(f1 < f0)
+            or np.any(f1 >= 0.5 / c["timing"]["command_dt"])
+        ):
+            raise ValueError("Invalid feedforward bandwidth")
+        mode = trial.get(
+            "excitation_mode", "position_ff" if amplitude.any() else "position_only"
+        )
+        if (
+            mode not in ("position_only", "position_ff")
+            or (mode == "position_only" and amplitude.any())
+            or (mode == "position_ff" and not amplitude.any())
+        ):
+            raise ValueError("Excitation mode disagrees with feedforward amplitude")
+        self.spec = dict(
+            trial,
+            excitation_mode=mode,
+            gain_profile=gain_profile(c),
+            expected_gains={k: v.tolist() for k, v in gains(c).items()},
+            kind=kind,
+            joints=list(self.selected),
+            position=dict(
+                c["excitation"], amplitude=c["excitation_amplitude"], phase=c["phase"]
+            ),
+            feedforward=ff,
+            initial_q=self.initial.tolist(),
+        )
+        phase += np.random.default_rng(ff["seed"]).uniform(-np.pi, np.pi, len(phase))
+        duration = c["excitation"]["duration"]
+        self.ff_times = np.linspace(
+            0, duration, max(3, int(np.ceil(duration / c["timing"]["command_dt"])) + 1)
+        )
+        u = self.ff_times[:, None]
+        ramp = min(c["excitation"]["ramp_s"], duration / 2)
+        envelope = smooth(u / ramp) * smooth((duration - u) / ramp)
+        raw = np.sin(2 * np.pi * (f0 * u + (f1 - f0) * u * u / (2 * duration)) + phase)
+        # Remove the ENVELOPE-weighted mean, retaining zero endpoints. Linear
+        # interpolation has exactly zero continuous integral; command-grid holds
+        # are also zero-mean when duration is an integer number of update periods.
+        mean = np.trapz(envelope * raw, self.ff_times, axis=0) / np.trapz(
+            envelope, self.ff_times, axis=0
+        )
+        raw = envelope * (raw - mean)
+        peak = np.maximum(np.max(np.abs(raw), axis=0), 1e-15)
+        rate = np.maximum(
+            np.max(
+                np.abs(np.diff(raw, axis=0)) / np.diff(self.ff_times)[:, None], axis=0
+            ),
+            1e-15,
+        )
+        scale = np.minimum(amplitude / peak, slew / rate)
+        self.ff_values = raw * scale
+        self.spec["feedforward_realization"] = dict(
+            phase=phase.tolist(),
+            scale=scale.tolist(),
+            grid_s=self.ff_times.tolist(),
+            zero_mean="piecewise-linear torque integral over active interval",
+        )
         self.mask = np.array([n in self.selected for n in c["joint_names"]])
-        self.duration = c["excitation"]["duration"] + 2 * c["excitation"]["ramp_s"]
+        self.duration = (
+            c["excitation"]["duration"]
+            + 2 * c["excitation"]["ramp_s"]
+            + 3 * self.settle
+        )
         # Validate the complete sampled trajectory before opening any transport.
         ts = np.arange(
             0, self.duration + c["timing"]["command_dt"], c["timing"]["command_dt"]
@@ -45,23 +146,30 @@ class Excitation:
             return self.initial + smooth(t / ramp) * (
                 home - self.initial
             ), np.zeros_like(home)
-        if t > ramp + duration:
-            return home + smooth((t - ramp - duration) / ramp) * (
+        if t > ramp + 2 * self.settle + duration:
+            return home + smooth((t - ramp - 2 * self.settle - duration) / ramp) * (
                 self.initial - home
             ), np.zeros_like(home)
-        u = t - ramp
+        if t < ramp + self.settle or t > ramp + self.settle + duration:
+            return home, np.zeros_like(home)
+        u = t - ramp - self.settle
         f1 = e["f1"] if self.kind == "chirp" else e["f0"]
-        phase = (
-            2 * np.pi * (e["f0"] * u + (f1 - e["f0"]) * u * u / (2 * duration))
-            + np.asarray(c["phase"])
-        )
+        phase = 2 * np.pi * (
+            e["f0"] * u + (f1 - e["f0"]) * u * u / (2 * duration)
+        ) + np.asarray(c["phase"])
         envelope = smooth(u / min(ramp, duration / 2)) * smooth(
             (duration - u) / min(ramp, duration / 2)
         )
         wave = np.sin(phase) * envelope * self.mask
         return (
             home + np.array(c["excitation_amplitude"]) * wave,
-            self.ff * np.array(c["ff_limit"]) * wave,
+            np.array(
+                [
+                    np.interp(u, self.ff_times, self.ff_values[:, j])
+                    for j in range(len(home))
+                ]
+            )
+            * self.mask,
         )
 
 
@@ -89,7 +197,7 @@ class CommandProcessor:
         return dict(
             q_des=q,
             dq_des=np.zeros_like(q),
-            kp=np.array(c["kp"]),
-            kd=np.array(c["kd"]),
+            kp=gains(c)["kp"],
+            kd=gains(c)["kd"],
             tau_ff=np.array(ff),
         )

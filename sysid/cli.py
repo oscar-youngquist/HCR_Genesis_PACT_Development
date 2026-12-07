@@ -3,7 +3,7 @@ import argparse
 from pathlib import Path
 import json
 import numpy as np
-from .config import DEFAULT_CONFIG, ParameterSpace, load_config, validate_config
+from .config import ROOT, DEFAULT_CONFIG, ParameterSpace, load_config, validate_config
 from .data import Recording, split_recordings, load_split, write_json
 from .collection import metadata, dry_run, hardware_authorization, collect_hardware
 from .replay import replay, evaluate
@@ -20,7 +20,27 @@ def parser():
     collect.add_argument("--out", required=True)
     collect.add_argument("--robot-id", default="synthetic")
     collect.add_argument("--session", required=True)
-    collect.add_argument("--trial", required=True)
+    collect.add_argument(
+        "--trial",
+        help="Explicit single-trial diagnostic; default is a complete session",
+    )
+    collect.add_argument(
+        "--gain-profile", help="Declared profile for a single diagnostic trial"
+    )
+    collect.add_argument(
+        "--session-index",
+        type=int,
+        help="Consecutive session number for counterbalanced ordering (start at 0)",
+    )
+    collect.add_argument("--allow-incomplete", action="store_true")
+    collect.add_argument(
+        "--protocol", help="Paired protocol JSON; --out is a session directory"
+    )
+    collect.add_argument(
+        "--preview",
+        action="store_true",
+        help="Validate and write a command preview without transport",
+    )
     collect.add_argument("--condition", default="ambient")
     collect.add_argument("--joints", nargs="+")
     collect.add_argument("--kind", choices=["sine", "chirp"], default="chirp")
@@ -34,6 +54,7 @@ def parser():
     split.add_argument("recordings", nargs="+")
     split.add_argument("--out", required=True)
     split.add_argument("--seed", type=int, default=0)
+    split.add_argument("--allow-incomplete", action="store_true")
     split.add_argument(
         "--group", choices=["session_id", "trial_id"], default="session_id"
     )
@@ -44,6 +65,7 @@ def parser():
         s.add_argument("--population", type=int, default=16)
         if name in ("fit", "bootstrap", "freeze", "validate"):
             s.add_argument("--manifest", required=True)
+            s.add_argument("--allow-incomplete", action="store_true")
         if name in ("fit", "bootstrap"):
             s.add_argument("--generations", type=int, default=30)
             s.add_argument("--seed", type=int, default=0)
@@ -87,30 +109,49 @@ def smoke(backend, c, out):
     space = ParameterSpace(c)
     truth = space.decode(np.full(len(space.entries), -0.7))
     paths = []
+    from .protocol import expand_protocol, required_conditions
+
+    # Same four-condition scheduler as collection, shortened only for this
+    # synthetic check. Both profiles share position and independently seeded FF.
+    protocol = dict(
+        version=2,
+        gain_profiles=list(c["gain_profiles"]),
+        order="williams",
+        pairs=[
+            dict(
+                id="smoke",
+                kind="chirp",
+                feedforward=dict(
+                    amplitude=0.2, f0=1.1, f1=2.3, phase=0.7, seed=101, slew_limit=4.0
+                ),
+            )
+        ],
+    )
     for i in range(5):
-        r = dry_run(
-            c,
-            metadata(
-                c,
-                "synthetic-smoke",
-                f"s{i}",
-                "trial",
-                "isaaclab-synthetic",
-                f"phase-{i}",
-            ),
-        )
-        # Explicitly exercise measured nonzero initial velocity.
-        r.arrays["dq"][0] = 0.03 * (i + 1)
-        tr = replay(backend, c, r, [truth])
-        r.arrays.update(q=tr["q"][0], dq=tr["dq"][0])
-        repeated = replay(backend, c, r, [truth])
-        np.testing.assert_allclose(repeated["q"], tr["q"], atol=2e-5, rtol=1e-5)
-        np.testing.assert_allclose(repeated["dq"], tr["dq"], atol=2e-4, rtol=1e-4)
-        np.testing.assert_allclose(repeated["dq"][0, 0], 0.03 * (i + 1), atol=1e-6)
-        r.meta.update(source="isaaclab-synthetic", synthetic_truth=truth.tolist())
-        path = out / f"s{i}.npz"
-        r.save(path)
-        paths.append(path)
+        for tc, trial in expand_protocol(c, protocol, i):
+            r = dry_run(
+                tc,
+                metadata(
+                    tc,
+                    "synthetic-smoke",
+                    f"s{i}",
+                    trial["trial_id"],
+                    "isaaclab-synthetic",
+                    f"fixture-{i}",
+                ),
+                trial=trial,
+            )
+            r.arrays["dq"][0] = 0.03 * (i + 1)
+            tr = replay(backend, c, r, [truth])
+            r.arrays.update(q=tr["q"][0], dq=tr["dq"][0])
+            repeated = replay(backend, c, r, [truth])
+            np.testing.assert_allclose(repeated["q"], tr["q"], atol=2e-5, rtol=1e-5)
+            np.testing.assert_allclose(repeated["dq"], tr["dq"], atol=2e-4, rtol=1e-4)
+            np.testing.assert_allclose(repeated["dq"][0, 0], 0.03 * (i + 1), atol=1e-6)
+            r.meta.update(source="isaaclab-synthetic", synthetic_truth=truth.tolist())
+            path = out / f"s{i}-{trial['trial_id']}.npz"
+            r.save(path)
+            paths.append(path)
     manifest_path = out / "split.json"
     split_recordings(paths, c, manifest_path)
     m, rs = load_split(manifest_path, c, "fit")
@@ -138,6 +179,11 @@ def smoke(backend, c, out):
         dict(
             status="PASS: synthetic IsaacLab only",
             api_audit=backend.audit,
+            modes=["position_only", "position_ff"],
+            synthetic_truth=truth.tolist(),
+            session_count=5,
+            trial_count=len(paths),
+            required_conditions=required_conditions(c),
             physics_dt=c["timing"]["physics_dt"],
             hardware_executed=False,
             rl_executed=False,
@@ -149,9 +195,79 @@ def main(argv=None):
     args = parser().parse_args(argv)
     c = load_config(args.config)
     if args.action == "collect":
-        meta = metadata(
-            c, args.robot_id, args.session, args.trial, args.mode, args.condition
-        )
+        from .protocol import expand_protocol
+        from .config import digest
+
+        if args.protocol or not args.trial:
+            if args.session_index is None:
+                raise ValueError(
+                    "Session collection requires --session-index (0, 1, ... for counterbalancing)"
+                )
+            if args.trial or args.joints or args.feedforward or args.gain_profile:
+                raise ValueError(
+                    "Protocol owns trial ids, selected joints and feedforward"
+                )
+            protocol_path = (
+                Path(args.protocol) if args.protocol else ROOT / c["default_protocol"]
+            )
+            protocol = json.loads(protocol_path.read_text())
+            trials = expand_protocol(
+                c, protocol, args.session_index, args.allow_incomplete
+            )
+            jobs = [
+                (tc, spec, Path(args.out) / f"{spec['trial_id']}.npz")
+                for tc, spec in trials
+            ]
+        else:
+            if not args.trial:
+                raise ValueError("Specify --trial or --protocol")
+            protocol = None
+            from .protocol import trial_config
+
+            spec = {"gain_profile": args.gain_profile or c["default_gain_profile"]}
+            jobs = [(trial_config(c, spec), spec, Path(args.out))]
+        recordings = []
+        for tc, spec, path in jobs:
+            meta = metadata(
+                tc,
+                args.robot_id,
+                args.session,
+                spec.get("trial_id", args.trial) if spec else args.trial,
+                args.mode,
+                spec.get("condition", args.condition) if spec else args.condition,
+            )
+            if protocol:
+                meta.update(protocol=protocol, protocol_hash=digest(protocol))
+            r = dry_run(tc, meta, args.joints, args.kind, args.feedforward, trial=spec)
+            recordings.append((tc, meta, spec, path, r))
+        if args.preview:
+            preview = []
+            for tc, meta, spec, path, r in recordings:
+                a = r.arrays
+                preview.append(
+                    dict(
+                        trial=r.meta["trial_spec"],
+                        duration_s=float(a["command_t"][-1]),
+                        q_min=a["q_des"].min(axis=0).tolist(),
+                        q_max=a["q_des"].max(axis=0).tolist(),
+                        ff_peak=np.abs(a["tau_ff"]).max(axis=0).tolist(),
+                        published_ff_integral=np.sum(
+                            a["tau_ff"][:-1] * np.diff(a["command_t"])[:, None], axis=0
+                        ).tolist(),
+                        source="kinematic preview; no physical validation",
+                    )
+                )
+            write_json(
+                Path(args.out) / "preview.json" if protocol else args.out, preview
+            )
+            print("Preview written; no transport opened")
+            return
+        # Preflight every output before any hardware transport can be opened.
+        if any(
+            path.exists() or path.with_suffix(".journal.jsonl").exists()
+            for _, _, _, path, _ in recordings
+        ):
+            raise ValueError("Collection output already exists")
         if args.mode == "hardware":
             hardware_authorization(
                 args.enable_hardware,
@@ -160,10 +276,11 @@ def main(argv=None):
                 args.interface,
                 args.estop_file,
             )
+            tc, meta, spec, path, _ = recordings[0]
             collect_hardware(
-                c,
+                tc,
                 meta,
-                args.out,
+                path,
                 args.interface,
                 args.estop_file,
                 args.joints,
@@ -171,15 +288,21 @@ def main(argv=None):
                 args.feedforward,
                 enabled=args.enable_hardware,
                 fixture_confirmed=args.fixture_confirmed,
+                trial=spec,
+                session_trials=[
+                    (tc, meta, spec, path) for tc, meta, spec, path, _ in recordings
+                ],
             )
             return
-        r = dry_run(c, meta, args.joints, args.kind, args.feedforward)
         if args.mode == "dry-run":
-            r.save(args.out)
-            print("Saved dry-run kinematic recording; not physical validation")
+            for tc, meta, spec, path, r in recordings:
+                r.save(path)
+            print("Saved dry-run kinematic recordings; not physical validation")
             return
     if args.action == "split":
-        split_recordings(args.recordings, c, args.out, args.seed, args.group)
+        split_recordings(
+            args.recordings, c, args.out, args.seed, args.group, args.allow_incomplete
+        )
         return
     if args.action == "export":
         from .analysis import read_bundle
@@ -203,7 +326,9 @@ def main(argv=None):
         plot(c, args.recording, args.trajectory, args.out)
         return
     if args.action == "smoke":
-        c["excitation"].update(duration=0.16, ramp_s=0.12, f0=0.1, f1=0.5)
+        c["excitation"].update(
+            duration=0.16, ramp_s=0.12, settle_s=0.02, f0=0.1, f1=0.5
+        )
         c["excitation_amplitude"] = [0.01] * len(c["joint_names"])
         validate_config(c)
         Path(args.out).mkdir(parents=True, exist_ok=True)
@@ -215,10 +340,11 @@ def main(argv=None):
             c, capacity=max(4, getattr(args, "population", 4)), device=args.device
         )
         if args.action == "collect":
-            tr = replay(backend, c, r, [ParameterSpace(c).nominal])
-            r.arrays.update(q=tr["q"][0], dq=tr["dq"][0])
-            r.meta["source"] = "isaaclab-synthetic"
-            r.validate(c).save(args.out)
+            for tc, meta, spec, path, r in recordings:
+                tr = replay(backend, c, r, [ParameterSpace(c).nominal])
+                r.arrays.update(q=tr["q"][0], dq=tr["dq"][0])
+                r.meta["source"] = "isaaclab-synthetic"
+                r.validate(c).save(path)
         elif args.action == "replay":
             from .analysis import read_bundle
 
@@ -237,7 +363,7 @@ def main(argv=None):
         elif args.action == "fit":
             from .optim import fit, provenance
 
-            m, rs = load_split(args.manifest, c, "fit")
+            m, rs = load_split(args.manifest, c, "fit", args.allow_incomplete)
             fit(
                 backend,
                 c,
@@ -250,6 +376,7 @@ def main(argv=None):
                 args.resume,
                 args.velocity_weight,
                 args.velocity_scale,
+                allow_incomplete=args.allow_incomplete,
             )
         elif args.action == "bootstrap":
             from .analysis import bootstrap
@@ -266,6 +393,7 @@ def main(argv=None):
                 args.resume,
                 args.velocity_weight,
                 args.velocity_scale,
+                allow_incomplete=args.allow_incomplete,
             )
         elif args.action == "freeze":
             from .analysis import freeze
@@ -279,11 +407,14 @@ def main(argv=None):
                 args.bootstrap,
                 args.tolerance,
                 args.absolute_tolerance,
+                allow_incomplete=args.allow_incomplete,
             )
         elif args.action == "validate":
             from .analysis import final_test
 
-            final_test(backend, c, args.manifest, args.model, args.out)
+            final_test(
+                backend, c, args.manifest, args.model, args.out, args.allow_incomplete
+            )
         elif args.action == "smoke":
             smoke(backend, c, args.out)
     except BaseException:

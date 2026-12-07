@@ -5,6 +5,7 @@
 """Bounded normalized CMA-ES; covariance describes search, not uncertainty."""
 from pathlib import Path
 import hashlib
+from copy import deepcopy
 import importlib.metadata
 import pickle
 import platform
@@ -14,6 +15,7 @@ import numpy as np
 from .config import ROOT, ParameterSpace, digest, file_digest
 from .replay import evaluate
 from .data import write_json
+from .protocol import require_coverage, condition_weights
 
 
 def provenance(c, manifest):
@@ -88,6 +90,62 @@ def save_checkpoint(path, state):
     tmp.replace(path)
 
 
+def optimizer_converged(optimizer):
+    # should_stop also reports divergence/ill-conditioning. Only positive
+    # function/step-size termination is admissible as a convergence signal.
+    # Inspect a copy: its eigendecomposition may mutate C, breaking exact resume
+    # if a diagnostic changes cached optimizer state before pickling.
+    probe = deepcopy(optimizer)
+    probe.should_stop()
+    flat = (
+        probe.generation > probe._funhist_term
+        and np.ptp(probe._funhist_values) < probe._tolfun
+    )
+    small = np.all(probe._sigma * np.diag(probe._C) < probe._tolx) and np.all(
+        np.abs(probe._sigma * probe._pc) < probe._tolx
+    )
+    return bool(flat or small)
+
+
+def convergence_diagnostic(history, c, optimizer_stop=False):
+    """Search progress is a gate on bootstrap interpretation, not uncertainty.
+
+    Plateau alone can be premature. Require CMA's termination criterion as well
+    as a minimum budget and a stable recent best. Short budget-limited refits
+    remain explicitly unresolved and cannot establish experimental variability.
+    """
+    cfg = c.get("convergence", {})
+    window = int(cfg.get("window", 10))
+    minimum = int(cfg.get("minimum_generations", 30))
+    tolerance = float(cfg.get("relative_improvement", 0.001))
+    if window < 2 or minimum < window or not 0 <= tolerance < 1:
+        raise ValueError("Invalid convergence assessment settings")
+    best = np.minimum.accumulate(np.min(np.asarray(history), axis=1))
+    improvement = (
+        float((best[-window] - best[-1]) / max(abs(best[-window]), 1e-15))
+        if len(best) >= window
+        else None
+    )
+    assessed = (
+        len(best) >= minimum
+        and improvement is not None
+        and improvement <= tolerance
+        and optimizer_stop
+    )
+    return dict(
+        assessed_converged=bool(assessed),
+        generations=len(best),
+        optimizer_stop=bool(optimizer_stop),
+        recent_relative_improvement=improvement,
+        criteria=dict(
+            window=window, minimum_generations=minimum, relative_improvement=tolerance
+        ),
+        status="termination and plateau observed; local optimum not guaranteed"
+        if assessed
+        else "optimizer error unresolved; do not interpret refit spread as experimental uncertainty",
+    )
+
+
 def fit(
     backend,
     c,
@@ -100,6 +158,7 @@ def fit(
     resume=False,
     velocity_weight=0.0,
     velocity_scale=1.0,
+    allow_incomplete=False,
 ):
     try:
         from cmaes import CMA
@@ -107,6 +166,7 @@ def fit(
         raise RuntimeError("Install the sysid extra: cmaes==0.12.0") from exc
     if generations < 1 or population < 4 or velocity_weight < 0 or velocity_scale <= 0:
         raise ValueError("Invalid optimizer/objective settings")
+    coverage = require_coverage(c, [r.meta for r in recordings], allow_incomplete)
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     path = out / "checkpoint.pkl"
@@ -116,6 +176,8 @@ def fit(
         seed=seed,
         velocity_weight=velocity_weight,
         velocity_scale=velocity_scale,
+        condition_weights=condition_weights(c),
+        allow_incomplete=allow_incomplete,
     )
     fingerprint = digest(
         dict(
@@ -150,6 +212,7 @@ def fit(
             provenance=provenance_data,
             settings=settings,
             generation=0,
+            coverage=coverage,
             best=None,
             archive=[],
             history=[],
@@ -182,6 +245,9 @@ def fit(
         state["history"].append(scores.tolist())
         state["generation"] += 1
         state.update(optimizer_rng=optimizer._rng.get_state(), rng=rng_state())
+        state["convergence"] = convergence_diagnostic(
+            state["history"], c, optimizer_converged(optimizer)
+        )
         save_checkpoint(path, state)
         print(
             f"generation={state['generation']} best_fit={state['best']['score']:.7g}",
@@ -200,6 +266,8 @@ def fit(
                 "best",
                 "archive",
                 "history",
+                "convergence",
+                "coverage",
             )
         },
     )

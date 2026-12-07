@@ -73,34 +73,6 @@
     0.8,
     -1.5
   ],
-  "kp": [
-    20,
-    20,
-    20,
-    20,
-    20,
-    20,
-    20,
-    20,
-    20,
-    20,
-    20,
-    20
-  ],
-  "kd": [
-    0.5,
-    0.5,
-    0.5,
-    0.5,
-    0.5,
-    0.5,
-    0.5,
-    0.5,
-    0.5,
-    0.5,
-    0.5,
-    0.5
-  ],
   "q_min": [
     -0.5,
     0,
@@ -231,14 +203,16 @@
     "f0": 0.1,
     "f1": 1.5,
     "duration": 12.0,
-    "ramp_s": 3.0
+    "ramp_s": 3.0,
+    "settle_s": 1.0
   },
   "transport": {
     "kind": "unitree_sdk2",
     "command_topic": "rt/lowcmd",
     "state_topic": "rt/lowstate",
     "motor_mode": 1,
-    "estop_button_mask": 8
+    "estop_button_mask": 8,
+    "adapter": "go2_sdk2"
   },
   "parameters": {
     "armature": {
@@ -423,5 +397,36 @@
     30.1,
     30.1,
     15.7
-  ]
+  ],
+  "mode_weights": {
+    "position_only": 1.0,
+    "position_ff": 1.0
+  },
+  "logging": {
+    "queue_capacity": 2048,
+    "write_timeout_s": 0.1,
+    "drain_timeout_s": 2.0
+  },
+  "convergence": {
+    "window": 10,
+    "minimum_generations": 30,
+    "relative_improvement": 0.001
+  },
+  "gain_profiles": {
+    "reference_20": {
+      "kp": 20.0,
+      "kd": 0.5
+    },
+    "deployment_30": {
+      "kp": 30.0,
+      "kd": 0.75
+    }
+  },
+  "default_gain_profile": "deployment_30",
+  "deployment_gain_profile": "deployment_30",
+  "gain_profile_weights": {
+    "reference_20": 1.0,
+    "deployment_30": 1.0
+  },
+  "default_protocol": "sysid/configs/go2_paired.json"
 }

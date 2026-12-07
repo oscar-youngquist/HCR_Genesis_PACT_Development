@@ -6,6 +6,7 @@
 import numpy as np
 from .config import ParameterSpace
 from .data import COMMAND_FIELDS
+from .protocol import trial_weights
 
 
 def held_commands(recording, t, delay):
@@ -88,4 +89,8 @@ def evaluate(
         tr = replay(backend, c, r, parameters)
         reports.append(metrics(r, tr, velocity_weight, velocity_scale))
         trajectories.append(tr)
-    return np.mean([m["score"] for m in reports], axis=0), trajectories, reports
+    # One shared physical vector, with gains taken from each recorded packet.
+    # Balance gain × excitation cells before aggregating, not raw trial counts.
+    weights = trial_weights(c, [r.meta for r in recordings])
+    score = np.sum(np.asarray([m["score"] for m in reports]) * weights[:, None], axis=0)
+    return score, trajectories, reports

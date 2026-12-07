@@ -1,0 +1,29 @@
+{
+  "version": 2,
+  "pairs": [
+    {
+      "id": "coordinated",
+      "kind": "chirp",
+      "position": {
+        "f0": 0.1,
+        "f1": 1.5,
+        "duration": 12.0,
+        "ramp_s": 3.0,
+        "settle_s": 1.0
+      },
+      "feedforward": {
+        "amplitude": 0.5,
+        "f0": 0.7,
+        "f1": 2.3,
+        "phase": 0.4,
+        "seed": 2301,
+        "slew_limit": 3.0
+      }
+    }
+  ],
+  "gain_profiles": [
+    "reference_20",
+    "deployment_30"
+  ],
+  "order": "williams"
+}

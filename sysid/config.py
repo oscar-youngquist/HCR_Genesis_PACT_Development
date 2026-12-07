@@ -4,6 +4,7 @@
 """Validated robot contract and grouped physical parameter space (SI units)."""
 from pathlib import Path
 import hashlib
+from copy import deepcopy
 import json
 import numpy as np
 
@@ -26,6 +27,37 @@ def digest(value):
 
 def file_digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def compatibility(c):
+    """Immutable model/controller contract, excluding experiment design and priors.
+
+    Full configurations remain hashed in each recording. Only these declared
+    trial/analysis fields may vary across recordings; unknown fields fail closed
+    by remaining in the contract. Asset bytes are pinned, not just their pathname.
+    """
+    excluded = {
+        "excitation",
+        "excitation_amplitude",
+        "phase",
+        "feedforward_excitation",
+        "parameters",
+        "mode_weights",
+        "logging",
+        "convergence",
+        "gain_profiles",
+        "gain_profile",
+        "default_gain_profile",
+        "deployment_gain_profile",
+        "gain_profile_weights",
+        "default_protocol",
+    }
+    contract = {k: v for k, v in c.items() if k not in excluded}
+    asset = Path(c["asset_path"])
+    if not asset.is_absolute():
+        asset = ROOT / asset
+    contract["asset_sha256"] = file_digest(asset)
+    return deepcopy(contract)
 
 
 def permutation(source, target):
@@ -55,8 +87,6 @@ def validate_config(c):
         "sign",
         "offset",
         "home",
-        "kp",
-        "kd",
         "q_min",
         "q_max",
         "velocity_limit",
@@ -83,7 +113,7 @@ def validate_config(c):
         or np.any(amp < 0)
     ):
         raise ValueError("Excitation leaves configured position envelope")
-    for k in ("velocity_limit", "motor_velocity_limit", "effort_limit", "kp", "kd"):
+    for k in ("velocity_limit", "motor_velocity_limit", "effort_limit"):
         if np.any(np.array(c[k]) <= 0):
             raise ValueError(f"{k} must be positive")
     if np.any(np.array(c["ff_limit"]) < 0) or np.any(
@@ -123,8 +153,51 @@ def validate_config(c):
         raise ValueError("Fixed-base quaternion must be normalized WXYZ")
     if c["units"] != {"q": "rad", "dq": "rad/s", "effort": "N m", "time": "s"}:
         raise ValueError("Only SI recording units are supported")
+    if "kp" in c or "kd" in c:
+        raise ValueError("Declare gains in gain_profiles, not global kp/kd")
+    if not c.get("gain_profiles"):
+        raise ValueError("At least one declared gain profile is required")
+    for name in c["gain_profiles"]:
+        if not isinstance(name, str) or not name or "/" in name or "\\" in name:
+            raise ValueError("Invalid gain profile identifier")
+        gains(c, name)
+    for key in ("default_gain_profile", "deployment_gain_profile"):
+        if c[key] not in c["gain_profiles"]:
+            raise ValueError(f"Unknown {key}")
+    gains(c)
+    from .protocol import condition_weights
+    from .adapters import validate_adapter
+
+    condition_weights(c)
+    validate_adapter(c)
     ParameterSpace(c)
     return c
+
+
+def gain_profile(c):
+    """A trial chooses a declared profile; the default is only for standalone tools."""
+    return c.get("gain_profile", c["default_gain_profile"])
+
+
+def gains(c, profile=None):
+    """Resolve known SI gains to joint-sized arrays; gains are never fit parameters."""
+    name = gain_profile(c) if profile is None else profile
+    if name not in c["gain_profiles"]:
+        raise ValueError(f"Undeclared gain profile: {name}")
+    spec = c["gain_profiles"][name]
+    if set(spec) != {"kp", "kd"}:
+        raise ValueError("A gain profile must declare exactly kp and kd")
+    result = {}
+    for key in ("kp", "kd"):
+        value = np.broadcast_to(
+            np.asarray(spec[key], dtype=float), (len(c["joint_names"]),)
+        ).copy()
+        if not np.isfinite(value).all() or np.any(value <= 0):
+            raise ValueError(
+                f"Profile {name}: {key} must be finite and positive (PD stays active)"
+            )
+        result[key] = value
+    return result
 
 
 class ParameterSpace:

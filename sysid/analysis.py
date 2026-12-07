@@ -10,6 +10,7 @@ from .config import ParameterSpace, UNITS, digest
 from .data import load_split, write_json
 from .optim import fit, provenance, save_trajectories
 from .replay import evaluate
+from .protocol import trial_weights, condition_key, condition_weights
 
 
 def batched_evaluate(backend, c, recordings, parameters, **kwargs):
@@ -40,10 +41,11 @@ def bootstrap(
     resume=False,
     velocity_weight=0.0,
     velocity_scale=1.0,
+    allow_incomplete=False,
 ):
     if repeats < 1:
         raise ValueError("Bootstrap repeat count must be positive")
-    manifest, recordings = load_split(manifest_path, c, "fit")
+    manifest, recordings = load_split(manifest_path, c, "fit", allow_incomplete)
     group_by = manifest["group_by"]
 
     def group(r):
@@ -76,6 +78,7 @@ def bootstrap(
             resume=resume and (run / "checkpoint.pkl").exists(),
             velocity_weight=velocity_weight,
             velocity_scale=velocity_scale,
+            allow_incomplete=allow_incomplete,
         )
         results.append(
             dict(
@@ -83,6 +86,9 @@ def bootstrap(
                 parameters=state["best"]["parameters"],
                 score=state["best"]["score"],
                 checkpoint_fingerprint=state["fingerprint"],
+                convergence=state["convergence"],
+                coverage=state["coverage"],
+                trial_modes=[r.meta["excitation_mode"] for r in sample],
             )
         )
         write_json(
@@ -94,6 +100,7 @@ def bootstrap(
                 manifest_hash=digest(manifest),
                 config_hash=digest(c),
                 independent_groups=len(groups),
+                coverage=manifest["coverage"],
                 objective=dict(
                     velocity_weight=velocity_weight, velocity_scale=velocity_scale
                 ),
@@ -117,10 +124,13 @@ def bootstrap(
             resume=resume and (run / "checkpoint.pkl").exists(),
             velocity_weight=velocity_weight,
             velocity_scale=velocity_scale,
+            allow_incomplete=allow_incomplete,
         )
         condition_refits.append(
             dict(
                 condition=condition,
+                convergence=state["convergence"],
+                coverage=state["coverage"],
                 independent_groups=len({group(r) for r in subset}),
                 parameters=state["best"]["parameters"],
                 score=state["best"]["score"],
@@ -141,6 +151,7 @@ def sensitivity(backend, c, recordings, parameters):
     """
     space = ParameterSpace(c)
     x = space.encode(parameters)
+    weights = trial_weights(c, [r.meta for r in recordings])
     columns = []
     for j, (kind, _, _) in enumerate(space.entries):
         h = (
@@ -154,14 +165,14 @@ def sensitivity(backend, c, recordings, parameters):
         _, trs, _ = evaluate(backend, c, recordings, space.decode([minus, plus]))
         # Weight by state hold duration and trial duration (position objective).
         chunks = []
-        for r, tr in zip(recordings, trs):
+        for r, tr, weight in zip(recordings, trs, weights):
             t = r.arrays["state_t"]
             dt = np.diff(t)
             w = np.r_[dt[0] / 2, (dt[:-1] + dt[1:]) / 2, dt[-1] / 2] / (t[-1] - t[0])
             chunks.append(
                 (
                     (tr["q"][1] - tr["q"][0])
-                    * np.sqrt(w[:, None])
+                    * np.sqrt(weight * w[:, None])
                     / (plus[j] - minus[j])
                 ).ravel()
             )
@@ -221,6 +232,12 @@ def comparison(backend, c, recordings, parameters):
             trial_id=r.meta["trial_id"],
             condition=r.meta["condition"],
             source=r.meta["source"],
+            excitation_mode=r.meta["excitation_mode"],
+            gain_profile=r.meta["gain_profile"],
+            gain_excitation=condition_key(
+                r.meta["gain_profile"], r.meta["excitation_mode"]
+            ),
+            joint_names=c["joint_names"],
         )
         for i, label in enumerate(("nominal", "identified")):
             row[label] = dict(
@@ -234,6 +251,145 @@ def comparison(backend, c, recordings, parameters):
     return results
 
 
+def acceptable_models(fit_scores, val_scores, tolerance, absolute_tolerance):
+    """Intersect predeclared fit AND validation criteria; never exempt a winner."""
+    if not np.isfinite(fit_scores).all() or not np.isfinite(val_scores).all():
+        raise ValueError("Nonfinite selection scores")
+    fit_limit = float(np.min(fit_scores) * (1 + tolerance) + absolute_tolerance)
+    val_limit = float(np.min(val_scores) * (1 + tolerance) + absolute_tolerance)
+    mask = (fit_scores <= fit_limit) & (val_scores <= val_limit)
+    if not mask.any():
+        raise ValueError(
+            "Empty acceptable model set: fit and validation criteria conflict; collect evidence or revise predeclared criteria in a new experiment"
+        )
+    best = int(np.flatnonzero(mask)[np.argmin(val_scores[mask])])
+    return mask, best, dict(fit_limit=fit_limit, validation_limit=val_limit)
+
+
+def grouped_metrics(rows, c):
+    """Condition-balanced per-joint metrics, with deployment gains highlighted.
+
+    Squared per-trial RMSE is time-averaged MSE. Applying the same cell weights
+    as fitting makes the aggregate consistent with the position objective.
+    Timing diagnostics remain unaligned and individually inspectable.
+    """
+
+    def summarize(subset):
+        weights = trial_weights(c, subset)
+        result = {}
+        for label in ("nominal", "identified"):
+            result[label] = {
+                metric: np.sqrt(
+                    np.sum(
+                        np.square([r[label][metric] for r in subset])
+                        * weights[:, None],
+                        axis=0,
+                    )
+                ).tolist()
+                for metric in ("position_rmse", "velocity_rmse")
+            }
+            result[label]["timing_mismatch_s_by_trial"] = [
+                r[label]["timing_mismatch_s"] for r in subset
+            ]
+        return result
+
+    result = {
+        "aggregate": summarize(rows),
+        "aggregation": "balanced gain/excitation cell means",
+    }
+    for field in (
+        "gain_excitation",
+        "gain_profile",
+        "excitation_mode",
+        "condition",
+        "session_id",
+    ):
+        result[field] = {
+            value: summarize([r for r in rows if r[field] == value])
+            for value in sorted({r[field] for r in rows})
+        }
+    deployment = c["deployment_gain_profile"]
+    result["deployment"] = dict(
+        gain_profile=deployment,
+        gains=c["gain_profiles"][deployment],
+        metrics=result["gain_profile"].get(deployment),
+        status="reported"
+        if deployment in result["gain_profile"]
+        else "MISSING: deployment gains untested",
+    )
+    return result
+
+
+def ensemble_validation(backend, c, recordings, parameters):
+    """Evaluate every frozen vector without selecting or pruning on these data.
+
+    The ensemble is discrete: predictive ranges and coverage are empirical
+    diagnostics, not calibrated confidence intervals or hardware validation.
+    """
+    rows, predictions = [], []
+    for i, p in enumerate(parameters):
+        comparison_rows = comparison(backend, c, recordings, p)
+        rows.append(
+            dict(
+                index=i,
+                parameter_hash=digest(p),
+                results=comparison_rows,
+                grouped_metrics=grouped_metrics(comparison_rows, c),
+            )
+        )
+        _, tr, _ = evaluate(backend, c, recordings, [p])
+        predictions.append(tr)
+    coverage = []
+    for j, r in enumerate(recordings):
+        row = dict(
+            session_id=r.meta["session_id"],
+            trial_id=r.meta["trial_id"],
+            condition=r.meta["condition"],
+            excitation_mode=r.meta["excitation_mode"],
+            gain_profile=r.meta["gain_profile"],
+            gain_excitation=condition_key(
+                r.meta["gain_profile"], r.meta["excitation_mode"]
+            ),
+        )
+        for k in ("q", "dq"):
+            values = np.stack([trs[j][k][0] for trs in predictions])
+            low, high = np.quantile(values, [0.05, 0.95], axis=0)
+            row[k] = dict(
+                empirical_90pct_range_mean_width=np.mean(high - low, axis=0).tolist(),
+                observed_sample_coverage=np.mean(
+                    (r.arrays[k] >= low) & (r.arrays[k] <= high), axis=0
+                ).tolist(),
+            )
+        coverage.append(row)
+    return dict(
+        models=rows,
+        predictive_diagnostics=coverage,
+        calibrated=False,
+        note="Complete frozen ensemble evaluated; no test-based selection or pruning",
+    )
+
+
+def empirical_dependence(models):
+    centered = models - models.mean(axis=0)
+    covariance = centered.T @ centered / max(len(models) - 1, 1)
+    scale = np.sqrt(np.diag(covariance))
+    denominator = scale[:, None] * scale[None, :]
+    correlation = np.divide(
+        covariance, denominator, out=np.zeros_like(covariance), where=denominator > 0
+    )
+    return dict(
+        covariance=covariance.tolist(),
+        correlation=[
+            [
+                float(correlation[i, j]) if denominator[i, j] > 0 else None
+                for j in range(len(scale))
+            ]
+            for i in range(len(scale))
+        ],
+        source="retained complete plausible parameter vectors, NOT CMA covariance",
+    )
+
+
 def freeze(
     backend,
     c,
@@ -243,12 +399,13 @@ def freeze(
     bootstrap_path=None,
     tolerance=0.25,
     absolute_tolerance=1e-5,
+    allow_incomplete=False,
 ):
     """Select using validation, then freeze content-addressed model before test."""
     if tolerance < 0 or absolute_tolerance < 0:
         raise ValueError("Invalid predeclared plausibility tolerance")
-    manifest, val = load_split(manifest_path, c, "validation")
-    _, train = load_split(manifest_path, c, "fit")
+    manifest, val = load_split(manifest_path, c, "validation", allow_incomplete)
+    _, train = load_split(manifest_path, c, "fit", allow_incomplete)
     f = json.loads((Path(fit_dir) / "fit.json").read_text())
     if f["provenance"] != provenance(c, manifest):
         raise ValueError("Fit provenance differs from current data/config/code/runtime")
@@ -308,12 +465,10 @@ def freeze(
     objective = {k: settings[k] for k in ("velocity_weight", "velocity_scale")}
     scores, _, _ = batched_evaluate(backend, c, val, candidates, **objective)
     fit_scores, _, _ = batched_evaluate(backend, c, train, candidates, **objective)
-    best = int(np.argmin(scores))
-    p = candidates[best]
-    mask = (scores <= scores[best] * (1 + tolerance) + absolute_tolerance) & (
-        fit_scores <= fit_scores.min() * (1 + tolerance) + absolute_tolerance
+    mask, best, limits = acceptable_models(
+        fit_scores, scores, tolerance, absolute_tolerance
     )
-    mask[best] = True
+    p = candidates[best]
     plausible = candidates[mask]
     diag = sensitivity(backend, c, train, p)
     diag["profile_candidate_count"] = len(candidates)
@@ -323,13 +478,29 @@ def freeze(
     )
     sufficient = (
         evidence is not None
+        and manifest["coverage"]["complete"]
+        and f["coverage"]["complete"]
+        and all(
+            row["coverage"]["complete"]
+            for row in evidence["refits"] + evidence.get("condition_refits", [])
+        )
         and evidence["independent_groups"] >= 5
         and len(evidence["refits"]) >= 20
+        and f.get("convergence", {}).get("assessed_converged", False)
+        and all(
+            row.get("convergence", {}).get("assessed_converged", False)
+            for row in evidence["refits"]
+        )
+        and all(
+            row.get("convergence", {}).get("assessed_converged", False)
+            for row in evidence.get("condition_refits", [])
+        )
         and diag["weak_rank"] == 0
         and not diag["boundary_hits"]
         and len(plausible) >= 3
     )
     space = ParameterSpace(c)
+    validation = comparison(backend, c, val, p)
     bundle = dict(
         version=1,
         config=c,
@@ -342,6 +513,30 @@ def freeze(
         identified=p.tolist(),
         ensemble=plausible.tolist(),
         sampler="uniform_complete_vector",
+        dependence=empirical_dependence(plausible),
+        empirical_bounds=np.stack(
+            [plausible.min(axis=0), plausible.max(axis=0)], axis=1
+        ).tolist(),
+        empirical_bounds_status="range of retained vectors; not confidence bounds; never replace priors",
+        prior_bounds=space.bounds.tolist(),
+        tested_conditions=sorted({r.meta["condition"] for r in train + val}),
+        excitation_modes=sorted({r.meta["excitation_mode"] for r in train + val}),
+        condition_weights=condition_weights(c),
+        gain_profiles=c["gain_profiles"],
+        deployment_gain_profile=c["deployment_gain_profile"],
+        coverage=manifest["coverage"],
+        coverage_status="complete"
+        if manifest["coverage"]["complete"]
+        else "INCOMPLETE: exploratory override; missing conditions unvalidated",
+        optimizer_convergence=f.get("convergence"),
+        simulator_mappings=dict(
+            armature="PhysX joint armature kg m^2",
+            damping="PhysX viscous friction N m s/rad; drive damping zero",
+            friction="PhysX equal static/dynamic joint Coulomb friction N m; not ground friction",
+            delay="seconds; first physics step at or after delayed publication",
+            bias="physical q = encoder q + bias; PD uses encoder q",
+            controller="one explicit PD + FF effort calculation; fixed gains and nominal link inertias",
+        ),
         marginal_bounds=space.bounds.tolist(),
         marginal_bounds_status="conservative configured prior; never sample independently",
         uncertainty_status="empirical bootstrap ensemble; no coverage guarantee"
@@ -352,11 +547,17 @@ def freeze(
         else "hardware in-air; final test pending",
         validated=False,
         scope="Only tested fixed-base in-air conditions; no ground-contact fidelity claim",
-        validation=comparison(backend, c, val, p),
+        validation=validation,
+        validation_grouped_metrics=grouped_metrics(validation, c),
+        validation_ensemble=ensemble_validation(backend, c, val, plausible.tolist()),
         diagnostics=diag,
         bootstrap=evidence,
         validation_selection=dict(
             score=float(scores[best]),
+            fit_score=float(fit_scores[best]),
+            **limits,
+            retained_fit_scores=fit_scores[mask].tolist(),
+            retained_validation_scores=scores[mask].tolist(),
             relative_tolerance=tolerance,
             absolute_tolerance=absolute_tolerance,
         ),
@@ -384,9 +585,9 @@ def read_bundle(path, c):
     return b
 
 
-def final_test(backend, c, manifest_path, bundle_path, out):
+def final_test(backend, c, manifest_path, bundle_path, out, allow_incomplete=False):
     b = read_bundle(bundle_path, c)
-    manifest, recordings = load_split(manifest_path, c, "test")
+    manifest, recordings = load_split(manifest_path, c, "test", allow_incomplete)
     if digest(manifest) != b["manifest_hash"]:
         raise ValueError("Final-test split mismatch")
     if provenance(c, manifest) != b["provenance"]:
@@ -395,6 +596,7 @@ def final_test(backend, c, manifest_path, bundle_path, out):
         )
     if Path(out).exists():
         raise ValueError("Final-test report exists; do not reuse it for selection")
+    rows = comparison(backend, c, recordings, b["identified"])
     result = dict(
         model_hash=b["model_hash"],
         manifest_hash=b["manifest_hash"],
@@ -402,7 +604,15 @@ def final_test(backend, c, manifest_path, bundle_path, out):
         status="synthetic check"
         if all(r.meta["source"] != "hardware" for r in recordings)
         else "held-out in-air comparison; inspect metrics",
-        results=comparison(backend, c, recordings, b["identified"]),
+        results=rows,
+        grouped_metrics=grouped_metrics(rows, c),
+        ensemble=ensemble_validation(backend, c, recordings, b["ensemble"]),
+        frozen_ensemble_hash=digest(b["ensemble"]),
+        tested_conditions=sorted({r.meta["condition"] for r in recordings}),
+        physical_validation=False,
+        evidence_status=b["uncertainty_status"],
+        coverage=manifest["coverage"],
+        coverage_status=b["coverage_status"],
     )
     write_json(out, result)
     return result
