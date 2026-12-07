@@ -79,6 +79,7 @@ class TargetedInteractions:
         self.native=native;self.env=native.env;self.cfg=native.cfg
         e=self.env;dev=e.device;n=e.num_envs
         self.target_family=torch.full((n,),-1,device=dev,dtype=torch.long)
+        self._targeted_rows=None
         self.bin=torch.full_like(self.target_family,-1)
         self.direction=torch.zeros(n,3,device=dev)
         self.force=torch.zeros(n,device=dev);self.plateau=self.force.clone()
@@ -114,6 +115,12 @@ class TargetedInteractions:
     def targeted(self):return self.target_family>=0
 
     @property
+    def targeted_indices(self):
+        # Family membership changes only on reset, unlike load/validity masks.
+        if self._targeted_rows is None:self._targeted_rows=self.targeted.nonzero().flatten()
+        return self._targeted_rows
+
+    @property
     def controlled(self):return self.native.controlled|self.targeted
 
     def keep_commands(self,ids):
@@ -124,6 +131,7 @@ class TargetedInteractions:
             self.env.heading_commands[selected]=self.env.simulator.base_euler[selected,2]
 
     def reset(self,ids):
+        self._targeted_rows=None
         self.native.reset(ids)
         self.target_family[ids]=-1;self.rejected[ids]=False;self.timed_out[ids]=False
         self.ever_loaded[ids]=False
@@ -178,26 +186,31 @@ class TargetedInteractions:
             base_exposure=self.exposure.sum(2)[descriptor_family,bins]*e.dt
             base_enabled=torch.multinomial((1+base_exposure).rsqrt(),1).squeeze(-1).bool()
         gains=torch.tensor(e.cfg.compliance.ee_gain,device=e.device)
+        demand=forces[idx,None,None]*coefficient[idx,None,None]*gains*axes[None]
+        mixed_coeff=permitted_coefficients(diagonals[None],family[:,None],parity[mask,None],coefficient[idx,None])
+        mixed_demand=diagonals[None]*mixed_coeff*forces[idx,None,None]*gains
+        direction_ids=torch.arange(len(axes),device=e.device)
         for attempt in range(self.max_attempts):
             if attempt:pose=sample_poses(bins,e.compliance.bounds)
-            candidate=pose[idx];e.ee_goal_sphere[chosen]=candidate
-            path_ok=~e.collision_check(chosen)
+            # Consume every proposal/score draw as before, including resolved
+            # pairs. Only the deterministic geometry work uses unresolved rows.
+            pending=(~valid).nonzero().flatten()
+            candidate=pose[idx[pending]];e.ee_goal_sphere[chosen[pending]]=candidate
+            scores=torch.rand(pairs,len(axes),device=e.device)[idx]
+            if not len(pending):continue
+            path_ok=~e.collision_check(chosen[pending])
             start=cartesian(candidate)
-            demand=forces[idx,None,None]*coefficient[idx,None,None]*gains*axes[None]
-            ample=displacement_feasible(start,demand,e)
+            ample=displacement_feasible(start,demand[pending],e)
             restricted=~ample
-            options=torch.where((family==2)[:,None],restricted,ample)
+            options=torch.where((family[pending]==2)[:,None],restricted,ample)
             # Each mixed member yields along a different axis. Test its actual
             # permitted displacement, not the full diagonal applied-force vector.
-            mixed_coeff=permitted_coefficients(diagonals[None],family[:,None],parity[mask,None],coefficient[idx,None])
-            mixed_demand=diagonals[None]*mixed_coeff*forces[idx,None,None]*gains
-            mixed_ok=displacement_feasible(start,mixed_demand,e)
-            options=torch.where((family==3)[:,None],mixed_ok,options)
+            mixed_ok=displacement_feasible(start,mixed_demand[pending],e)
+            options=torch.where((family[pending]==3)[:,None],mixed_ok,options)
             if self.fresh:
-                options &= (family!=3)[:,None] | (torch.arange(18,device=e.device)[None]>=6)
-            options=pair_all(options,idx,pairs)
+                options &= (family[pending]!=3)[:,None] | (direction_ids[None]>=6)
+            options=pair_all(options,idx[pending],pairs)
             # Shared random direction scores for corresponding pair members.
-            scores=torch.rand(pairs,len(axes),device=e.device)[idx]
             if self.fresh:
                 coverage=self.exposure.sum(-1)[family,self.bin[chosen]]*e.dt
                 scores=scores.pow(1/(1+coverage).rsqrt().clamp_min(.05))
@@ -206,12 +219,12 @@ class TargetedInteractions:
                 shared=torch.zeros(pairs,len(axes),device=e.device)
                 shared.index_add_(0,idx,scores)
                 scores=shared[idx]
-            scores=scores.masked_fill(~options,-1)
+            scores=scores[pending].masked_fill(~options,-1)
             which=scores.argmax(-1);d=axes[which]
-            mixed=family==3
+            mixed=family[pending]==3
             d=torch.where(mixed[:,None],diagonals[which],d)
-            ok=pair_all(path_ok&options.any(-1),idx,pairs)
-            take=ok&~valid;goals[take]=candidate[take];direction[take]=d[take];valid|=ok
+            ok=pair_all(path_ok&options.any(-1),idx[pending],pairs)
+            take=pending[ok];goals[take]=candidate[ok];direction[take]=d[ok];valid[take]=True
         self.rejected[chosen]=~valid
         # Rejected bins retain a safe native goal, but are explicitly setup
         # failures with no targeted force/exposure, never a zero-elevation fallback.
@@ -295,7 +308,7 @@ class TargetedInteractions:
             self.reference_health[5]+=(valid&(offset>.30001)).sum()
             self.reference_health[6]=torch.maximum(self.reference_health[6],torch.where(valid,offset,0.).max())
             self.reference_health[7]+=e.compliance.recovery_failed.sum()
-        ids=self.targeted.nonzero().flatten()
+        ids=self.targeted_indices
         if not len(ids):return
         key=(self.target_family[ids],self.bin[ids])
         active=e.ee_force_ext_world[ids].norm(dim=-1)>.5

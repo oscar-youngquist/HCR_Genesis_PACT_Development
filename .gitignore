@@ -83,3 +83,4 @@ wandb
 build
 *debug*
 resources/terrains/*.stl
+!docs/b1z1_pact_training_optimization_results.json

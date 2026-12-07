@@ -252,6 +252,8 @@ def prepare(a, indices=None):
         safe = torch.where(good[:, None], raw, torch.zeros_like(raw)).clone()
         safe[~good, 6] = 1
         fixed = mechanics(a.dynamics_backend, {"rollout_initial_state": safe[:, :51], "dynamics_state": safe})
+        from .b1z1_solve_cache import factor_mechanics
+        factor_mechanics(fixed, positive_definite=True)
         if local_valid is not None:
             eligible = good & local_valid[offset:offset+len(raw)]
             fixed.local_h = raw.new_zeros((len(raw), 3, fixed.mass_matrix.shape[-1]))
@@ -406,8 +408,10 @@ def objective(a, batch, actions, context):
     fixed = SimpleNamespace(**{k: v[valid] for k, v in fixed.items()})
     state = data["state"]
     # Singular/non-positive mechanics must not enter a differentiable solve.
-    _, info = torch.linalg.cholesky_ex(fixed.mass_matrix)
-    good = info == 0
+    if not hasattr(fixed, 'mass_cholesky'):
+        from .b1z1_solve_cache import factor_mechanics
+        factor_mechanics(fixed, positive_definite=True)
+    good = fixed.mass_factor_info.flatten() == 0
     if not good.any():
         return zero, metrics
     data = {k: v[good] for k, v in data.items()}
@@ -428,9 +432,10 @@ def objective(a, batch, actions, context):
     metrics.update({"rejection_" + name: value for name, value in rejection_metrics.items()})
     # Reuse the existing analytic rollout, discarding its observed-state objective.
     # Dummy post_v is the pre-state: no observed x_next is read anywhere here.
+    from .b1z1_solve_cache import solve_mass
     rollout_context = SimpleNamespace(foot_jacobians=fixed.foot_jacobians, base_jacobian=fixed.base_jacobian,
         pre_v_canonical=state[:, 26:51], post_v_canonical=state[:, 26:51],
-        forward_dynamics=lambda g: torch.linalg.solve(fixed.mass_matrix, (g-fixed.bias).unsqueeze(-1)).squeeze(-1))
+        forward_dynamics=lambda g: solve_mass(fixed, g-fixed.bias))
     mask = torch.zeros(len(state), dtype=torch.bool, device=state.device)
     rollout = differentiable_bard_rollout_loss(context=rollout_context, control_torque=torque,
         interval_grf_world=grf, applied_wrench_world=wrench, control_dt=state.new_full((len(state), 1), a.cfg["dt"]),
@@ -499,19 +504,23 @@ def objective(a, batch, actions, context):
 
 def backward(a, batch, ppo_loss, actions, context):
     """Actor-owned PCGrad; diagnostic VJPs never accumulate .grad buffers."""
+    from .b1z1_gradient_checks import check_gradients
     weight = scheduled_coefficient(a)
     if weight == 0:
         ppo_loss.backward()
+        check_gradients(a, (p.grad for p in getattr(a, 'ppo_parameters', ())))
         return
     mapping = getattr(a, "actor_physics_index_map", None)
     if mapping is not None and not (mapping[batch["indices"]] >= 0).any():
         ppo_loss.backward()
+        check_gradients(a, (p.grad for p in getattr(a, 'ppo_parameters', ())))
         return
     loss, metrics = objective(a, batch, actions, context)
     metrics["loss_scaled"] = weight * loss.detach()
     parameters = a.ppo_parameters
     physics_grad = torch.autograd.grad(loss, parameters, retain_graph=True, allow_unused=True)
     ppo_grad = torch.autograd.grad(ppo_loss, parameters, retain_graph=True, allow_unused=True)
+    check_gradients(a, (*physics_grad, *ppo_grad))
     if getattr(a, "actor_physics_paths", None) is not None:
         torque, grf = a.actor_physics_paths
         total_vjp, contact_vjp = torch.autograd.grad(loss, (torque, grf), retain_graph=True, allow_unused=True)
@@ -520,6 +529,7 @@ def backward(a, batch, ppo_loss, actions, context):
             if mediated is not None:
                 for name, vjp in (("direct", total_vjp-mediated), ("grf_mediated", mediated)):
                     grads = torch.autograd.grad(torque, parameters, vjp, retain_graph=True, allow_unused=True)
+                    check_gradients(a, grads)
                     metrics[name + "_actor_gradient_norm"] = sum(
                         (g.square().sum() for g in grads if g is not None), loss.new_zeros(())).sqrt()
         a.actor_physics_paths = None
@@ -535,6 +545,7 @@ def backward(a, batch, ppo_loss, actions, context):
     # Explicit estimation now belongs to the encoder optimizer, not the decoders.
     heads = list(dict.fromkeys([*a.decoder_parameters, *a.actor_critic.explicit_decoder.parameters()]))
     unexpected = torch.autograd.grad(loss, heads, retain_graph=True, allow_unused=True)
+    check_gradients(a, unexpected)
     metrics.update(actor_gradient_norm=norm.sqrt(), ppo_gradient_norm=pnorm.sqrt(),
                    actor_to_ppo_gradient_ratio=norm.sqrt() / pnorm.sqrt().clamp_min(1e-12),
                    ppo_gradient_cosine=dot / (norm*pnorm).sqrt().clamp_min(1e-12),
@@ -544,6 +555,7 @@ def backward(a, batch, ppo_loss, actions, context):
         auxiliary_backward(a, a.actor_optimizer, ppo_loss, loss, weight=weight)
     else:
         ppo_loss.backward()
+        check_gradients(a, (p.grad for p in getattr(a, 'ppo_parameters', ())))
     for name, value in metrics.items():
         a.actor_physics_metrics[name] = a.actor_physics_metrics.get(name, 0) + value.detach()
 
@@ -596,8 +608,10 @@ def _logged_component(a, name):
 def finish(a, metrics, updates):
     metrics.update({"ActorPhysics/" + k: v for k, v in getattr(a, "actor_sampling_metrics", {}).items()})
     if enabled(a.cfg):
-        metrics.update({"ActorPhysics/" + k: v.item() / max(updates, 1)
-                        for k, v in a.actor_physics_metrics.items() if _logged_component(a, k)})
+        selected = {k: v for k, v in a.actor_physics_metrics.items() if _logged_component(a, k)}
+        if selected:
+            values = torch.stack(list(selected.values())).cpu().tolist()
+            metrics.update({"ActorPhysics/" + k: v / max(updates, 1) for k, v in zip(selected, values)})
         metrics["ActorPhysics/scheduled_coefficient"] = scheduled_coefficient(a)
         if "ActorPhysics/ee_velocity" in metrics:
             # Same update reduction as the raw tag; full scalar loss weight,

@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from contextlib import contextmanager
 import warnings
 import torch
+from .b1z1_solve_cache import factor_mechanics, solve_mass
 from rsl_rl.algorithms.pc_grad import PCGrad
 from legged_gym.utils.math_utils import quat_apply
 from rsl_rl.algorithms.hard_pact_bard import (
@@ -106,8 +107,7 @@ def losses(model, context, batch, fixed, cfg, metrics=None):
     # Detached M makes torch.linalg.solve's backward an RHS-only M^-T solve.
     rollout_context = SimpleNamespace(foot_jacobians=fixed.foot_jacobians,
         base_jacobian=fixed.base_jacobian, pre_v_canonical=pre_v, post_v_canonical=post_v,
-        forward_dynamics=lambda force: torch.linalg.solve(
-            fixed.mass_matrix, (force - fixed.bias).unsqueeze(-1)).squeeze(-1))
+        forward_dynamics=lambda force: solve_mass(fixed, force - fixed.bias))
     rollout = differentiable_bard_rollout_loss(context=rollout_context,
         control_torque=torque, interval_grf_world=grf_world,
         applied_wrench_world=applied, control_dt=dt,
@@ -295,6 +295,8 @@ def cache_rollout(a):
             value[bad] = 0
         chunk["rollout_initial_state"][bad, 6] = 1
         terms = mechanics(a.dynamics_backend, chunk)
+        if a.cfg.get('use_pinn_rollout_loss', True):
+            factor_mechanics(terms)
         for name, value in vars(terms).items():
             pieces.setdefault(name, []).append(value)
     return SimpleNamespace(**{name: torch.cat(values) for name, values in pieces.items()})

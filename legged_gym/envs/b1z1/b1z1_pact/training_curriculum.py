@@ -69,7 +69,7 @@ def environment_class(parent):
             from ..directional_compliance import cartesian
             with torch.no_grad():
                 sampler=self.interactions
-                ids=sampler.targeted.nonzero().flatten()
+                ids=sampler.targeted_indices
                 if not len(ids):return
                 label=self.explicit_labels_buf[ids]
                 velocity=(context['base_velocity'][ids].detach()-label[:,:3])/self.base_velocity_scale

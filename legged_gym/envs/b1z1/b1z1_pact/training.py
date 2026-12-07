@@ -164,17 +164,15 @@ def run(args,native_args):
     try:
         env=environment_class(parent)(cfg,class_to_dict(cfg.sim),args.gpu,native_args.headless)
         class Runner(B1Z1PACTRunner):
-            def save(self,path,iteration=None):
-                with tempfile.TemporaryDirectory(dir=args.output_dir) as tmp:
-                    native=Path(tmp)/'checkpoint.pt';super().save(native,iteration)
-                    saved=torch.load(native,map_location='cpu',weights_only=False)
+            def checkpoint_payload(self,iteration=None):
+                saved=super().checkpoint_payload(iteration)
                 saved['pact_training']=dict(version=1,tracking_quality=getattr(env,'pact_tracking_quality',0.),
                     counters=env.interactions.counters.cpu(),exposure=env.interactions.exposure.cpu(),
                     accepted=env.interactions.pose_acceptance.cpu())
                 saved['pact_training']['statistics']={name:getattr(env.interactions,name).cpu() for name in
                     ('accepted','attempted','rejections','loaded','recovery','timeouts','invalid',
                      'active_offset_sum','loaded_episodes','qualification_failed','conditional','estimator_sums','reference_health')}
-                atomic_save(saved,path)
+                return saved
 
             def _log(self,iteration,final_iteration,metrics,*rest):
                 total,count=env.interactions.nominal_quality.cpu().tolist()
@@ -246,10 +244,12 @@ def run(args,native_args):
             result['friction_semantics']='Isaac Sim 5.x [static effort Nm, dynamic effort Nm, viscous Nms/rad]; static sticking not modeled as Coulomb slip'
             return result
         dump('mechanics_initial.json',verified_mechanics())
-        nonfinite=torch.zeros((),device=args.gpu)
-        def check(g):nonfinite.add_((~torch.isfinite(g)).sum());return g
-        for parameter in runner.actor_critic.parameters():
-            if parameter.requires_grad:parameter.register_hook(check)
+        from rsl_rl.algorithms.b1z1_gradient_checks import FiniteGradientCounter
+        counter=FiniteGradientCounter(args.gpu)
+        runner.alg.finite_gradient_counter=counter
+        for optimizer in (runner.alg.actor_optimizer,runner.alg.encoder_pcgrad,runner.alg.decoder_pcgrad):
+            optimizer.gradient_observer=counter
+        nonfinite=counter.count
         start=time.perf_counter()
         # Keep train.py's established --max_iterations semantics, including
         # resume: this many updates in this invocation, with global counters kept.

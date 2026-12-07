@@ -592,9 +592,14 @@ class B1Z1PACTRunner:
         print("\n".join(lines))
 
     def save(self, path, iteration=None):
-        from rsl_rl.utils.b1z1_training_checkpoint import capture, atomic_save
+        from rsl_rl.utils.b1z1_training_checkpoint import atomic_save
+        atomic_save(self.checkpoint_payload(iteration), path)
+
+    def checkpoint_payload(self, iteration=None):
+        """Allow task metadata to join the payload before the one atomic write."""
+        from rsl_rl.utils.b1z1_training_checkpoint import capture
         saved_iteration = self.current_learning_iteration if iteration is None else int(iteration)
-        atomic_save({
+        return {
             "training_state": capture(self, saved_iteration),
             "model_state_dict": self.actor_critic.state_dict(),
             "privileged_decoder_state_dict": self.privileged_decoder.state_dict(),
@@ -610,7 +615,7 @@ class B1Z1PACTRunner:
             "kl_controller_state": self.alg.kl_controller.state_dict(),
             "force_curriculum_state": staged_force_curriculum_state_dict(self.env),
             "domain_rand_curriculum_state": domain_rand_state(self.env.simulator),
-        }, path)
+        }
 
     def load(self, path, load_optimizer=True):
         """Restore learned heads and the privileged-force reliability gate."""

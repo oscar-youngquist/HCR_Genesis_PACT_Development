@@ -27,6 +27,7 @@ class PCGrad:
         self.last_objective_grads = None
         self.last_merged_grad = None
         self.last_has_grads = None
+        self.gradient_observer = None
 
     @property
     def optimizer(self):
@@ -59,7 +60,11 @@ class PCGrad:
         if not objectives:
             raise ValueError("PCGrad requires at least one objective")
         grads, shapes, has_grads, has_any_grad = self._pack_grad(objectives)
+        if self.gradient_observer is not None:
+            self.gradient_observer(grads)
         merged = projector(grads, has_grads)
+        if self.gradient_observer is not None:
+            self.gradient_observer((merged,))
         if record_diagnostics:
             self._record_backward(grads, merged, has_grads)
         else:

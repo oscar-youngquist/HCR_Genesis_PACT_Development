@@ -878,7 +878,8 @@ class PPO_B1Z1PACT:
             self.pinn_updates += 1
         # Actor task prediction shares this delay/ramp and projection selector.
         actor_physics.start_update(self, iteration)
-        metrics = {name: 0.0 for name in (
+        # Float64 retains the former Python-double minibatch accumulation.
+        metrics = {name: torch.zeros((), device=self.device, dtype=torch.float64) for name in (
             "value", "surrogate", "base_velo", "ee_position", "base_wrench", "ee_force", "foot_contact", "foot_height",
             "privileged_force", "privileged_decoder", "grf_decoder", "pinn",
             "pinn_inverse_dynamics", "pinn_rollout",
@@ -887,7 +888,7 @@ class PPO_B1Z1PACT:
             *KLRateBandController.metric_names(self.use_kl_rate_band),
         )}
         updates = 0
-        raw_kl_sum = 0.0
+        raw_kl_sum = torch.zeros((), device=self.device, dtype=torch.float64)
         force_statistics = {
             name: torch.zeros(3, device=self.device)
             for name in FORCE_GATE_METRIC_NAMES
@@ -946,7 +947,9 @@ class PPO_B1Z1PACT:
             physics_loss = combined_pinn_loss(inverse_pinn, rollout_pinn, self.cfg)
             rollout_blocks = {name: ppo_loss.new_zeros(()) for name in ROLLOUT_VELOCITY_BLOCKS}
             for name, val in self.bard_phase_metrics.items():
-                metrics[name] = metrics.get(name, 0.0) + val.item()
+                if name not in metrics:
+                    metrics[name] = torch.zeros((), device=self.device, dtype=torch.float64)
+                metrics[name].add_(val.detach())
 
             # Log metrics
             for name, val in (("value", value), ("surrogate", surrogate), ("base_velo", aux["base_velocity"]),
@@ -965,8 +968,8 @@ class PPO_B1Z1PACT:
                               ("pinn_rollout_leg", rollout_blocks["leg"]),
                               ("pinn_rollout_arm", rollout_blocks["arm"]),
                               ("film_identity", film_identity)):
-                metrics[name] += val.detach().item()
-            raw_kl_sum += aux["kl_raw"].detach().item()
+                metrics[name].add_(val.detach())
+            raw_kl_sum.add_(aux["kl_raw"].detach())
             updates += 1
 
             self.spectral_normalization(self.actor_critic, sigma_max=10.0)
@@ -1004,7 +1007,9 @@ class PPO_B1Z1PACT:
         self.storage.clear()
         self.bard_mechanics_cache = None
 
-        mean_metrics = {key: value / max(1, updates) for key, value in metrics.items()}
+        packed_metrics = torch.stack([*metrics.values(), raw_kl_sum]).cpu().tolist()
+        mean_metrics = {key: value / max(1, updates) for key, value in zip(metrics, packed_metrics)}
+        raw_kl_sum = packed_metrics[-1]
         mean_raw_kl = update_duals_from_mean(
             self.kl_controller, raw_kl_sum, updates, iteration, self.device,
             enabled=self.use_kl_rate_band,

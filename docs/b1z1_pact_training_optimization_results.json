@@ -1,0 +1,553 @@
+{
+  "baseline_revision": "3079739d685c6e18e1a368bfbd7f3a1076b86b57",
+  "optimized_revision": "working tree over baseline; implementation hashes below",
+  "kernel_benchmarks": {
+    "device": "NVIDIA GeForce RTX 4090",
+    "torch": "2.7.0+cu128",
+    "platform": "Linux-6.8.0-149-generic-x86_64-with-glibc2.35",
+    "rows": 10240,
+    "repeats": 10,
+    "warmup": 5,
+    "source_revision": "3079739d685c6e18e1a368bfbd7f3a1076b86b57",
+    "results": {
+      "representation": {
+        "before": {
+          "median_ms": 1.0623120178934187,
+          "min_ms": 1.0420319740660489,
+          "peak_allocated_bytes": 155321344
+        },
+        "after": {
+          "median_ms": 0.11960353003814816,
+          "min_ms": 0.11569395428523421,
+          "peak_allocated_bytes": 128697344
+        },
+        "cache_build": {
+          "median_ms": 0.8993840019684285,
+          "min_ms": 0.8792960434220731,
+          "peak_allocated_bytes": 151265792
+        },
+        "additional_cache_bytes": 26664960,
+        "output_max_abs_difference": 5.364418029785156e-07
+      },
+      "actor": {
+        "before": {
+          "median_ms": 1.2675769976340234,
+          "min_ms": 1.2507920037023723,
+          "peak_allocated_bytes": 155321344
+        },
+        "after": {
+          "median_ms": 0.15370402252301574,
+          "min_ms": 0.15055097173899412,
+          "peak_allocated_bytes": 129721344
+        },
+        "cache_build": {
+          "median_ms": 0.22274101502262056,
+          "min_ms": 0.22047897800803185,
+          "peak_allocated_bytes": 150323200
+        },
+        "additional_cache_bytes": 25640960,
+        "output_max_abs_difference": 1.5497207641601562e-06
+      },
+      "metrics": {
+        "before": {
+          "median_ms": 4.612673481460661,
+          "min_ms": 4.602828994393349,
+          "peak_allocated_bytes": 124600832
+        },
+        "after": {
+          "median_ms": 1.9245649746153504,
+          "min_ms": 1.9151529995724559,
+          "peak_allocated_bytes": 124617728
+        }
+      },
+      "finite_checks": {
+        "before": {
+          "median_ms": 0.7710394856985658,
+          "min_ms": 0.7694599917158484,
+          "peak_allocated_bytes": 133580288
+        },
+        "after": {
+          "median_ms": 0.09387099999003112,
+          "min_ms": 0.08378701750189066,
+          "peak_allocated_bytes": 156058624
+        }
+      },
+      "checkpoint": {
+        "before": {
+          "median_ms": 230.4141930071637,
+          "min_ms": 225.7683799834922,
+          "peak_allocated_bytes": 196826112
+        },
+        "after": {
+          "median_ms": 148.61917702364735,
+          "min_ms": 146.95022196974605,
+          "peak_allocated_bytes": 196826112
+        },
+        "bytes": 63925765
+      }
+    }
+  },
+  "sampler_gpu": {
+    "rows": 10240,
+    "device": "cuda:1",
+    "repeats": 10,
+    "baseline": "3079739",
+    "results": {
+      "before": {
+        "median_ms": 11.650357977487147,
+        "geometry_rows": 48960,
+        "rejected": 0
+      },
+      "after": {
+        "median_ms": 8.060964522883296,
+        "geometry_rows": 7102,
+        "rejected": 0
+      }
+    },
+    "exact_descriptor_and_rng_parity": true
+  },
+  "sampler_cpu": {
+    "rows": 10240,
+    "device": "cpu",
+    "repeats": 5,
+    "baseline": "3079739",
+    "results": {
+      "before": {
+        "median_ms": 451.9059780286625,
+        "geometry_rows": 49264,
+        "rejected": 0
+      },
+      "after": {
+        "median_ms": 74.84244601801038,
+        "geometry_rows": 7168,
+        "rejected": 0
+      }
+    },
+    "exact_descriptor_and_rng_parity": true
+  },
+  "unchanged_refinement_profile": {
+    "median_ms": 2.4287100532092154,
+    "min_ms": 2.3979489924386144,
+    "peak_allocated_bytes": 143827968,
+    "top_ops": [
+      {
+        "name": "aten::bmm",
+        "calls": 44,
+        "self_device_us": 382.62899999999354,
+        "self_cpu_us": 294.2300000000032
+      },
+      {
+        "name": "void gemmSN_NN_kernel<float, 128, 2, 4, 8, 3, 4, false, cublasGemvTensorStridedBatched<float const>, cublasGemvTensorStridedBatched<float const>, cublasGemvTensorStridedBatched<float> >(cublasGemmSmallNParams<cublasGemvTensorStridedBatched<float const>, cublasGemvTensorStridedBatched<float const>, cublasGemvTensorStridedBatched<float>, float>)",
+        "calls": 21,
+        "self_device_us": 274.3389999999963,
+        "self_cpu_us": 0
+      },
+      {
+        "name": "aten::mm",
+        "calls": 15,
+        "self_device_us": 183.875,
+        "self_cpu_us": 125.38399999999456
+      },
+      {
+        "name": "void cutlass::Kernel2<cutlass_80_tensorop_s1688gemm_128x128_32x3_nn_align1>(cutlass_80_tensorop_s1688gemm_128x128_32x3_nn_align1::Params)",
+        "calls": 15,
+        "self_device_us": 183.875,
+        "self_cpu_us": 0
+      },
+      {
+        "name": "aten::add",
+        "calls": 66,
+        "self_device_us": 89.05900000000292,
+        "self_cpu_us": 212.28200000000106
+      },
+      {
+        "name": "aten::mul",
+        "calls": 52,
+        "self_device_us": 79.45399999999881,
+        "self_cpu_us": 163.179000000001
+      },
+      {
+        "name": "void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::BinaryFunctor<float, float, float, at::native::binary_internal::MulFunctor<float> > >(at::TensorIteratorBase&, at::native::BinaryFunctor<float, float, float, at::native::binary_internal::MulFunctor<float> > const&)::{lambda(int)#1}>(int, at::native::gpu_kernel_impl_nocast<at::native::BinaryFunctor<float, float, float, at::native::binary_internal::MulFunctor<float> > >(at::TensorIteratorBase&, at::native::BinaryFunctor<float, float, float, at::native::binary_internal::MulFunctor<float> > const&)::{lambda(int)#1})",
+        "calls": 44,
+        "self_device_us": 71.00700000000052,
+        "self_cpu_us": 0
+      },
+      {
+        "name": "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<float>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<float>, std::array<char*, 3ul>)",
+        "calls": 54,
+        "self_device_us": 63.685999999998785,
+        "self_cpu_us": 0
+      },
+      {
+        "name": "std::enable_if<!(false), void>::type internal::gemvx::kernel<int, int, float, float, float, float, false, true, true, false, 6, false, cublasGemvParamsEx<int, cublasGemvTensorStridedBatched<float const>, cublasGemvTensorStridedBatched<float const>, cublasGemvTensorStridedBatched<float>, float> >(cublasGemvParamsEx<int, cublasGemvTensorStridedBatched<float const>, cublasGemvTensorStridedBatched<float const>, cublasGemvTensorStridedBatched<float>, float>)",
+        "calls": 26,
+        "self_device_us": 60.642000000001644,
+        "self_cpu_us": 0
+      },
+      {
+        "name": "aten::sub",
+        "calls": 41,
+        "self_device_us": 48.871000000001004,
+        "self_cpu_us": 132.49899999999707
+      },
+      {
+        "name": "void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::CUDAFunctor_add<float> >(at::TensorIteratorBase&, at::native::CUDAFunctor_add<float> const&)::{lambda(int)#1}>(int, at::native::gpu_kernel_impl_nocast<at::native::CUDAFunctor_add<float> >(at::TensorIteratorBase&, at::native::CUDAFunctor_add<float> const&)::{lambda(int)#1})",
+        "calls": 29,
+        "self_device_us": 47.20300000000316,
+        "self_cpu_us": 0
+      },
+      {
+        "name": "void gemmSN_TN_kernel<float, 128, 16, 2, 4, 4, 4, false, cublasGemvTensorStridedBatched<float const>, cublasGemvTensorStridedBatched<float const>, cublasGemvTensorStridedBatched<float> >(cublasGemmSmallNParams<cublasGemvTensorStridedBatched<float const>, cublasGemvTensorStridedBatched<float const>, cublasGemvTensorStridedBatched<float>, float>)",
+        "calls": 4,
+        "self_device_us": 37.75999999999931,
+        "self_cpu_us": 0
+      }
+    ],
+    "recovered": 10240,
+    "rejected": 0,
+    "note": "Unchanged refinement; synthetic 20 cm +X demands, broad test joint limits, no policy performance claim."
+  },
+  "smokes": {
+    "before": {
+      "status": "complete",
+      "command": [
+        "/home/oyoungquist/.conda/envs/lr_lab_cupiqp/bin/python",
+        "legged_gym/scripts/train.py",
+        "--task",
+        "b1z1_pact",
+        "--pact_smoke",
+        "--max_iterations",
+        "12",
+        "--num_envs",
+        "64",
+        "--gpu",
+        "cuda:1",
+        "--headless",
+        "--seed",
+        "42",
+        "--pact_output_dir",
+        "/tmp/pact_optimization_before"
+      ],
+      "seed": 42,
+      "environments": 64,
+      "next_iteration": 12,
+      "loop_wall_s_including_compilation": 125.08989044401096,
+      "nonfinite_gradient_elements": 0,
+      "targeted_loaded_samples": 39.0,
+      "iteration_times": [
+        {
+          "collection_s": 15.883,
+          "learning_s": 0.408
+        },
+        {
+          "collection_s": 2.402,
+          "learning_s": 2.183
+        },
+        {
+          "collection_s": 2.416,
+          "learning_s": 1.85
+        },
+        {
+          "collection_s": 2.419,
+          "learning_s": 1.837
+        },
+        {
+          "collection_s": 2.377,
+          "learning_s": 1.85
+        },
+        {
+          "collection_s": 2.423,
+          "learning_s": 1.846
+        },
+        {
+          "collection_s": 60.043,
+          "learning_s": 1.867
+        },
+        {
+          "collection_s": 2.405,
+          "learning_s": 1.84
+        },
+        {
+          "collection_s": 2.469,
+          "learning_s": 1.866
+        },
+        {
+          "collection_s": 2.45,
+          "learning_s": 1.896
+        },
+        {
+          "collection_s": 2.589,
+          "learning_s": 1.893
+        },
+        {
+          "collection_s": 4.928,
+          "learning_s": 1.887
+        }
+      ],
+      "discard_first_updates_for_medians": 2,
+      "median_collection_s": 2.4365,
+      "median_learning_s": 1.858,
+      "median_total_steps_per_second": 357.0432357043236,
+      "full_training_peak_gpu_bytes": null
+    },
+    "after": {
+      "status": "complete",
+      "command": [
+        "/home/oyoungquist/.conda/envs/lr_lab_cupiqp/bin/python",
+        "legged_gym/scripts/train.py",
+        "--task",
+        "b1z1_pact",
+        "--pact_smoke",
+        "--max_iterations",
+        "12",
+        "--num_envs",
+        "64",
+        "--gpu",
+        "cuda:1",
+        "--headless",
+        "--seed",
+        "42",
+        "--pact_output_dir",
+        "/tmp/pact_optimization_after"
+      ],
+      "seed": 42,
+      "environments": 64,
+      "next_iteration": 12,
+      "loop_wall_s_including_compilation": 134.45791783102322,
+      "nonfinite_gradient_elements": 0,
+      "targeted_loaded_samples": 0.0,
+      "iteration_times": [
+        {
+          "collection_s": 36.262,
+          "learning_s": 0.366
+        },
+        {
+          "collection_s": 2.383,
+          "learning_s": 2.138
+        },
+        {
+          "collection_s": 2.601,
+          "learning_s": 2.133
+        },
+        {
+          "collection_s": 2.574,
+          "learning_s": 1.803
+        },
+        {
+          "collection_s": 2.386,
+          "learning_s": 2.058
+        },
+        {
+          "collection_s": 2.545,
+          "learning_s": 1.913
+        },
+        {
+          "collection_s": 2.464,
+          "learning_s": 1.821
+        },
+        {
+          "collection_s": 2.382,
+          "learning_s": 1.867
+        },
+        {
+          "collection_s": 2.505,
+          "learning_s": 1.796
+        },
+        {
+          "collection_s": 51.13,
+          "learning_s": 1.817
+        },
+        {
+          "collection_s": 2.487,
+          "learning_s": 1.829
+        },
+        {
+          "collection_s": 2.442,
+          "learning_s": 1.807
+        }
+      ],
+      "discard_first_updates_for_medians": 2,
+      "median_collection_s": 2.496,
+      "median_learning_s": 1.825,
+      "median_total_steps_per_second": 353.38778327389855,
+      "full_training_peak_gpu_bytes": null
+    },
+    "final": {
+      "status": "complete",
+      "command": [
+        "/home/oyoungquist/.conda/envs/lr_lab_cupiqp/bin/python",
+        "legged_gym/scripts/train.py",
+        "--task",
+        "b1z1_pact",
+        "--pact_smoke",
+        "--max_iterations",
+        "12",
+        "--num_envs",
+        "64",
+        "--gpu",
+        "cuda:1",
+        "--headless",
+        "--seed",
+        "42",
+        "--pact_output_dir",
+        "/tmp/pact_optimization_final"
+      ],
+      "seed": 42,
+      "environments": 64,
+      "next_iteration": 12,
+      "loop_wall_s_including_compilation": 72.35579171299469,
+      "nonfinite_gradient_elements": 0,
+      "targeted_loaded_samples": 0.0,
+      "iteration_times": [
+        {
+          "collection_s": 15.686,
+          "learning_s": 0.357
+        },
+        {
+          "collection_s": 2.326,
+          "learning_s": 2.144
+        },
+        {
+          "collection_s": 2.466,
+          "learning_s": 1.758
+        },
+        {
+          "collection_s": 2.443,
+          "learning_s": 1.789
+        },
+        {
+          "collection_s": 2.378,
+          "learning_s": 1.789
+        },
+        {
+          "collection_s": 2.451,
+          "learning_s": 1.786
+        },
+        {
+          "collection_s": 2.556,
+          "learning_s": 1.817
+        },
+        {
+          "collection_s": 10.827,
+          "learning_s": 1.769
+        },
+        {
+          "collection_s": 2.44,
+          "learning_s": 1.831
+        },
+        {
+          "collection_s": 2.49,
+          "learning_s": 1.778
+        },
+        {
+          "collection_s": 2.521,
+          "learning_s": 1.791
+        },
+        {
+          "collection_s": 2.474,
+          "learning_s": 1.804
+        }
+      ],
+      "discard_first_updates_for_medians": 2,
+      "median_collection_s": 2.47,
+      "median_learning_s": 1.789,
+      "median_total_steps_per_second": 359.76109614708975,
+      "full_training_peak_gpu_bytes": null
+    },
+    "resume": {
+      "status": "complete",
+      "command": [
+        "/home/oyoungquist/.conda/envs/lr_lab_cupiqp/bin/python",
+        "legged_gym/scripts/train.py",
+        "--task",
+        "b1z1_pact",
+        "--pact_smoke",
+        "--resume",
+        "--load_run",
+        "/tmp/pact_optimization_before",
+        "--ckpt",
+        "12",
+        "--max_iterations",
+        "2",
+        "--num_envs",
+        "64",
+        "--gpu",
+        "cuda:1",
+        "--headless",
+        "--seed",
+        "42",
+        "--pact_output_dir",
+        "/tmp/pact_optimization_resume"
+      ],
+      "seed": 42,
+      "environments": 64,
+      "next_iteration": 14,
+      "loop_wall_s_including_compilation": 24.999389113974757,
+      "nonfinite_gradient_elements": 0,
+      "targeted_loaded_samples": 39.0,
+      "iteration_times": [
+        {
+          "collection_s": 12.332,
+          "learning_s": 2.168
+        },
+        {
+          "collection_s": 8.473,
+          "learning_s": 1.776
+        }
+      ],
+      "discard_first_updates_for_medians": 2,
+      "median_collection_s": null,
+      "median_learning_s": null,
+      "median_total_steps_per_second": null,
+      "full_training_peak_gpu_bytes": null
+    }
+  },
+  "config_comparison": {
+    "training_equal": true,
+    "environment_differing_sections": [
+      "viewer"
+    ],
+    "note": "Viewer indices are randomized at configuration import; not physics or policy inputs."
+  },
+  "validation": {
+    "focused_cpu_passed": 220,
+    "focused_cpu_skipped_cuda": 3,
+    "baseline_reproduced_failures": [
+      "test_compact_epoch_cache_mapping_and_release",
+      "test_matched_schedule_all_ablations_and_checkpoint",
+      "test_plain_ppo_uses_performance_gate_without_force_samples",
+      "test_shared_rejection_defaults_and_fallback_without_force_gate",
+      "test_rejection_no_fallback_waits_for_performance",
+      "test_nominal_targets_and_original_unifp_unchanged"
+    ],
+    "baseline_failure_check_passed": 27,
+    "strict_resume_completed_additional_updates": 2,
+    "full_training_launched": false,
+    "additional_cpu_cuda_actor_gradient_cases_passed": 4,
+    "actor_gradient_command": "CUDA_VISIBLE_DEVICES=1 SIMULATOR=isaaclab_b1z1_pact PYTHONPATH=.:tests OMP_NUM_THREADS=1 python -m pytest -q -p no:cacheprovider tests/test_b1z1_actor_physics.py -k finite_actor_only_gradients"
+  },
+  "limitations": [
+    "10,240-row kernel benchmarks are not 10,240-environment training.",
+    "No production-scale end-to-end or full-training peak-memory measurement.",
+    "Smoke trajectories differ; sustained loaded exposure is not matched.",
+    "Complete loop timings include unequal compiler stalls and must not be treated as computational speedup.",
+    "Intermediate after smoke used the rejected slower cholesky_solve; final uses triangular solves.",
+    "No changes retained in compliance_geometry.py; no claim of faster feasibility refinement."
+  ],
+  "implementation_sha256": {
+    "legged_gym/envs/b1z1/b1z1_pact/training.py": "b02120c25f2c117e09d7a4ba31bb2a19d7478cd0423d7ced7bbccdef99702347",
+    "legged_gym/envs/b1z1/b1z1_pact/training_curriculum.py": "22e6262ef5ecaa4c6bb4b5c0863de2dae7c12a2ef66feba26f0ce7f95f93f958",
+    "legged_gym/envs/b1z1/pilot_profile_finetune.py": "7a4324c8b12bfb53dc52c01475394886b6fe680d8f497a090d4ef709dddc0243",
+    "rsl_rl/algorithms/b1z1_actor_physics.py": "4ba7b342a574828428c7300b97f21a67c59d9585fec70f1c261b15326cb88ac4",
+    "rsl_rl/algorithms/b1z1_bard_pinn.py": "439b2a331e13096d648b42ee0d954f95c44d4e4a11cf7db5f5360830196c1453",
+    "rsl_rl/algorithms/pc_grad.py": "39d95c199f2562a61ca098333a60fb9f5de138c3fe105cec6673877caca2c852",
+    "rsl_rl/algorithms/ppo_b1z1_pact.py": "b93eb89422362cd260aeed33e1b82cd2ddb14cd380d688fb10b3fb7416efc2e8",
+    "rsl_rl/runners/b1z1_pact_runner.py": "009409a3a5777d8af0de0d70b491a5b3cec4fa3a5a0b0799c61828ed89324068",
+    "rsl_rl/algorithms/b1z1_gradient_checks.py": "e4c62010c961f57c4a26e50de2dbaa4d9c9c33c9e500fde03205f0a7ab2e32c2",
+    "rsl_rl/algorithms/b1z1_solve_cache.py": "38477aff253d982ff04533d31550955c3b8647b6688d8aa6e72c15a7f33c60ea",
+    "tests/benchmark_b1z1_sampler_optimization.py": "a00269c796fad153f27ee65aaed19fe6a166154c6ca787207f9e45d1e159a2d3",
+    "tests/benchmark_b1z1_training_optimization.py": "79dfe8c072f0d0918ced4a1c8dad1d3df430a1ae6307eb8292641663b4ae38c2",
+    "tests/test_b1z1_training_optimization.py": "4eb6e80212c9a1839a36b608205e1dbbbb2486753ef2425891bbd58fdb31719d"
+  },
+  "additional_cache_bytes_at_10240x24_actor_fraction_0_2": 763035648
+}
