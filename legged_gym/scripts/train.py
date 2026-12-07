@@ -8,6 +8,12 @@ from legged_gym.utils import (
 import shutil
 
 def train(args):
+    # Training-only default: saved-contract evaluation and other task families
+    # continue through their existing paths. The selected task owns its ablations.
+    if SIMULATOR == 'isaaclab_b1z1_pact':
+        from legged_gym.envs.b1z1.b1z1_pact.training import registered_variant, run_registered
+        if registered_variant(args.task) is not None:
+            return run_registered(args)
     if "genesis" in SIMULATOR:
         init_genesis(args, gs)
     # Make environment and algorithm runner

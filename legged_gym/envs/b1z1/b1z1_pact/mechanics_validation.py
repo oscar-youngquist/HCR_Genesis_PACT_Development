@@ -1,4 +1,4 @@
-"""Short oracle-load diagnostic, never called by production training."""
+"""PACT oracle-load diagnostic, never called by production training."""
 import torch
 from legged_gym.dynamics.b1z1_joint_mechanics import correct,stiction_uncertain
 

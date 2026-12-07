@@ -3,9 +3,17 @@
 This package replaces the pre-compliance 81-observation export. It is a frozen,
 deterministic **inference integration artifact**, not a validated robot controller.
 The selected checkpoint, iteration, SHA256, saved contract and export revision
-are in `metadata.json`. The filename iteration and saved next-update counter
-differ by one. Short continuation/smoke checkpoints were not selected as production
-policies. No fine-tuning or parameter migration was performed during export.
+are in `metadata.json`. Read the filename iteration and saved next-update counter
+separately; older runs may differ by one. Export does not fine-tune, migrate
+parameters, or certify the selected checkpoint as a production policy.
+
+New exports record `settings.film_ee_error_coordinates`, spherical observation
+scales, Cartesian multipliers, and `film_input_features` (40 or 52). Spherical
+is the legacy default. Cartesian FiLM changes only the internal nominal EE-error
+calculation, not sensor inputs, spherical command/estimator interfaces, or the
+caller-owned `[N,5,6]` history shape. Never reuse a live history across models
+with different coordinate conventions. The traced artifact includes the selected
+conversion and optional 12 profile inputs. Original exports are unchanged.
 
 ## Contents and Quick Check
 

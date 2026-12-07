@@ -27,6 +27,8 @@ class DifferentialPACTCore(nn.Module):
         self.base_soft = float(settings['base_soft'])
         self.ee_soft = float(settings['ee_soft'])
         self.clip_obs = float(settings['clip_obs'])
+        self.ee_tracking_error = deepcopy(actor.ee_tracking_error)
+        self.profile_conditioning = actor.film_profile_conditioning
 
     def forward(self, obs, history, tracking_history):
         obs = obs.clamp(-self.clip_obs, self.clip_obs)
@@ -35,12 +37,15 @@ class DifferentialPACTCore(nn.Module):
         raw = self.explicit(features)
         explicit = torch.cat((raw[:, :6], .01 + .98*raw[:, 6:10].sigmoid(), raw[:, 10:14]), -1)
         forces = self.force(torch.cat((z, explicit), -1))
-        error = obs[:, -6:] - explicit[:, :6]
+        error = torch.cat((obs[:, -6:-3] - explicit[:, :3],
+                           self.ee_tracking_error(obs[:, -3:], explicit[:, 3:6])), -1)
         updated = torch.cat((tracking_history[:, 1:], error.unsqueeze(1)), 1)
         base, ee = updated[:, :, :3], updated[:, :, 3:]
         bm, em = base.abs().sum(-1, keepdim=True), ee.abs().sum(-1, keepdim=True)
         condition = torch.cat((base/(bm+self.base_soft), ee/(em+self.ee_soft),
                                bm.tanh(), em.tanh()), -1).flatten(1)
+        if self.profile_conditioning:
+            condition = torch.cat((condition, obs[:, -18:-6]), -1)
         gamma, beta = self.film(condition).chunk(2, -1)
         inputs = torch.cat((obs, z*(1+gamma)+beta, explicit[:, :6], forces, explicit[:, 6:]), -1)
         features = self.actor(inputs)

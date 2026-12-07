@@ -1,7 +1,8 @@
 """Detached reference generation in heading-XY/world-Z coordinates, SI units.
 
 No policy, simulator, force application, or optimizer lives here. All solves
-are batched small DLS probes, not iterative IK. Collision geometry is supplied
+are batched small DLS probes; optional finite-travel refinements are bounded
+feasibility witnesses, not an execution controller. Collision geometry is supplied
 by the caller; filter state advances once per control interval, never in PPO.
 """
 import math
@@ -50,6 +51,8 @@ class ComplianceCfg:
     probe_distance = 0.04  # m, sustained yielding direction (not tracking error)
     probe_joint_limit = 0.15  # rad
     dls_damping = 0.025  # m/rad
+    full_travel_refinements = 3  # Failed finite-travel witnesses only; not recruitment probes.
+    full_travel_refinement_step = 0.25  # rad, maximum component of each correction.
     progress_full = 0.2
     progress_onset = 0.8
     collision_gate = True
@@ -69,6 +72,11 @@ class ComplianceCfg:
 
 
 def validate(cfg):
+    count = cfg.full_travel_refinements
+    if isinstance(count, bool) or not isinstance(count, int) or not 0 <= count <= 8:
+        raise ValueError('full_travel_refinements must be an integer in [0,8]')
+    if not math.isfinite(cfg.full_travel_refinement_step) or cfg.full_travel_refinement_step <= 0:
+        raise ValueError('full_travel_refinement_step must be finite and positive')
     cap = getattr(cfg, 'max_offset_norm', None)
     if cap is not None and (not math.isfinite(cap) or cap <= 0):
         raise ValueError('max_offset_norm must be None or finite and positive')

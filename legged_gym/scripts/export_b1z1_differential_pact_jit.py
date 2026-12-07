@@ -29,8 +29,8 @@ def build(checkpoint):
             env['env']['num_policy_actions']) != (93, 32, 34):
         raise ValueError('Requires the saved 93-D, 32-frame, coupled 34-action contract')
     if not (policy['film_v02_enabled'] and policy['film_history_steps'] == 5
-            and policy['conditioning_mode'] == 'film') or policy.get('film_profile_conditioning', False):
-        raise ValueError('Requires original 40-input V02 FiLM, not migrated 52-input profile fine-tuning')
+            and policy['conditioning_mode'] == 'film'):
+        raise ValueError('Requires V02 FiLM with five tracking frames')
     if not env['compliance']['enabled'] or not env['pilot_interactions']['continuous_clock']:
         raise ValueError('Requires differential compliance and continuous gait clock')
     weights = saved['model_state_dict']
@@ -43,7 +43,12 @@ def build(checkpoint):
             num_critic_obs=weights['critic.0.weight'].shape[1], num_actions=17,
             history_dim=2976, latent_dim=policy['cenet_latent_dim'],
             context_layers=policy['cenet_enc_layers'], film_v02_enabled=True,
-            film_history_steps=5, **kwargs)
+            film_history_steps=5,
+            film_profile_conditioning=policy.get('film_profile_conditioning', False),
+            film_ee_error_coordinates=policy.get('film_ee_error_coordinates', 'spherical'),
+            film_ee_spherical_scale=[env['normalization']['obs_scales']['ee_sphe_'+k+'_cmd']
+                                     for k in ('radius', 'pitch', 'yaw')],
+            film_ee_cartesian_scale=policy.get('film_ee_cartesian_scale', [1., 1., 1.]), **kwargs)
     actor.load_state_dict(weights, strict=True)
     actor.eval().requires_grad_(False)
     names = env['asset']['dof_names']
@@ -58,6 +63,9 @@ def build(checkpoint):
             values.append(matches[0])
         return values
     settings = dict(base_soft=policy['film_base_error_soft_scale'],
+        film_ee_error_coordinates=policy.get('film_ee_error_coordinates', 'spherical'),
+        film_ee_spherical_scale=[scales['ee_sphe_'+k+'_cmd'] for k in ('radius', 'pitch', 'yaw')],
+        film_ee_cartesian_scale=policy.get('film_ee_cartesian_scale', [1., 1., 1.]),
         ee_soft=policy['film_ee_error_soft_scale'], clip_obs=norm['clip_observations'],
         clip_action=norm['clip_actions'], position_scale=control['action_scale'],
         angular_scale=scales['ang_vel'], q_scale=scales['dof_pos'], qd_scale=scales['dof_vel'],
@@ -144,7 +152,7 @@ def main():
         saved_next_update=torch.load(args.checkpoint,map_location='cpu',weights_only=False)['iteration'],
         source_revision=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip(),
         source_status=subprocess.check_output(['git','status','--short'],cwd=ROOT,text=True).strip(),
-        checkpoint_selection='Latest local production checkpoint; later smoke/continuation test artifacts excluded.',
+        checkpoint_selection='Explicit checkpoint supplied to exporter; no run substitution.',
         torch_version=torch.__version__, numpy_version=np.__version__, python_version=sys.version,
         settings=settings, joint_names=env['asset']['dof_names'],
         learned_joint_indices=list(range(17)), held_joint_indices=[17,18],
@@ -158,7 +166,8 @@ def main():
         history='32 frames oldest first, current pre-clipped observation included; zero padding',
         inference='posterior mean + deterministic action-head means; no runtime statistical normalization',
         compliance_targets_are_policy_inputs=False, learned_physical_safety_guarantee=False,
-        profile_film_input_migration=False, film_input_features=40,
+        profile_film_conditioning=actor.film_profile_conditioning,
+        film_input_features=actor.film.network[0].in_features,
         reference_cap_m=env['compliance']['max_offset_norm'],
         validation=checks, unavailable_checks=['Synthesis integration: checkout not provided',
             'Physical robot safety and behavior', 'Matching real-recording action replay', 'GPU/LibTorch runtime parity'])
@@ -182,6 +191,7 @@ def main():
         'verify_package.py':ROOT/'legged_gym/scripts/verify_b1z1_deployment_package.py',
         'example_inference.py':ROOT/'legged_gym/scripts/example_b1z1_differential_inference.py',
         'deployment_source.py':ROOT/'rsl_rl/b1z1_differential_deployment.py',
+        'tracking_coordinates_source.py':ROOT/'rsl_rl/b1z1_tracking_coordinates.py',
         'export_source.py':Path(__file__),
         'legacy_export_helpers.py':ROOT/'legged_gym/scripts/export_b1z1_legacy_pact_jit.py',
         'z1_frame_conventions.md':ROOT/'docs/b1z1_isaaclab_z1_frame_fix.md',

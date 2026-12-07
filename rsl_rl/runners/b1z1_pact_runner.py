@@ -67,6 +67,10 @@ class B1Z1PACTRunner:
             film_base_error_soft_scale=policy_cfg.get("film_base_error_soft_scale", 0.10),
             film_ee_error_soft_scale=policy_cfg.get("film_ee_error_soft_scale", 0.05),
             film_profile_conditioning=policy_cfg.get("film_profile_conditioning", False),
+            film_ee_error_coordinates=policy_cfg.get("film_ee_error_coordinates", "spherical"),
+            film_ee_spherical_scale=[getattr(env.cfg.normalization.obs_scales, "ee_sphe_"+axis+"_cmd")
+                                     for axis in ("radius", "pitch", "yaw")],
+            film_ee_cartesian_scale=policy_cfg.get("film_ee_cartesian_scale", [1., 1., 1.]),
         ).to(device)
 
         self.privileged_decoder = B1Z1PACTDecoder(
@@ -315,8 +319,8 @@ class B1Z1PACTRunner:
                     policy_start = rollout_timer.start("policy") if rollout_timer is not None else None
                     actions = self.alg.act(obs, privileged, history, explicit)
                     observe_pact_rejection_quality(self.env, self.actor_critic.last_context)
-                    if hasattr(self.env,'observe_dico_estimates'):
-                        self.env.observe_dico_estimates(self.actor_critic.last_context)
+                    if hasattr(self.env,'observe_pact_estimates'):
+                        self.env.observe_pact_estimates(self.actor_critic.last_context)
                     delay = (self.env.action_delay if self.env.cfg.domain_rand.randomize_ctrl_delay
                              else torch.zeros(self.env.num_envs, device=self.device, dtype=torch.long))
                     self.alg.transition.physics_source = self.action_replay.push(self.alg.transition, delay)

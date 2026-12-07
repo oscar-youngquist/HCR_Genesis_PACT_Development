@@ -10,6 +10,7 @@ import torch.nn as nn
 from torch.distributions import Normal
 from .module_utils import init_weights
 from .b1z1_physics_decoders import B1Z1PhysicsDecoders, decode_context
+from rsl_rl.b1z1_tracking_coordinates import EETrackingError
 
 def _activation(name: str) -> nn.Module:
     return {
@@ -173,12 +174,22 @@ class ActorCriticB1Z1PACT(nn.Module):
         film_base_error_soft_scale: float = 0.10,
         film_ee_error_soft_scale: float = 0.05,
         film_profile_conditioning: bool = False,
+        film_ee_error_coordinates: str = "spherical",
+        film_ee_spherical_scale=(1., 1., 1.),
+        film_ee_cartesian_scale=(1., 1., 1.),
     ):
         super().__init__()
         self.num_actions = num_actions
         if action_mode not in ("position", "coupled") or conditioning_mode not in ("none", "concat", "film"):
             raise ValueError("Invalid B1Z1 action or conditioning mode")
         self.action_mode, self.conditioning_mode = action_mode, conditioning_mode
+        # Non-FiLM comparators retain their existing input semantics.
+        self.ee_tracking_error = EETrackingError(
+            film_ee_error_coordinates if conditioning_mode == "film" else "spherical",
+            film_ee_spherical_scale, film_ee_cartesian_scale)
+        if self.ee_tracking_error.mode == "cartesian":
+            self.register_buffer("_film_coordinates_contract", torch.cat((torch.tensor([1.]),
+                self.ee_tracking_error.spherical_scale, self.ee_tracking_error.cartesian_scale)))
         if concat_conditioning_version not in (1, 2):
             raise ValueError("concat_conditioning_version must be 2 (matched history) or explicit legacy 1")
         self.concat_conditioning_version = concat_conditioning_version
@@ -304,7 +315,7 @@ class ActorCriticB1Z1PACT(nn.Module):
         # yaw_rate*ang], so FiLM never compares unlike physical scales.
         base_error = command[:, :3] - film_context["base_velocity"].detach()
         # Command and prediction share UniFP's scaled spherical representation.
-        ee_error = command[:, 3:6] - film_context["ee_position"].detach()
+        ee_error = self.ee_tracking_error(command[:, 3:6], film_context["ee_position"].detach())
         # Retain the six-dimensional tracking error used by FiLM so PPO can
         # regularize modulation strength as a function of tracking quality.
         self.last_tracking_error_sq = torch.cat((base_error, ee_error), dim=-1).square().mean(dim=-1)
@@ -440,6 +451,12 @@ class ActorCriticB1Z1PACT(nn.Module):
                 self._film_history[dones.flatten().bool()] = 0
 
     def load_state_dict(self, state_dict, strict=True, assign=False):
+        saved_coordinates = state_dict.get("_film_coordinates_contract")
+        expected_coordinates = getattr(self, "_film_coordinates_contract", None)
+        if ((saved_coordinates is None) != (expected_coordinates is None) or
+                (saved_coordinates is not None and not torch.equal(saved_coordinates.cpu(), expected_coordinates.cpu()))):
+            raise ValueError("Incompatible FiLM EE coordinates/scales; legacy checkpoints are spherical. "
+                             "Cartesian conditioning requires a matched checkpoint or fresh training.")
         if self.conditioning_mode == "concat":
             saved = state_dict.get("_concat_contract")
             expected = getattr(self, "_concat_contract", None)

@@ -18,6 +18,7 @@ class LegacyPACTDeployment(nn.Module):
         self.force = deepcopy(actor.physics_decoder.force)
         self.grf = deepcopy(actor.physics_decoder.grf)
         self.film = deepcopy(actor.film.network)
+        self.ee_tracking_error = deepcopy(actor.ee_tracking_error)
         self.actor = deepcopy(actor.actor_trunk)
         self.position = deepcopy(actor.position_head)
         self.torque = deepcopy(actor.torque_head)
@@ -51,7 +52,8 @@ class LegacyPACTDeployment(nn.Module):
         torch._assert(obs.size(0) == history.size(0) and obs.size(0) == tracking_history.size(0), 'Batch mismatch')
         obs = obs.clamp(-self.clip_obs, self.clip_obs)
         z, explicit, forces = self._context(history)
-        error = obs[:, -6:] - explicit[:, :6]
+        error = torch.cat((obs[:, -6:-3] - explicit[:, :3],
+                           self.ee_tracking_error(obs[:, -3:], explicit[:, 3:6])), -1)
         updated = torch.cat((tracking_history[:, 1:], error.unsqueeze(1)), 1)
         base, ee = updated[:, :, :3], updated[:, :, 3:]
         bm, em = base.abs().sum(-1, keepdim=True), ee.abs().sum(-1, keepdim=True)

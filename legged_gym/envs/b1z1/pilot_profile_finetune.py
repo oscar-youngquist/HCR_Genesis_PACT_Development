@@ -255,7 +255,7 @@ class TargetedInteractions:
         if self.fresh:
             candidates=ready.nonzero().flatten()
             if len(candidates):
-                from .dico_capability import qualify
+                from .b1z1_pact.capability import qualify
                 adequate,components=qualify(e,candidates,self.direction[candidates],self.force[candidates],self.target_family[candidates],self.coefficient[candidates])
                 self.qualification[candidates]=components
                 failed=candidates[~adequate]

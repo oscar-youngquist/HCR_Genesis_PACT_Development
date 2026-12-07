@@ -6,6 +6,22 @@ from legged_gym.envs.b1z1.directional_compliance import ComplianceCfg
 from legged_gym.envs.b1z1.pilot_interactions import InteractionCfg
 
 class B1Z1PACTCfg(LeggedRobotCfg):
+    class tracking_curriculum:
+        # Shared PACT schedules; ablations inherit these bounds without
+        # re-enabling excluded losses. No CLI defaults override this section.
+        version = 1
+        enabled = True
+        tracking_start = .50  # Unloaded tracking-quality score where ramps begin.
+        tracking_end = .85  # Score where all three ramps reach their final values.
+        sigma_initial = 1.0
+        sigma_final = .25
+        fk_initial = .025  # FK deadband [m per coordinate].
+        fk_final = .010  # Use .005 for an explicit sensitivity experiment.
+        targeted_fraction = .60  # Maximum targeted-episode probability; starts at 0.
+        plateau_range = (5., 7.)  # Targeted load hold duration [s].
+        smoke = False
+        smoke_schedule_updates = 8  # Used only by explicitly selected smoke runs.
+
     class pilot_interactions(InteractionCfg):
         pass
 
@@ -922,6 +938,8 @@ class B1Z1PACTCfgPPO(LeggedRobotCfgPPO):
         film_v02_enabled = True                                                         # Separate base/EE soft L1 normalization + tanh(L1) magnitudes.
         film_base_error_soft_scale = 0.10                                               # V02 base-error soft denominator offset, observation-scaled units.
         film_ee_error_soft_scale = 0.05                                                 # V02 spherical EE-error soft offset, observation-scaled units.
+        film_ee_error_coordinates = "cartesian"  # Optional "cartesian" changes only FiLM, not estimates/observations.
+        film_ee_cartesian_scale = [1., 1., 1.]  # Multipliers in 1/m, before soft-L1/tanh preprocessing.
         film_history_steps = 5                                                          # V02 error frames, oldest to newest; reset padding is zero.
         # Encourage FiLM to be an identity transform near a well-tracked
         # command. The pressure decays exponentially with mean squared base

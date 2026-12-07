@@ -13,7 +13,10 @@ PACT-Pos implementation is unchanged; current position-only PACT ablations use
 the shared PACT model and support V02.
 
 Each control step forms six native-normalized errors: commanded minus estimated
-base velocity/yaw rate and spherical EE position. Store the latest five frames,
+base velocity/yaw rate and EE position (spherical by default). The optional
+`film_ee_error_coordinates="cartesian"` converts the two observation-scaled
+spherical positions before subtraction; see [coordinate conventions and validation](b1z1_travel_film_coordinates.md).
+Store the latest five frames,
 oldest first, including the current frame. Apply LayerNorm across the six entries
 of each frame, flatten the history, and predict latent-width gamma/beta:
 

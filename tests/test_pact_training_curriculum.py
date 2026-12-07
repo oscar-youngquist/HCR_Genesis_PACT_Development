@@ -1,4 +1,4 @@
-"""Fresh DiCo contracts, signed coverage and shared-mechanics regression tests."""
+"""PACT contracts, signed coverage and shared-mechanics regression tests."""
 import copy
 import pytest
 import torch
@@ -7,7 +7,8 @@ from legged_gym.utils.task_registry import task_registry
 from legged_gym.utils.b1z1_experiment import materialize
 from rsl_rl.utils.b1z1_training_checkpoint import plain
 from rsl_rl.b1z1_pact_ablations import B1Z1_PACT_ABLATIONS
-from legged_gym.envs.b1z1.dico_fresh import FreshCfg,configure,schedule
+from legged_gym.envs.b1z1.b1z1_pact.training_curriculum import configure,schedule,validate
+from legged_gym.envs.b1z1.b1z1_pact.b1z1_pact_config import B1Z1PACTCfg
 from legged_gym.envs.b1z1.compliance_task import configure as compliance_config,configure_algorithm
 from legged_gym.envs.b1z1.pilot_profile_finetune import force_directions,permitted_coefficients,pair_all
 from legged_gym.envs.b1z1.directional_compliance import signed_response
@@ -39,14 +40,17 @@ def test_resolved_config_and_ablation_isolation(variant):
 
 
 def test_schedules_do_not_use_migration_or_freezing():
-    cfg=FreshCfg()
+    cfg=materialize(B1Z1PACTCfg.tracking_curriculum)
     assert schedule(cfg,0)['targeted_fraction']==0
-    assert schedule(cfg,.675)['tracking_ee_sigma']==pytest.approx(.75)
+    midpoint=(cfg.tracking_start+cfg.tracking_end)/2
+    assert schedule(cfg,midpoint)['tracking_ee_sigma']==pytest.approx((cfg.sigma_initial+cfg.sigma_final)/2)
     end=schedule(cfg,1)
     assert end['targeted_fraction']==.6 and end['fk_deadband']==pytest.approx(.010)
-    assert schedule(FreshCfg(fk_final=.005),1)['fk_deadband']==pytest.approx(.005)
-    for bad in (FreshCfg(tracking_end=.4),FreshCfg(sigma_final=float('nan')),FreshCfg(plateau_range=(1.,2.))):
-        with pytest.raises(ValueError):bad.validate()
+    cfg.fk_final=.005
+    assert schedule(cfg,1)['fk_deadband']==pytest.approx(.005)
+    for field,value in (('tracking_end',.4),('sigma_final',float('nan')),('plateau_range',(1.,2.))):
+        bad=materialize(B1Z1PACTCfg.tracking_curriculum);setattr(bad,field,value)
+        with pytest.raises(ValueError):validate(bad)
 
 
 def test_all_signed_diagonals_and_profile_preprocessing():
@@ -110,7 +114,7 @@ def test_fresh_sampler_pairs_base_crossing_rejections_and_actual_exposure(monkey
     from types import SimpleNamespace as NS
     from legged_gym.envs.b1z1.pilot_interactions import InteractionCfg
     from legged_gym.envs.b1z1.pilot_profile_finetune import TargetedInteractions
-    from legged_gym.envs.b1z1 import dico_capability
+    from legged_gym.envs.b1z1.b1z1_pact import capability
     n=2400
     e=NS(device='cpu',num_envs=n,dt=.02,max_episode_length=1000,
         cfg=NS(profile_finetune=dict(version=2,settling_timeout_s=10.,pose_attempts=8,smoke=False,
@@ -140,14 +144,14 @@ def test_fresh_sampler_pairs_base_crossing_rejections_and_actual_exposure(monkey
             torch.testing.assert_close(s.direction[first],s.direction[first+1])
     old=s.direction[20:].clone();s.reset(ids[:20]);torch.testing.assert_close(old,s.direction[20:])
     # Reject every realized setup: no scheduled force may leak through.
-    monkeypatch.setattr(dico_capability,'qualify',lambda env,ids,*args:
+    monkeypatch.setattr(capability,'qualify',lambda env,ids,*args:
         (torch.zeros(len(ids),dtype=torch.bool),torch.ones(len(ids),4)))
     out=torch.ones(n,3);s.apply(out,ids,True)
     e.episode_length_buf+=50;s.apply(out,ids,True)
     assert not out.any() and s.qualification_failed.sum()>0
     # A separate deterministic machinery sequence supplies adequate realized
     # setups, then exercises the unchanged ramp/hold/release timing.
-    monkeypatch.setattr(dico_capability,'qualify',lambda env,ids,*args:
+    monkeypatch.setattr(capability,'qualify',lambda env,ids,*args:
         (torch.ones(len(ids),dtype=torch.bool),torch.zeros(len(ids),4)))
     e.episode_length_buf.fill_(400);s.reset(ids);s.apply(out,ids,True)
     assert not out.any()  # ramp starts at zero, not immediately at peak

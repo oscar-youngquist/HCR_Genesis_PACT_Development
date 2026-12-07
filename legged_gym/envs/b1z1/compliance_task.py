@@ -239,8 +239,16 @@ class ComplianceTask:
                 self.recovery_rejections[:,index]=~checks & recovering[:,None]
                 valid=checks.all(-1)
                 if getattr(c,'full_travel_check',False):
-                    _,travel_valid,_=self.geometry.travel_witness(point,q,j,limits,measured,
+                    dq,travel_valid,_=self.geometry.travel_witness(point,q,j,limits,measured,
                         sim.base_pos,sim.base_quat,yaw)
+                    # A newly recovered endpoint is not itself a safe path.
+                    # Reuse its witness rather than running the solver twice.
+                    refined=self.geometry.last_travel_diagnostics['recovered']
+                    path_valid=self.geometry._target_path_allowed(point,point,q,j,limits,measured,
+                        start_clear,arm_points,legs,sim.base_pos,sim.base_quat,yaw,center,
+                        env.collision_lower_limits,env.collision_upper_limits,env.underground_limit,
+                        (dq,travel_valid))
+                    travel_valid &= ~refined | path_valid
                     valid &= travel_valid
                 cap=getattr(c,'max_offset_norm',None)
                 if cap is not None:

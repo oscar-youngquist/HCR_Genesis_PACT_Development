@@ -389,6 +389,15 @@ def get_args():
 
     parser.add_argument('--seed',       type=int, default=1, help="int seed for random sampling (default 1)")
 
+    # Optional bounded checks for the standard PILOT/PACT training path. Normal
+    # local/Unity launchers need none of these switches.
+    parser.add_argument('--pact_smoke', action='store_true', help='PILOT-only short training with compressed schedules')
+    parser.add_argument('--film_ee_error_coordinates', choices=('spherical', 'cartesian'), default=None,
+                        help='PACT FiLM nominal EE-error coordinates; default from policy config')
+    parser.add_argument('--pact_preflight_only', action='store_true', help='PILOT-only resolved configuration check; no simulator')
+    parser.add_argument('--pact_oracle_only', action='store_true', help='PILOT-only mechanics comparison; requires --pact_smoke')
+    parser.add_argument('--pact_output_dir', type=str, default=None, help='PILOT-only explicit new output directory')
+
     # PACT PINN specific thing.
     parser.add_argument(
         '--pinn_loss_weight', type=float, default=None,

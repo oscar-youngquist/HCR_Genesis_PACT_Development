@@ -199,6 +199,9 @@ def build_actor(env, training, state=None):
         module = __import__("rsl_rl.modules.actor_critic_b1z1_pact" + ("_pos" if name.endswith("Pos") else ""), fromlist=[name])
         cls = getattr(module, name)
         aliases = dict(latent_dim=p["cenet_latent_dim"], context_layers=p["cenet_enc_layers"], explicit_dim=env.num_exp_labels)
+        if runner.__name__ == "B1Z1PACTRunner":
+            aliases['film_ee_spherical_scale'] = [getattr(env.cfg.normalization.obs_scales, 'ee_sphe_'+axis+'_cmd')
+                                                 for axis in ('radius', 'pitch', 'yaw')]
         keywords = {key: aliases.get(key, p.get(key, param.default))
                     for key, param in inspect.signature(cls).parameters.items()
                     if key in aliases or key in p}

@@ -162,11 +162,16 @@ class RobotGeometry:
                 ids=torch.arange(bucket,device=part[0].device).clamp_max(count-1)
                 part=tuple(x.index_select(0,ids) for x in part)
             # Own the small boolean output before another replay reuses storage.
-            results.append(self._target_path_allowed(*part,lower,upper,underground)[:count].clone())
+            witness = None
+            if getattr(self.cfg,'full_travel_check',False):
+                candidate,_,q,j,limits,measured,_,_,_,base_pos,base_quat,yaw,_=part
+                dq,ok,_=self.travel_witness(candidate,q,j,limits,measured,base_pos,base_quat,yaw)
+                witness=(dq,ok)
+            results.append(self._target_path_allowed(*part,lower,upper,underground,witness)[:count].clone())
         return torch.cat(results)
 
     def _target_path_allowed(self,candidate,previous,q,j,limits,measured,start_clear,arm,legs,
-                             base_pos,base_quat,yaw,center,lower,upper,underground):
+                             base_pos,base_quat,yaw,center,lower,upper,underground,witness=None):
         """Fuse the existing predicate, not a cheaper geometric approximation.
 
         Joint probes and both full Cartesian sweeps keep their original frames,
@@ -175,10 +180,8 @@ class RobotGeometry:
         from .directional_compliance import directional_probe
         dq,_,_=directional_probe(j,q,limits,candidate-measured,self.cfg)
         travel_ok=torch.ones(len(q),device=q.device,dtype=torch.bool)
-        if getattr(self.cfg,'full_travel_check',False):
-            # Separate finite-displacement witness, NOT a larger recruitment
-            # probe. One weighted DLS solve + FK, no iterative IK certification.
-            dq,travel_ok,_=self.travel_witness(candidate,q,j,limits,measured,base_pos,base_quat,yaw)
+        if witness is not None:
+            dq,travel_ok=witness
         probe=q[:,None]+dq[:,None]*self.probe_fractions[None,:,None]
         leg_probe=legs[:,None].expand(-1,self.cfg.collision_probe_steps,-1,-1,-1)
         minimum=self._probe_clearance(probe.flatten(0,1),leg_probe.flatten(0,1)).reshape(
@@ -196,8 +199,7 @@ class RobotGeometry:
         swept=segment_box(previous-center,local,(lower+upper)/2,(upper-lower)/2)
         return allowed & (swept>=0) & travel_ok
 
-    def travel_witness(self,candidate,q,j,limits,measured,base_pos,base_quat,yaw):
-        demand=candidate-measured
+    def _travel_step(self,q,j,limits,demand):
         # The local probe supplies directional headroom weighting; recompute
         # the finite displacement without its 4-cm / dq probe-size restriction.
         seed=torch.linalg.solve(j@j.transpose(-1,-2)+self.cfg.dls_damping**2*
@@ -208,12 +210,55 @@ class RobotGeometry:
         weights=(headroom/self.cfg.joint_headroom).clamp(0,1).square()
         jw=j*weights[:,None]
         dq=(jw.transpose(-1,-2)@torch.linalg.solve(jw@j.transpose(-1,-2)+
-            self.cfg.dls_damping**2*torch.eye(3,device=j.device,dtype=j.dtype),demand.unsqueeze(-1))).squeeze(-1)*weights
-        end=torch.maximum(torch.minimum(q+dq,limits[...,1]-margin),limits[...,0]+margin)
-        achieved=self.arm_points(end)[:,-1]
+            self.cfg.dls_damping**2*torch.eye(3,device=j.device,dtype=j.dtype),demand.unsqueeze(-1))).squeeze(-1)
+        return dq
+
+    def arm_position_jacobian(self,q):
+        """Analytic body-frame FK/Jacobian using the same fixed URDF mounts."""
+        p=q.new_zeros(len(q),3)
+        eye=torch.eye(3,device=q.device,dtype=q.dtype)
+        r=eye.expand(len(q),3,3)
+        origins=[];axes=[]
+        for offset,fixed,k,k2,index in self.arm_steps:
+            p=p+(r@offset).squeeze(-1)
+            r=r@fixed
+            axis=torch.stack((k[2,1],k[0,2],k[1,0]))
+            origins.append(p);axes.append(r@axis)
+            angle=q[:,index,None,None]
+            r=r@(eye+angle.sin()*k+(1-angle.cos())*k2)
+        end=p+r@self.arm_tail
+        jac=torch.stack([torch.cross(a,end-o,dim=-1) for a,o in zip(axes,origins)],-1)
+        return end,jac
+
+    @torch.no_grad()
+    def travel_witness(self,candidate,q,j,limits,measured,base_pos,base_quat,yaw):
+        # Keep data-dependent compaction outside compiled collision kernels.
+        limits=limits.expand(*q.shape,2)
+        lo,hi=limits[...,0]+self.cfg.joint_margin,limits[...,1]-self.cfg.joint_margin
+        end=torch.maximum(torch.minimum(q+self._travel_step(q,j,limits,candidate-measured),hi),lo)
         desired=self.task_to_body(candidate,base_pos,base_quat,yaw)
-        error=(achieved-desired).norm(dim=-1)
-        ok=error<=self.cfg.full_travel_tolerance
+        error=(self.arm_points(end)[:,-1]-desired).norm(dim=-1)
+        initial_error=error.clone()
+        for _ in range(self.cfg.full_travel_refinements):
+            ids=(error>self.cfg.full_travel_tolerance).nonzero().flatten()
+            if not len(ids):break
+            pose,jac=self.arm_position_jacobian(end[ids])
+            delta=self._travel_step(end[ids],jac,limits[ids],desired[ids]-pose)
+            delta=delta*(self.cfg.full_travel_refinement_step/delta.abs().amax(-1).clamp_min(1e-12)).clamp_max(1)[:,None]
+            proposal=torch.maximum(torch.minimum(end[ids]+delta,hi[ids]),lo[ids])
+            residual=(self.arm_points(proposal)[:,-1]-desired[ids]).norm(dim=-1)
+            better=residual<error[ids]
+            end[ids]=torch.where(better[:,None],proposal,end[ids])
+            error[ids]=torch.minimum(error[ids],residual)
+        joint_ok=((end>=lo)&(end<=hi)).all(-1)
+        finite=torch.isfinite(end).all(-1)&torch.isfinite(error)
+        ok=(error<=self.cfg.full_travel_tolerance)&joint_ok&finite
+        # Detached last-call rows for offline diagnostics. Path checks remain
+        # separate; numerical nonconvergence is not proven unreachability.
+        self.last_travel_diagnostics=dict(initial_residual=initial_error, residual=error.clone(),
+            recovered=(initial_error>self.cfg.full_travel_tolerance)&ok,
+            no_witness=~ok, joint_margin=joint_ok, nonfinite=~finite,
+            residual_above_tolerance=error>self.cfg.full_travel_tolerance)
         return end-q,ok,error
 
     def forward(self,q):

@@ -1,6 +1,6 @@
 """Detached, realized pre-load checks; geometric guidance, not IK certification."""
 import torch
-from .directional_compliance import heading,rotate_yaw,task_position,directional_probe,workspace_gate,signed_response
+from ..directional_compliance import heading,rotate_yaw,task_position,directional_probe,workspace_gate,signed_response
 from legged_gym.utils.math_utils import quat_apply
 
 

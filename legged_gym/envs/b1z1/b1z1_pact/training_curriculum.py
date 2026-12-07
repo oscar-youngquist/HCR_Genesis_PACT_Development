@@ -1,57 +1,41 @@
-"""Opt-in fresh DiCo configuration; no checkpoint migration or warm-start phases."""
-from dataclasses import dataclass
+"""PACT tracking curriculum and training-only environment integration."""
 import math
 
 
-@dataclass
-class FreshCfg:
-    version: int = 1
-    enabled: bool = True
-    targeted_fraction: float = .60
-    # Nominal tracking curriculum already uses normalized tracking quality.
-    tracking_start: float = .50
-    tracking_end: float = .85
-    sigma_initial: float = 1.0
-    sigma_final: float = .5
-    fk_initial: float = .025
-    fk_final: float = .010
-    plateau_range: tuple = (3., 5.)
-    smoke: bool = False
-    smoke_schedule_updates: int = 8
-
-    def validate(self):
-        values=(self.targeted_fraction,self.tracking_start,self.tracking_end,
-                self.sigma_initial,self.sigma_final,self.fk_initial,self.fk_final,*self.plateau_range)
-        if not all(math.isfinite(v) for v in values):
-            raise ValueError('Nonfinite fresh DiCo schedule')
-        if not 0 <= self.targeted_fraction <= 1 or not 0 <= self.tracking_start < self.tracking_end <= 1:
-            raise ValueError('Invalid fraction/tracking thresholds')
-        if min(self.sigma_initial,self.sigma_final,self.fk_initial,self.fk_final)<=0:
-            raise ValueError('Positive tracking tolerances required')
-        if not 3 <= self.plateau_range[0] <= self.plateau_range[1]:
-            raise ValueError('DiCo plateaus must be at least three seconds')
+def validate(cfg):
+    """Validate B1Z1PACTCfg.tracking_curriculum; defaults live in that config."""
+    values=(cfg.targeted_fraction,cfg.tracking_start,cfg.tracking_end,
+            cfg.sigma_initial,cfg.sigma_final,cfg.fk_initial,cfg.fk_final,*cfg.plateau_range)
+    if not all(math.isfinite(v) for v in values):
+        raise ValueError('Nonfinite PACT tracking schedule')
+    if not 0 <= cfg.targeted_fraction <= 1 or not 0 <= cfg.tracking_start < cfg.tracking_end <= 1:
+        raise ValueError('Invalid fraction/tracking thresholds')
+    if min(cfg.sigma_initial,cfg.sigma_final,cfg.fk_initial,cfg.fk_final)<=0:
+        raise ValueError('Positive tracking tolerances required')
+    if not 3 <= cfg.plateau_range[0] <= cfg.plateau_range[1]:
+        raise ValueError('PACT plateaus must be at least three seconds')
 
 
 def schedule(cfg, tracking_quality):
-    cfg.validate()
+    validate(cfg)
     progress=max(0.,min(1.,(float(tracking_quality)-cfg.tracking_start)/(cfg.tracking_end-cfg.tracking_start)))
     return dict(progress=progress,targeted_fraction=cfg.targeted_fraction*progress,
                 tracking_ee_sigma=cfg.sigma_initial+(cfg.sigma_final-cfg.sigma_initial)*progress,
                 fk_deadband=cfg.fk_initial+(cfg.fk_final-cfg.fk_initial)*progress)
 
 
-def configure(env, train, settings=None):
+def configure(env, train):
     """Call on materialized registered configs, before environment construction.
 
     In particular this never re-enables an ablated loss or changes action mode.
     Unconditioned/concat variants retain their intended conditioning architecture.
     """
-    settings=settings or FreshCfg();settings.validate()
+    settings=env.tracking_curriculum
+    validate(settings)
     if not env.compliance.enabled:
-        raise ValueError('Fresh DiCo requires the signed compliance task')
-    env.dico_fresh=settings
+        raise ValueError('PACT compliance training requires the signed compliance task')
     if getattr(train.algorithm,'dynamics_backend','bard')!='bard':
-        raise ValueError('Fresh DiCo realized-mechanics supervision requires BARD')
+        raise ValueError('PACT realized-mechanics supervision requires BARD')
     if train.policy.conditioning_mode=='film':
         if not train.policy.film_v02_enabled:
             raise ValueError('Fresh profile FiLM requires V02')
@@ -75,16 +59,14 @@ def configure(env, train, settings=None):
     train.algorithm.actor_phys_pos_fk_deadband=settings.fk_initial
     train.policy.pretrained_path=None
     train.runner.resume=False
-    train.runner.experiment_name += '_dico_fresh'
-    train.runner.run_name='dico_fresh_v1'
 
 
 def environment_class(parent):
-    from .pilot_profile_finetune import environment_class as sampled
-    class FreshDiCoEnv(sampled(parent)):
-        def observe_dico_estimates(self,context):
+    from ..pilot_profile_finetune import environment_class as sampled
+    class PACTTrainingEnv(sampled(parent)):
+        def observe_pact_estimates(self,context):
             import torch
-            from .directional_compliance import cartesian
+            from ..directional_compliance import cartesian
             with torch.no_grad():
                 sampler=self.interactions
                 ids=sampler.targeted.nonzero().flatten()
@@ -103,19 +85,19 @@ def environment_class(parent):
 
         def set_training_iteration(self,iteration):
             super().set_training_iteration(iteration)
-            cfg=self.cfg.dico_fresh
+            cfg=self.cfg.tracking_curriculum
             # Use the existing nominal-tracking curriculum statistic, not a
             # force-dependent accepted-reference score. No actor observation change.
-            quality=float(getattr(self,'dico_tracking_quality',0.))
+            quality=float(getattr(self,'pact_tracking_quality',0.))
             if cfg.smoke:
                 quality=cfg.tracking_start+(cfg.tracking_end-cfg.tracking_start)*min(1.,iteration/cfg.smoke_schedule_updates)
             self.finetune_schedule=schedule(cfg,quality)
             self.cfg.rewards.tracking_ee_sigma=self.finetune_schedule['tracking_ee_sigma']
-            callback=getattr(self,'dico_callback',None)
+            callback=getattr(self,'pact_curriculum_callback',None)
             if callback is not None:callback(iteration)
 
         def get_pact_dynamics_state(self):
             import torch
             state=super().get_pact_dynamics_state()
-            return torch.cat((state,self.simulator.dico_joint_mechanics()),-1)
-    return FreshDiCoEnv
+            return torch.cat((state,self.simulator.pact_joint_mechanics()),-1)
+    return PACTTrainingEnv

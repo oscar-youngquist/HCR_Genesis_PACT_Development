@@ -31,18 +31,7 @@ from legged_gym.utils.math_utils import (
 from .b1z1_reward_helpers import _eig_desc, _geom_mean, _interval_reward, _safe_inv, _safe_normalize, _safe_pinv, _sanitize_tensor, _skew, _upper_reward, _rot_x, _rot_y, _rot_z
 
 
-def sphere2cart(sphere_coords):
-    radius = sphere_coords[:, 0]
-    pitch = sphere_coords[:, 1]
-    yaw = sphere_coords[:, 2]
-    return torch.stack(
-        (
-            radius * torch.cos(pitch) * torch.cos(yaw),
-            radius * torch.cos(pitch) * torch.sin(yaw),
-            radius * torch.sin(pitch),
-        ),
-        dim=-1,
-    )
+from rsl_rl.b1z1_tracking_coordinates import sphere2cart
 
 
 def cart2sphere(cart_coords):
