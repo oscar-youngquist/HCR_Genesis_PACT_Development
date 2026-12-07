@@ -13,7 +13,7 @@ import xml.etree.ElementTree as ET
 import numpy as np
 import pandas as pd
 
-VERSION = 'rss_offline_v1'
+VERSION = 'rss_offline_v2_condition_episode_keys'
 COMPARISON_HEIGHT_TARGET_M = 0.38  # User-selected common analysis target; not a training override.
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -411,7 +411,7 @@ def cohort_analysis(path,meta,manifest,config,overrides,tolerance,fk=False):
     for e in assigned:
         if partial and e['episode_id'] not in retained:continue
         cond=f"{cohort['material_profile']}|{cohort['requested_fill_volume_l']:g}L|{e['terrain_family']}"
-        key=digest([meta['approach'],meta['checkpoint_sha256'],manifest['seed'],e['episode_id']])
+        key=episode_identity(meta['approach'],meta['checkpoint_sha256'],manifest['seed'],e['episode_id'],cond,e['seed'])
         identity=dict(approach=meta['approach'],episode_id=e['episode_id'],episode_key=key,condition=cond,
             material=cohort['material_profile'],volume_l=cohort['requested_fill_volume_l'],terrain=e['terrain_family'],
             scenario_seed=e['seed'],campaign_seed=manifest['seed'],checkpoint_sha256=meta['checkpoint_sha256'],
@@ -462,6 +462,12 @@ def cohort_analysis(path,meta,manifest,config,overrides,tolerance,fk=False):
         runtime_identity=meta.get('versions'),grf_semantics=meta.get('grf_semantics'),
         note='URDF limits are reference physical limits; runtime override equivalence requires matching saved config or explicit override.')
     return dict(episodes=rows,constraints=constraints,effort=effort,audit=audit)
+
+
+def episode_identity(approach, checkpoint, campaign_seed, episode_id, condition, scenario_seed):
+    # Episode IDs restart in additional-volume campaigns. A matching local ID
+    # is only the same episode when its condition and scenario seed also match.
+    return digest([approach, checkpoint, campaign_seed, episode_id, condition, scenario_seed])
 
 
 def deduplicate(rows):
@@ -556,7 +562,8 @@ def aggregate(episodes, bootstrap=1000):
 def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--input',type=Path,default=ROOT/'diagnostics/rss_initial_results')
-    p.add_argument('--output',type=Path,default=ROOT/'diagnostics/rss_initial_analysis')
+    p.add_argument('--output',type=Path,default=ROOT/'diagnostics/rss_expanded_analysis_20261204',
+                   help='Output directory; expanded-data default preserves the original analysis')
     p.add_argument('--approach',nargs='+');p.add_argument('--condition',nargs='+',help='Exact material|volumeL|terrain keys')
     p.add_argument('--overrides',type=Path,help='JSON keyed by saved approach; reason required; height_target_m/lower/upper/velocity/torque')
     p.add_argument('--bootstrap',type=int,default=1000);p.add_argument('--tolerance',type=float,default=1e-5)
@@ -576,7 +583,7 @@ def main(argv=None):
             if e['cohort']!=cohort['cohort_id']:continue
             condition=f"{cohort['material_profile']}|{cohort['requested_fill_volume_l']:g}L|{e['terrain_family']}"
             if args.condition and condition not in args.condition:continue
-            planned[(meta['approach'],meta['checkpoint_sha256'],manifest['seed'],e['episode_id'])]=condition
+            planned[(meta['approach'],meta['checkpoint_sha256'],manifest['seed'],e['episode_id'],condition,e['seed'])]=condition
         files=sorted(x for x in path.rglob('*') if x.is_file() and x.suffix in ('.npz','.json','.urdf'))
         fingerprint=digest([VERSION,code,str(path.resolve()),[(str(x.relative_to(path)),x.stat().st_size,x.stat().st_mtime_ns) for x in files],overrides,config,args.tolerance,args.fk])
         cache=out/'cache'/f'{fingerprint}.json'
@@ -594,7 +601,7 @@ def main(argv=None):
         if k not in df:df[k]=0
     pc,overall,coverage=aggregate(df.to_dict('records'),args.bootstrap)
     expected=defaultdict(int)
-    for (approach,_,_,_),condition in planned.items():expected[(approach,condition)]+=1
+    for key,condition in planned.items():expected[(key[0],condition)]+=1
     planned_frame=pd.DataFrame([dict(approach=a,condition=c,expected_episodes=n) for (a,c),n in expected.items()])
     coverage=planned_frame.merge(coverage,on=['approach','condition'],how='outer')
     coverage['episodes']=coverage.episodes.fillna(0).astype(int)
@@ -671,6 +678,8 @@ def main(argv=None):
         'timing':'gpu_timing/metadata batch timing is not individual robot solver latency'},
         units={'velocity':'m/s','angular':'rad/s or rad','height':'m','torque':'Nm','power':'W','energy':'J','force':'N'},
         tolerance=args.tolerance,limitations=limitations))
+    from liquid_collection.rss_joint_severity import analyze as analyze_joint_severity
+    analyze_joint_severity(out)
     from liquid_collection.rss_analysis_tables import export_tables
     export_tables(out)
     print(f'Wrote {len(df)} episodes to {out}',flush=True)

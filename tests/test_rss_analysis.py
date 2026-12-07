@@ -19,6 +19,15 @@ def test_equation_19_power_cancellation():
     assert n[0]==0 and d[0]==2
 
 
+def test_additional_campaign_episode_ids_are_condition_scoped():
+    from liquid_collection.rss_analysis import episode_identity
+    old=episode_identity('full','checkpoint',1,0,'water|4L|slope',42)
+    new=episode_identity('full','checkpoint',1,0,'water|12L|slope',42)
+    assert old != new
+    assert old == episode_identity('full','checkpoint',1,0,'water|4L|slope',42)
+    assert len(deduplicate([dict(episode_key=old),dict(episode_key=new)]))==2
+
+
 def test_moments_and_power_temporal_alignment():
     m=Moments();m.add([1.,-3.,np.nan]);r=m.result()
     assert r['count']==2 and r['mean']==-1 and r['mae']==2

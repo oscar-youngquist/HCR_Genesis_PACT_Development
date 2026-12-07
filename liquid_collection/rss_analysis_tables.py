@@ -31,7 +31,7 @@ PHYSICAL = {
     'measured_velocity': ('Measured velocity violations', '% time', False),
 }
 QP = {
-    'qp_updates': ('Solves', 'count', True),
+    'qp_updates_per_control': ('Solves per control interval', 'solves/interval', False),
     'correction_vector_norm_Nm__mean': ('Applied torque correction L2', 'Nm', False),
     'qp_primary': ('Accepted primary', 'count', True),
     'qp_recovery': ('Accepted recovery', 'count', True),
@@ -130,6 +130,11 @@ def paired_interval(full, other, column, draws=5000, seed=1234, total=False):
 
 def export_tables(results, draws=5000, seed=1234):
     results = Path(results)
+    # Notebook refresh uses compact results only, never raw trajectories.
+    severity_path = results / 'joint_violation_severity.csv'
+    if severity_path.exists():
+        from liquid_collection.rss_joint_severity import export_magnitude_table
+        export_magnitude_table(pd.read_csv(severity_path), results)
     if draws < 1:
         raise ValueError('Bootstrap draws must be positive')
     episodes = pd.read_csv(results/'per_episode.csv')
@@ -164,7 +169,10 @@ def export_tables(results, draws=5000, seed=1234):
                 if is_count:
                     total=float(g[col].sum(min_count=1))
                     row[name+' total']=total
-                    display[name]=f'{total:g} total; {mean:.3f} ± {std:.3f}/episode' if n else 'N/A'
+                    # Some spreadsheet/paste importers split on semicolons as
+                    # well as commas. Keep a count and its episode SD in one
+                    # delimiter-free display cell; numeric exports are unchanged.
+                    display[name]=f'{total:g} total ({mean:.3f} ± {std:.3f}/episode)' if n else 'N/A'
                 else:
                     display[name]=f'{mean:.4f} ± {std:.4f}' if n else 'N/A'
                 all_stats.append(dict(table=table,approach=method,metric=col,label=label,

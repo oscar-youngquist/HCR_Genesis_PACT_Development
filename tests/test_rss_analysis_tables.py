@@ -58,7 +58,8 @@ def test_exports_qp_na_and_physical_percent(tmp_path):
             key=f'{method}{i}';active=method!='baseline'
             rows.append(dict(approach=method,episode_key=key,condition='c',campaign_seed=1,
                 episode_id=i,scenario_seed=i,failure=i,qp_enabled=int(active),
-                qp_updates=4 if active else 0,qp_primary=2,qp_recovery=1,qp_fallback=1,qp_clipped=2,
+                qp_updates=4 if active else 0,qp_updates_per_control=4 if active else np.nan,
+                qp_primary=2,qp_recovery=1,qp_fallback=1,qp_clipped=2,
                 **{'execution_alpha__mean':.5 if active else np.nan,
                    'correction_vector_norm_Nm__mean':3.+i if active else np.nan}))
             for signal in ['commanded_position','measured_position','requested_torque','applied_torque','measured_velocity']:
@@ -69,9 +70,20 @@ def test_exports_qp_na_and_physical_percent(tmp_path):
     physical=pd.read_csv(tmp_path/'physical_limits_table.csv')
     assert physical['Requested position violations (% time) mean'].eq(10).all()
     qp=pd.read_csv(tmp_path/'qp_results_table.csv')
-    assert len(qp)==2 and qp['Solves (count) total'].eq(8).all()
+    assert len(qp)==2 and qp['Solves per control interval (solves/interval) mean'].eq(4).all()
+    assert qp['Solves per control interval (solves/interval) std'].eq(0).all()
+    assert 'Solves (count) total' not in qp
     assert qp['Applied torque correction L2 (Nm) mean'].eq(3.5).all()
     assert qp['Applied torque correction L2 (Nm) std'].eq(.5).all()
     assert not any('Intervention strength' in col for col in qp)
     assert 'execution_alpha__mean' not in comparisons.metric.values
     assert comparisons.loc[(comparisons.table=='qp_results')&(comparisons.comparator=='baseline'),'status'].eq('unavailable').all()
+    for name in ['main','physical_limits','qp_results']:
+        path=tmp_path/(name+'_table_display.csv')
+        normal=pd.read_csv(path)
+        mixed=pd.read_csv(path,sep='[,;]',engine='python')
+        pd.testing.assert_frame_equal(normal,mixed)
+        assert not normal.columns.str.startswith('Unnamed').any()
+        assert ';' not in path.read_text()
+    main=pd.read_csv(tmp_path/'main_table_display.csv')
+    assert main['# Fail (count)'].eq('1 total (0.500 ± 0.500/episode)').all()
