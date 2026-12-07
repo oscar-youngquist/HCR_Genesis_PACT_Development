@@ -1,0 +1,427 @@
+{
+  "version": 1,
+  "model_version": "go2-urdf-e7f0dc3",
+  "robot_type": "Go2",
+  "asset_path": "resources/robots/go2/urdf/go2.urdf",
+  "joint_names": [
+    "FR_hip_joint",
+    "FR_thigh_joint",
+    "FR_calf_joint",
+    "FL_hip_joint",
+    "FL_thigh_joint",
+    "FL_calf_joint",
+    "RR_hip_joint",
+    "RR_thigh_joint",
+    "RR_calf_joint",
+    "RL_hip_joint",
+    "RL_thigh_joint",
+    "RL_calf_joint"
+  ],
+  "motor_ids": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11
+  ],
+  "sign": [
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1
+  ],
+  "offset": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+  ],
+  "home": [
+    0,
+    0.8,
+    -1.5,
+    0,
+    0.8,
+    -1.5,
+    0,
+    0.8,
+    -1.5,
+    0,
+    0.8,
+    -1.5
+  ],
+  "kp": [
+    20,
+    20,
+    20,
+    20,
+    20,
+    20,
+    20,
+    20,
+    20,
+    20,
+    20,
+    20
+  ],
+  "kd": [
+    0.5,
+    0.5,
+    0.5,
+    0.5,
+    0.5,
+    0.5,
+    0.5,
+    0.5,
+    0.5,
+    0.5,
+    0.5,
+    0.5
+  ],
+  "q_min": [
+    -0.5,
+    0,
+    -2.5,
+    -0.5,
+    0,
+    -2.5,
+    -0.5,
+    0,
+    -2.5,
+    -0.5,
+    0,
+    -2.5
+  ],
+  "q_max": [
+    0.5,
+    1.8,
+    -0.9,
+    0.5,
+    1.8,
+    -0.9,
+    0.5,
+    1.8,
+    -0.9,
+    0.5,
+    1.8,
+    -0.9
+  ],
+  "velocity_limit": [
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4
+  ],
+  "effort_limit": [
+    23.7,
+    23.7,
+    45.43,
+    23.7,
+    23.7,
+    45.43,
+    23.7,
+    23.7,
+    45.43,
+    23.7,
+    23.7,
+    45.43
+  ],
+  "excitation_amplitude": [
+    0.15,
+    0.3,
+    0.35,
+    0.15,
+    0.3,
+    0.35,
+    0.15,
+    0.3,
+    0.35,
+    0.15,
+    0.3,
+    0.35
+  ],
+  "phase": [
+    0,
+    0,
+    0,
+    1.57,
+    1.57,
+    1.57,
+    3.14,
+    3.14,
+    3.14,
+    4.71,
+    4.71,
+    4.71
+  ],
+  "ff_limit": [
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1
+  ],
+  "units": {
+    "q": "rad",
+    "dq": "rad/s",
+    "effort": "N m",
+    "time": "s"
+  },
+  "fixed_base": {
+    "position": [
+      0,
+      0,
+      1
+    ],
+    "quaternion_wxyz": [
+      1,
+      0,
+      0,
+      0
+    ]
+  },
+  "timing": {
+    "physics_dt": 0.002,
+    "command_dt": 0.02,
+    "publish_dt": 0.002,
+    "state_timeout": 0.05,
+    "command_timeout": 0.08
+  },
+  "filter_alpha": 1.0,
+  "desired_velocity": "zero",
+  "excitation": {
+    "f0": 0.1,
+    "f1": 1.5,
+    "duration": 12.0,
+    "ramp_s": 3.0
+  },
+  "transport": {
+    "kind": "unitree_sdk2",
+    "command_topic": "rt/lowcmd",
+    "state_topic": "rt/lowstate",
+    "motor_mode": 1,
+    "estop_button_mask": 8
+  },
+  "parameters": {
+    "armature": {
+      "unit": "kg m^2",
+      "groups": [
+        {
+          "name": "hip",
+          "joints": [
+            "FR_hip_joint",
+            "FL_hip_joint",
+            "RR_hip_joint",
+            "RL_hip_joint"
+          ],
+          "bounds": [
+            0,
+            0.08
+          ],
+          "nominal": 0
+        },
+        {
+          "name": "thigh",
+          "joints": [
+            "FR_thigh_joint",
+            "FL_thigh_joint",
+            "RR_thigh_joint",
+            "RL_thigh_joint"
+          ],
+          "bounds": [
+            0,
+            0.08
+          ],
+          "nominal": 0
+        },
+        {
+          "name": "calf",
+          "joints": [
+            "FR_calf_joint",
+            "FL_calf_joint",
+            "RR_calf_joint",
+            "RL_calf_joint"
+          ],
+          "bounds": [
+            0,
+            0.08
+          ],
+          "nominal": 0
+        }
+      ]
+    },
+    "damping": {
+      "unit": "N m s/rad",
+      "groups": [
+        {
+          "name": "hip",
+          "joints": [
+            "FR_hip_joint",
+            "FL_hip_joint",
+            "RR_hip_joint",
+            "RL_hip_joint"
+          ],
+          "bounds": [
+            0,
+            2
+          ],
+          "nominal": 0
+        },
+        {
+          "name": "thigh",
+          "joints": [
+            "FR_thigh_joint",
+            "FL_thigh_joint",
+            "RR_thigh_joint",
+            "RL_thigh_joint"
+          ],
+          "bounds": [
+            0,
+            2
+          ],
+          "nominal": 0
+        },
+        {
+          "name": "calf",
+          "joints": [
+            "FR_calf_joint",
+            "FL_calf_joint",
+            "RR_calf_joint",
+            "RL_calf_joint"
+          ],
+          "bounds": [
+            0,
+            2
+          ],
+          "nominal": 0
+        }
+      ]
+    },
+    "friction": {
+      "unit": "N m",
+      "groups": [
+        {
+          "name": "hip",
+          "joints": [
+            "FR_hip_joint",
+            "FL_hip_joint",
+            "RR_hip_joint",
+            "RL_hip_joint"
+          ],
+          "bounds": [
+            0,
+            2
+          ],
+          "nominal": 0
+        },
+        {
+          "name": "thigh",
+          "joints": [
+            "FR_thigh_joint",
+            "FL_thigh_joint",
+            "RR_thigh_joint",
+            "RL_thigh_joint"
+          ],
+          "bounds": [
+            0,
+            2
+          ],
+          "nominal": 0
+        },
+        {
+          "name": "calf",
+          "joints": [
+            "FR_calf_joint",
+            "FL_calf_joint",
+            "RR_calf_joint",
+            "RL_calf_joint"
+          ],
+          "bounds": [
+            0,
+            2
+          ],
+          "nominal": 0
+        }
+      ]
+    },
+    "delay": {
+      "unit": "s",
+      "groups": [
+        {
+          "name": "all",
+          "joints": [
+            "FR_hip_joint",
+            "FR_thigh_joint",
+            "FR_calf_joint",
+            "FL_hip_joint",
+            "FL_thigh_joint",
+            "FL_calf_joint",
+            "RR_hip_joint",
+            "RR_thigh_joint",
+            "RR_calf_joint",
+            "RL_hip_joint",
+            "RL_thigh_joint",
+            "RL_calf_joint"
+          ],
+          "bounds": [
+            0,
+            0.04
+          ],
+          "nominal": 0
+        }
+      ]
+    }
+  },
+  "motor_velocity_limit": [
+    30.1,
+    30.1,
+    15.7,
+    30.1,
+    30.1,
+    15.7,
+    30.1,
+    30.1,
+    15.7,
+    30.1,
+    30.1,
+    15.7
+  ]
+}

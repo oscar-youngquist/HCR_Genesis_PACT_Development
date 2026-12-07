@@ -1,0 +1,188 @@
+# © 2025 ETH Zurich, Robotic Systems Lab; Author: Filip Bjelonic
+# SPDX-License-Identifier: Apache-2.0
+# Modified: PACE affine parameter decoding within a validated generic group schema.
+"""Validated robot contract and grouped physical parameter space (SI units)."""
+from pathlib import Path
+import hashlib
+import json
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_CONFIG = ROOT / "sysid/configs/go2.json"
+UNITS = {
+    "armature": "kg m^2",
+    "damping": "N m s/rad",
+    "friction": "N m",
+    "delay": "s",
+    "bias": "rad",
+}
+
+
+def digest(value):
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, allow_nan=False).encode()
+    ).hexdigest()
+
+
+def file_digest(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def permutation(source, target):
+    """Indices selecting target order from source; never assume articulation order."""
+    if (
+        len(set(source)) != len(source)
+        or set(source) != set(target)
+        or len(source) != len(target)
+    ):
+        raise ValueError("Joint names must be unique and match exactly")
+    return [source.index(name) for name in target]
+
+
+def load_config(path=DEFAULT_CONFIG):
+    return validate_config(json.loads(Path(path).read_text()))
+
+
+def validate_config(c):
+    if c["version"] != 1:
+        raise ValueError("Unsupported configuration version")
+    names = c["joint_names"]
+    n = len(names)
+    if not n or len(set(names)) != n:
+        raise ValueError("Empty or duplicate joints")
+    for key in (
+        "motor_ids",
+        "sign",
+        "offset",
+        "home",
+        "kp",
+        "kd",
+        "q_min",
+        "q_max",
+        "velocity_limit",
+        "motor_velocity_limit",
+        "effort_limit",
+        "excitation_amplitude",
+        "phase",
+        "ff_limit",
+    ):
+        a = np.asarray(c[key], dtype=float)
+        if a.shape != (n,) or not np.isfinite(a).all():
+            raise ValueError(f"{key} must contain {n} finite values")
+    ids = c["motor_ids"]
+    if len(set(ids)) != n or any(int(i) != i or i < 0 for i in ids):
+        raise ValueError("Invalid hardware motor mapping")
+    if not np.isin(c["sign"], [-1, 1]).all():
+        raise ValueError("Only +/-1 sign conventions are supported")
+    lo, hi, home = (np.array(c[k]) for k in ("q_min", "q_max", "home"))
+    amp = np.array(c["excitation_amplitude"])
+    if (
+        np.any(lo >= hi)
+        or np.any(home - amp < lo)
+        or np.any(home + amp > hi)
+        or np.any(amp < 0)
+    ):
+        raise ValueError("Excitation leaves configured position envelope")
+    for k in ("velocity_limit", "motor_velocity_limit", "effort_limit", "kp", "kd"):
+        if np.any(np.array(c[k]) <= 0):
+            raise ValueError(f"{k} must be positive")
+    if np.any(np.array(c["ff_limit"]) < 0) or np.any(
+        np.array(c["ff_limit"]) > c["effort_limit"]
+    ):
+        raise ValueError("Feedforward limits must be within effort limits")
+    t = c["timing"]
+    for key in (
+        "physics_dt",
+        "command_dt",
+        "publish_dt",
+        "state_timeout",
+        "command_timeout",
+    ):
+        if not np.isfinite(t[key]) or t[key] <= 0:
+            raise ValueError(f"Invalid {key}")
+    if t["command_timeout"] <= t["command_dt"] or t["state_timeout"] <= t["publish_dt"]:
+        raise ValueError("Watchdogs must exceed nominal periods")
+    if c["desired_velocity"] != "zero" or not 0 < c["filter_alpha"] <= 1:
+        raise ValueError(
+            "Supported deployment convention: zero desired velocity, EMA alpha in (0,1]"
+        )
+    e = c["excitation"]
+    if (
+        not 0 < e["f0"] <= e["f1"] < 0.5 / t["command_dt"]
+        or e["duration"] <= 0
+        or e["ramp_s"] <= 0
+    ):
+        raise ValueError("Invalid excitation bandwidth/duration")
+    if not np.isfinite([e["f0"], e["f1"], e["duration"], e["ramp_s"]]).all():
+        raise ValueError("Nonfinite excitation settings")
+    position = np.asarray(c["fixed_base"]["position"])
+    if position.shape != (3,) or not np.isfinite(position).all():
+        raise ValueError("Invalid fixed-base position")
+    quat = np.array(c["fixed_base"]["quaternion_wxyz"])
+    if quat.shape != (4,) or not np.isclose(np.linalg.norm(quat), 1):
+        raise ValueError("Fixed-base quaternion must be normalized WXYZ")
+    if c["units"] != {"q": "rad", "dq": "rad/s", "effort": "N m", "time": "s"}:
+        raise ValueError("Only SI recording units are supported")
+    ParameterSpace(c)
+    return c
+
+
+class ParameterSpace:
+    """Each group is an explicit list of joints; no anatomy exists in this code."""
+
+    def __init__(self, c):
+        self.c = c
+        self.entries, bounds, nominal = [], [], []
+        for kind in sorted(c["parameters"]):
+            spec = c["parameters"][kind]
+            if kind not in UNITS or spec["unit"] != UNITS[kind]:
+                raise ValueError(f"Unsupported parameter or unit: {kind}")
+            covered = []
+            for group in spec["groups"]:
+                joints = group["joints"]
+                if not joints or any(j not in c["joint_names"] for j in joints):
+                    raise ValueError("Unknown/empty parameter group")
+                covered += joints
+                lo, hi = group["bounds"]
+                v = group["nominal"]
+                if not np.isfinite([lo, hi, v]).all() or not lo <= v <= hi or lo >= hi:
+                    raise ValueError("Invalid parameter bounds/nominal")
+                if kind != "bias" and lo < 0:
+                    raise ValueError("Physical parameters must be nonnegative")
+                self.entries.append(
+                    (kind, group["name"], [c["joint_names"].index(j) for j in joints])
+                )
+                bounds.append([lo, hi])
+                nominal.append(v)
+            if sorted(covered) != sorted(c["joint_names"]):
+                raise ValueError(f"{kind} groups must partition joints exactly")
+        if not {"armature", "damping", "friction", "delay"} <= set(c["parameters"]):
+            raise ValueError("Missing required physical parameters")
+        self.bounds, self.nominal = np.array(bounds), np.array(nominal)
+        self.labels = [f"{kind}:{group}" for kind, group, _ in self.entries]
+        if len(set(self.labels)) != len(self.labels):
+            raise ValueError("Duplicate parameter group names")
+
+    def decode(self, x):
+        # Adapted from PACE CMAESOptimizer._params_to_sim_params; normalized [-1,1].
+        return (
+            self.bounds[:, 0]
+            + (np.asarray(x) + 1) / 2 * np.diff(self.bounds, axis=1)[:, 0]
+        )
+
+    def encode(self, p):
+        return (
+            2 * (np.asarray(p) - self.bounds[:, 0]) / np.diff(self.bounds, axis=1)[:, 0]
+            - 1
+        )
+
+    def expand(self, p):
+        p = np.atleast_2d(p)
+        if p.shape[1] != len(self.entries) or not np.isfinite(p).all():
+            raise ValueError("Invalid parameter vector")
+        if np.any(p < self.bounds[:, 0]) or np.any(p > self.bounds[:, 1]):
+            raise ValueError("Parameter outside configured bounds")
+        out = {k: np.zeros((len(p), len(self.c["joint_names"]))) for k in UNITS}
+        for i, (kind, _, ids) in enumerate(self.entries):
+            out[kind][:, ids] = p[:, i, None]
+        return out

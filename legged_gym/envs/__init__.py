@@ -70,9 +70,8 @@ from legged_gym.envs.tron1_sf.tron1_sf_config import TRON1SFCfg, TRON1SFCfgPPO
 # bipedal_walker
 from legged_gym.envs.bipedal_walker.bipedal_walker_config import BipedalWalkerCfg, BipedalWalkerCfgPPO
 from legged_gym.envs.bipedal_walker.bipedal_walker import BipedalWalker
-# # go2_sysid
-# from legged_gym.envs.go2.go2_sysid.go2_sysid import GO2SysID
-# from legged_gym.envs.go2.go2_sysid.go2_sysid_config import GO2SysIDCfg
+# SysID is policy-free and standalone: python -m sysid --help.
+# Deliberately not registered as an RL task.
 
 # Go1 PACT training
 from legged_gym.envs.go1.go1_pact.go1_pact_config import GO1PACTCfg, GO1PACTCfgPPO
@@ -144,7 +143,7 @@ task_registry.register( "go2_nav", GO2Nav, GO2NavCfg(), GO2NavCfgPPO())
 task_registry.register( "tron1_pf", TRON1PF, TRON1PFCfg(), TRON1PFCfgPPO())
 task_registry.register( "tron1_pf_ee", TRON1PF_EE, TRON1PF_EECfg(), TRON1PF_EECfgPPO())
 task_registry.register( "tron1_sf", TRON1SF, TRON1SFCfg(), TRON1SFCfgPPO())
-# task_registry.register( "go2_sysid", GO2SysID, GO2SysIDCfg(), GO2CfgPPO())
+
 # task_registry.register( "bipedal_walker", BipedalWalker, BipedalWalkerCfg(), BipedalWalkerCfgPPO())
 
 task_registry.register("go1_pact", Go1PACT, GO1PACTCfg(), GO1PACTCfgPPO())

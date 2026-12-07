@@ -1,0 +1,308 @@
+"""Phase-1 CLI; simulator/SDK dependencies are lazy and hardware is opt-in."""
+import argparse
+from pathlib import Path
+import json
+import numpy as np
+from .config import DEFAULT_CONFIG, ParameterSpace, load_config, validate_config
+from .data import Recording, split_recordings, load_split, write_json
+from .collection import metadata, dry_run, hardware_authorization, collect_hardware
+from .replay import replay, evaluate
+
+
+def parser():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--config", default=str(DEFAULT_CONFIG))
+    sub = p.add_subparsers(dest="action", required=True)
+    collect = sub.add_parser("collect")
+    collect.add_argument(
+        "--mode", choices=["dry-run", "isaaclab", "hardware"], default="dry-run"
+    )
+    collect.add_argument("--out", required=True)
+    collect.add_argument("--robot-id", default="synthetic")
+    collect.add_argument("--session", required=True)
+    collect.add_argument("--trial", required=True)
+    collect.add_argument("--condition", default="ambient")
+    collect.add_argument("--joints", nargs="+")
+    collect.add_argument("--kind", choices=["sine", "chirp"], default="chirp")
+    collect.add_argument("--feedforward", type=float, default=0.0)
+    collect.add_argument("--enable-hardware", action="store_true")
+    collect.add_argument("--fixture-confirmed", action="store_true")
+    collect.add_argument("--interface")
+    collect.add_argument("--estop-file")
+    collect.add_argument("--device", default="cuda:0")
+    split = sub.add_parser("split")
+    split.add_argument("recordings", nargs="+")
+    split.add_argument("--out", required=True)
+    split.add_argument("--seed", type=int, default=0)
+    split.add_argument(
+        "--group", choices=["session_id", "trial_id"], default="session_id"
+    )
+    for name in ("fit", "bootstrap", "freeze", "validate", "replay", "smoke"):
+        s = sub.add_parser(name)
+        s.add_argument("--out", required=True)
+        s.add_argument("--device", default="cuda:0")
+        s.add_argument("--population", type=int, default=16)
+        if name in ("fit", "bootstrap", "freeze", "validate"):
+            s.add_argument("--manifest", required=True)
+        if name in ("fit", "bootstrap"):
+            s.add_argument("--generations", type=int, default=30)
+            s.add_argument("--seed", type=int, default=0)
+            s.add_argument("--resume", action="store_true")
+        if name in ("fit", "bootstrap"):
+            s.add_argument("--velocity-weight", type=float, default=0.0)
+            s.add_argument("--velocity-scale", type=float, default=1.0)
+        if name == "bootstrap":
+            s.add_argument("--repeats", type=int, default=20)
+        if name == "freeze":
+            s.add_argument("--fit-dir", required=True)
+            s.add_argument("--bootstrap")
+            s.add_argument("--tolerance", type=float, default=0.25)
+            s.add_argument("--absolute-tolerance", type=float, default=1e-5)
+        if name in ("validate", "replay"):
+            s.add_argument("--model", required=name == "validate")
+        if name == "replay":
+            s.add_argument("--recording", required=True)
+    export = sub.add_parser("export")
+    export.add_argument("--model", required=True)
+    export.add_argument("--report")
+    export.add_argument("--out", required=True)
+    plot = sub.add_parser("plot")
+    plot.add_argument("--recording", required=True)
+    plot.add_argument("--trajectory", required=True)
+    plot.add_argument("--out", required=True)
+    return p
+
+
+def smoke(backend, c, out):
+    """Real IsaacLab collection -> fit -> bootstrap -> freeze -> final test.
+
+    Small synthetic exercise, never evidence about a physical robot. Five
+    independent fixture sessions permit a deliberately tiny bootstrap run.
+    """
+    from .optim import fit, provenance
+    from .analysis import bootstrap, freeze, final_test
+
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    space = ParameterSpace(c)
+    truth = space.decode(np.full(len(space.entries), -0.7))
+    paths = []
+    for i in range(5):
+        r = dry_run(
+            c,
+            metadata(
+                c,
+                "synthetic-smoke",
+                f"s{i}",
+                "trial",
+                "isaaclab-synthetic",
+                f"phase-{i}",
+            ),
+        )
+        # Explicitly exercise measured nonzero initial velocity.
+        r.arrays["dq"][0] = 0.03 * (i + 1)
+        tr = replay(backend, c, r, [truth])
+        r.arrays.update(q=tr["q"][0], dq=tr["dq"][0])
+        repeated = replay(backend, c, r, [truth])
+        np.testing.assert_allclose(repeated["q"], tr["q"], atol=2e-5, rtol=1e-5)
+        np.testing.assert_allclose(repeated["dq"], tr["dq"], atol=2e-4, rtol=1e-4)
+        np.testing.assert_allclose(repeated["dq"][0, 0], 0.03 * (i + 1), atol=1e-6)
+        r.meta.update(source="isaaclab-synthetic", synthetic_truth=truth.tolist())
+        path = out / f"s{i}.npz"
+        r.save(path)
+        paths.append(path)
+    manifest_path = out / "split.json"
+    split_recordings(paths, c, manifest_path)
+    m, rs = load_split(manifest_path, c, "fit")
+    fit(backend, c, rs, out / "fit", provenance(c, m), generations=2, population=4)
+    bootstrap(
+        backend,
+        c,
+        manifest_path,
+        out / "bootstrap",
+        repeats=2,
+        generations=1,
+        population=4,
+    )
+    freeze(
+        backend,
+        c,
+        manifest_path,
+        out / "fit",
+        out / "model.json",
+        out / "bootstrap/bootstrap.json",
+    )
+    final_test(backend, c, manifest_path, out / "model.json", out / "final_test.json")
+    write_json(
+        out / "smoke.json",
+        dict(
+            status="PASS: synthetic IsaacLab only",
+            api_audit=backend.audit,
+            physics_dt=c["timing"]["physics_dt"],
+            hardware_executed=False,
+            rl_executed=False,
+        ),
+    )
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
+    c = load_config(args.config)
+    if args.action == "collect":
+        meta = metadata(
+            c, args.robot_id, args.session, args.trial, args.mode, args.condition
+        )
+        if args.mode == "hardware":
+            hardware_authorization(
+                args.enable_hardware,
+                args.robot_id,
+                args.fixture_confirmed,
+                args.interface,
+                args.estop_file,
+            )
+            collect_hardware(
+                c,
+                meta,
+                args.out,
+                args.interface,
+                args.estop_file,
+                args.joints,
+                args.kind,
+                args.feedforward,
+                enabled=args.enable_hardware,
+                fixture_confirmed=args.fixture_confirmed,
+            )
+            return
+        r = dry_run(c, meta, args.joints, args.kind, args.feedforward)
+        if args.mode == "dry-run":
+            r.save(args.out)
+            print("Saved dry-run kinematic recording; not physical validation")
+            return
+    if args.action == "split":
+        split_recordings(args.recordings, c, args.out, args.seed, args.group)
+        return
+    if args.action == "export":
+        from .analysis import read_bundle
+
+        b = read_bundle(args.model, c)
+        report = json.loads(Path(args.report).read_text()) if args.report else None
+        if report and report["model_hash"] != b["model_hash"]:
+            raise ValueError("Validation report belongs to another frozen model")
+        write_json(
+            args.out,
+            dict(
+                model=b,
+                final_test=report,
+                validation_claim="None: inspect held-out in-air metrics; no ground-contact claim",
+            ),
+        )
+        return
+    if args.action == "plot":
+        from .plot import plot
+
+        plot(c, args.recording, args.trajectory, args.out)
+        return
+    if args.action == "smoke":
+        c["excitation"].update(duration=0.16, ramp_s=0.12, f0=0.1, f1=0.5)
+        c["excitation_amplitude"] = [0.01] * len(c["joint_names"])
+        validate_config(c)
+        Path(args.out).mkdir(parents=True, exist_ok=True)
+        write_json(Path(args.out) / "config.json", c)
+    from .adapters.isaaclab import IsaacLabBackend
+
+    try:
+        backend = IsaacLabBackend(
+            c, capacity=max(4, getattr(args, "population", 4)), device=args.device
+        )
+        if args.action == "collect":
+            tr = replay(backend, c, r, [ParameterSpace(c).nominal])
+            r.arrays.update(q=tr["q"][0], dq=tr["dq"][0])
+            r.meta["source"] = "isaaclab-synthetic"
+            r.validate(c).save(args.out)
+        elif args.action == "replay":
+            from .analysis import read_bundle
+
+            p = (
+                read_bundle(args.model, c)["identified"]
+                if args.model
+                else ParameterSpace(c).nominal
+            )
+            r = Recording.load(args.recording).canonical(c)
+            tr = replay(backend, c, r, [p])
+            np.savez_compressed(
+                args.out,
+                parameters=p,
+                **{k: v[0] if k != "t" else v for k, v in tr.items()},
+            )
+        elif args.action == "fit":
+            from .optim import fit, provenance
+
+            m, rs = load_split(args.manifest, c, "fit")
+            fit(
+                backend,
+                c,
+                rs,
+                args.out,
+                provenance(c, m),
+                args.generations,
+                args.population,
+                args.seed,
+                args.resume,
+                args.velocity_weight,
+                args.velocity_scale,
+            )
+        elif args.action == "bootstrap":
+            from .analysis import bootstrap
+
+            bootstrap(
+                backend,
+                c,
+                args.manifest,
+                args.out,
+                args.repeats,
+                args.generations,
+                args.population,
+                args.seed,
+                args.resume,
+                args.velocity_weight,
+                args.velocity_scale,
+            )
+        elif args.action == "freeze":
+            from .analysis import freeze
+
+            freeze(
+                backend,
+                c,
+                args.manifest,
+                args.fit_dir,
+                args.out,
+                args.bootstrap,
+                args.tolerance,
+                args.absolute_tolerance,
+            )
+        elif args.action == "validate":
+            from .analysis import final_test
+
+            final_test(backend, c, args.manifest, args.model, args.out)
+        elif args.action == "smoke":
+            smoke(backend, c, args.out)
+    except BaseException:
+        # SimulationApp.close() can terminate the process with status zero, even
+        # while Python is unwinding an exception. Graceful Kit teardown also
+        # crashes in some supported binary builds. At this simulator-only CLI
+        # boundary, retain the traceback and nonzero status explicitly; the OS
+        # releases native/GPU resources. Last complete checkpoints remain valid.
+        import os
+        import sys
+        import traceback
+
+        traceback.print_exc()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(1)
+    else:
+        backend.close()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,13 @@
+{
+  "repository": "https://github.com/leggedrobotics/pace-sim2real",
+  "revision": "7ad0f45db5ed01103543ddc25a812fef61a998ab",
+  "files": {
+    "LICENSE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+    "NOTICE": "48dae1cb5b04cceb9c9a533aae6776019c9a91a5897c1fd8fb6977d6c675d800",
+    "scripts/pace/plot_trajectory.py": "e72c5e73630e22e9e4c73707640c96dd3076b8eb8c7aede305fdadffefdde801",
+    "scripts/pace/data_collection.py": "13cd007447c088e312f25051f130fb1f387d2506d968281625640322d15acf12",
+    "scripts/pace/fit.py": "6d2a68939867ddde9761edf0421c1aadfc9aa2155a8a7fc134a02e974d49d87a",
+    "source/pace_sim2real/pace_sim2real/utils/pace_actuator.py": "94fd3b6bc0f325c5c3ccb506a8803d6b1e739693225ea75f9d53543fdba29678",
+    "source/pace_sim2real/pace_sim2real/optim/cma_es.py": "33e1e009b5a6a5d7b41a6bd4ea4bb84fa439d5a8b8a73a25efb736062be0d5a7"
+  }
+}

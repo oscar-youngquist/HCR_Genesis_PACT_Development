@@ -44,6 +44,13 @@ dist/
 *.pt
 *.json
 !docs/beyond_robustness_stage8.json
+# SysID source configuration and reviewed provenance are not generated datasets.
+!/sysid/configs/*.json
+!/third_party/pace/SOURCE_MANIFEST.json
+!/docs/sysid/*.json
+# Collected recordings, replay arrays and optimizer checkpoints stay local.
+/sysid/**/*.npz
+/sysid/**/*.pkl
 **eval/*
 # JetBrains IDE
 .idea/
