@@ -19,6 +19,46 @@ def rotation(axis,angle):
     return torch.eye(3,device=axis.device,dtype=axis.dtype)+angle.sin()[...,None,None]*k+(1-angle.cos())[...,None,None]*(k@k)
 
 
+def stable_batch(kernel):
+    """Normalize pure row-independent kernel inputs; discard duplicate padding.
+
+    Small row counts otherwise specialize singleton/shape-equality signatures.
+    No reductions in these kernels couple different environment rows.
+    """
+    def call(*args):
+        count=len(args[0])
+        if count==0:return kernel(*args)
+        ids=(torch.arange(32,device=args[0].device).clamp_max(count-1)
+             if count<32 else None)
+        inference=torch.is_inference_mode_enabled()
+        def normalize(x):
+            if not torch.is_tensor(x):return x
+            value=x.index_select(0,ids) if ids is not None else x.contiguous()
+            # Simulator views and freshly gathered qualification rows otherwise
+            # have different dispatch keys during the same inference rollout.
+            return value.clone() if value.is_inference()!=inference else value
+        rows=tuple(normalize(x) for x in args)
+        result=kernel(*rows)
+        return tuple(x[:count] for x in result) if isinstance(result,tuple) else result[:count]
+    return call
+
+
+def prewarm_handoff(kernel):
+    """Warm the single-demand qualification signature in each execution mode."""
+    warmed=set()
+    def call(*args):
+        mode=torch.is_inference_mode_enabled()
+        if mode not in warmed:
+            # Qualification checks one direction; reference generation checks
+            # three axes plus their combined demand. Neither query changes state.
+            if args[0].shape[1]!=1:
+                rows=(args[0][:32,:1],)+tuple(x[:32] if torch.is_tensor(x) else x for x in args[1:])
+                kernel(*rows)
+            warmed.add(mode)
+        return kernel(*args)
+    return call
+
+
 class RobotGeometry:
     def __init__(self,path,joint_names,arm_indices,base_name,ee_name,feet,cfg,device):
         self.cfg=cfg
@@ -114,15 +154,27 @@ class RobotGeometry:
         if cfg.compile_geometry and torch.device(device).type=='cuda':
             # No reference state, simulator calls or RNG enters these kernels.
             # Dynamic batch dimensions share code across bounded probe batches.
-            self.forward=torch.compile(self.forward,dynamic=True,fullgraph=True)
+            self.forward=stable_batch(torch.compile(self.forward,dynamic=True,fullgraph=True))
             self._probe_clearance=torch.compile(self._probe_clearance,dynamic=True,fullgraph=True)
             self.path_clearance=torch.compile(self.path_clearance,dynamic=True,fullgraph=True)
             self.point_clearance=torch.compile(self.point_clearance,dynamic=True,fullgraph=True)
+            self._recovery_clearance=stable_batch(self.point_clearance)
             # Full-batch refinements prefer predictable latency over graph-tree
             # capture. Keep the previous bucketed graph path as an opt-in mode.
             mode='reduce-overhead' if self.graph_target_checks else 'default'
             self._target_path_allowed=torch.compile(self._target_path_allowed,dynamic=True,fullgraph=True,mode=mode)
-            self.handoff_paths=torch.compile(self.handoff_paths,dynamic=True,fullgraph=True)
+            self.handoff_paths=prewarm_handoff(stable_batch(torch.compile(self.handoff_paths,dynamic=True,fullgraph=True)))
+            # Separate entry points leave FK used inside fused collision graphs
+            # untouched. No result is cached across configurations or targets.
+            self._travel_kernels={name:stable_batch(torch.compile(getattr(self,name),dynamic=True,fullgraph=True))
+                for name in ('arm_points','arm_position_jacobian','_travel_step')}
+
+    def travel_kernel(self,name,*args):
+        kernels=getattr(self,'_travel_kernels',None)
+        return (kernels[name] if kernels is not None else getattr(self,name))(*args)
+
+    def recovery_clearance(self,*args):
+        return getattr(self,'_recovery_clearance',self.point_clearance)(*args)
 
     @staticmethod
     def task_to_body(point,base_pos,base_quat,yaw):
@@ -147,27 +199,28 @@ class RobotGeometry:
             result=torch.maximum(result,collision_approach(clearance,path,margin))
         return result
 
-    def target_path_allowed(self,*rows,lower,upper,underground):
+    def target_path_allowed(self,*rows,lower,upper,underground,witness=None):
         # Bound scratch by joint-probe count, including the full-batch first check.
         size=max(1,self.cfg.collision_batch_size//self.cfg.collision_probe_steps)
         results=[]
         for start in range(0,len(rows[0]),size):
             part=tuple(x[start:start+size] for x in rows)
             count=len(part[0])
-            if self.graph_target_checks:
+            supplied=None if witness is None else tuple(x[start:start+size] for x in witness)
+            if self.cfg.compile_geometry and part[0].is_cuda:
                 # CUDA graphs otherwise record a graph for every unsafe-row
                 # count. Power-of-two buckets bound that cache; pad only by
                 # duplicating the final selected row, never by adding safe rows.
-                bucket=min(size,1<<(count-1).bit_length())
+                bucket=min(size,max(32,1<<(count-1).bit_length()))
                 ids=torch.arange(bucket,device=part[0].device).clamp_max(count-1)
                 part=tuple(x.index_select(0,ids) for x in part)
+                if supplied is not None:supplied=tuple(x.index_select(0,ids) for x in supplied)
             # Own the small boolean output before another replay reuses storage.
-            witness = None
-            if getattr(self.cfg,'full_travel_check',False):
+            if supplied is None and getattr(self.cfg,'full_travel_check',False):
                 candidate,_,q,j,limits,measured,_,_,_,base_pos,base_quat,yaw,_=part
                 dq,ok,_=self.travel_witness(candidate,q,j,limits,measured,base_pos,base_quat,yaw)
-                witness=(dq,ok)
-            results.append(self._target_path_allowed(*part,lower,upper,underground,witness)[:count].clone())
+                supplied=(dq,ok)
+            results.append(self._target_path_allowed(*part,lower,upper,underground,supplied)[:count].clone())
         return torch.cat(results)
 
     def _target_path_allowed(self,candidate,previous,q,j,limits,measured,start_clear,arm,legs,
@@ -178,10 +231,11 @@ class RobotGeometry:
         exclusions and approach/retreat tests. Inputs are frozen for this interval.
         """
         from .directional_compliance import directional_probe
-        dq,_,_=directional_probe(j,q,limits,candidate-measured,self.cfg)
-        travel_ok=torch.ones(len(q),device=q.device,dtype=torch.bool)
         if witness is not None:
             dq,travel_ok=witness
+        else:
+            dq,_,_=directional_probe(j,q,limits,candidate-measured,self.cfg)
+            travel_ok=torch.ones(len(q),device=q.device,dtype=torch.bool)
         probe=q[:,None]+dq[:,None]*self.probe_fractions[None,:,None]
         leg_probe=legs[:,None].expand(-1,self.cfg.collision_probe_steps,-1,-1,-1)
         minimum=self._probe_clearance(probe.flatten(0,1),leg_probe.flatten(0,1)).reshape(
@@ -235,18 +289,18 @@ class RobotGeometry:
         # Keep data-dependent compaction outside compiled collision kernels.
         limits=limits.expand(*q.shape,2)
         lo,hi=limits[...,0]+self.cfg.joint_margin,limits[...,1]-self.cfg.joint_margin
-        end=torch.maximum(torch.minimum(q+self._travel_step(q,j,limits,candidate-measured),hi),lo)
+        end=torch.maximum(torch.minimum(q+self.travel_kernel('_travel_step',q,j,limits,candidate-measured),hi),lo)
         desired=self.task_to_body(candidate,base_pos,base_quat,yaw)
-        error=(self.arm_points(end)[:,-1]-desired).norm(dim=-1)
+        error=(self.travel_kernel('arm_points',end)[:,-1]-desired).norm(dim=-1)
         initial_error=error.clone()
         for _ in range(self.cfg.full_travel_refinements):
             ids=(error>self.cfg.full_travel_tolerance).nonzero().flatten()
             if not len(ids):break
-            pose,jac=self.arm_position_jacobian(end[ids])
-            delta=self._travel_step(end[ids],jac,limits[ids],desired[ids]-pose)
+            pose,jac=self.travel_kernel('arm_position_jacobian',end[ids])
+            delta=self.travel_kernel('_travel_step',end[ids],jac,limits[ids],desired[ids]-pose)
             delta=delta*(self.cfg.full_travel_refinement_step/delta.abs().amax(-1).clamp_min(1e-12)).clamp_max(1)[:,None]
             proposal=torch.maximum(torch.minimum(end[ids]+delta,hi[ids]),lo[ids])
-            residual=(self.arm_points(proposal)[:,-1]-desired[ids]).norm(dim=-1)
+            residual=(self.travel_kernel('arm_points',proposal)[:,-1]-desired[ids]).norm(dim=-1)
             better=residual<error[ids]
             end[ids]=torch.where(better[:,None],proposal,end[ids])
             error[ids]=torch.minimum(error[ids],residual)

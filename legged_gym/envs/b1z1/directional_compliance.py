@@ -63,8 +63,8 @@ class ComplianceCfg:
     leg_radius = 0.055
     collision_batch_size = 8192  # bounded scratch; amortizes launches at 4096 envs
     compile_geometry = True  # CUDA-only pure kernels; first-use compiler warmup
-    # Stable latency by default: the same full batch on every refinement.
-    # Opt-in compaction saves work but new subset sizes may compile/capture late.
+    # Legacy execution option for bucketed CUDA-graph target predicates.
+    # Prefix refinement always selects rejected rows; False uses dynamic kernels.
     collision_compact_refinement = False
     # Zero-based arm skeleton segments: own final segment and wrist neighbour.
     ee_excluded_arm_segments = [4, 5]

@@ -218,10 +218,10 @@ class ComplianceTask:
         allowed_path=make_path()
 
         def safe(candidate,previous):
-            # Fixed batch shapes avoid late compilation when only one/few rows
-            # first become unsafe. The optional compact path retains old math.
+            # Bind measured geometry once for the initially rejected rows. Safe
+            # rows keep their exact candidate; all four swept checks remain.
             return clip_prefix(candidate,previous,allowed_path,
-                select_path=make_path if c.collision_compact_refinement else None)
+                select_path=make_path)
 
         def recovery_anchor(nominal,previous,recovering):
             from .compliance_bounds import feasible
@@ -230,40 +230,54 @@ class ComplianceTask:
             # point. Fallback anchors may require changing disabled coordinates.
             midpoint=center+cartesian(self.bounds.mean(-1).expand_as(nominal))
             selected=nominal.clone();found=torch.zeros(len(q),device=q.device,dtype=torch.bool)
+            ids=recovering.nonzero(as_tuple=True)[0]
+            # Cheap per-anchor diagnostics retain their old meaning, including
+            # anchors after the selected one. Only unresolved rows need IK.
+            arm0,legs0=arm_points[ids],legs[ids]
             for index,point in enumerate((nominal,previous,measured,midpoint)):
-                local=point-center
-                checks=torch.stack((feasible(point,center,self.bounds),
-                    self.geometry.point_clearance(body(point),arm_points,legs).amin(-1)>=0,
+                point0,center0=point[ids],center[ids]
+                local=point0-center0
+                body0=self.geometry.task_to_body(point0,sim.base_pos[ids],sim.base_quat[ids],yaw[ids])
+                checks=torch.stack((feasible(point0,center0,self.bounds),
+                    self.geometry.recovery_clearance(body0,arm0,legs0).amin(-1)>=0,
                     ~((local>env.collision_lower_limits)&(local<env.collision_upper_limits)).all(-1),
                     local[:,2]>=env.underground_limit),-1)
-                self.recovery_rejections[:,index]=~checks & recovering[:,None]
-                valid=checks.all(-1)
+                self.recovery_rejections[ids,index]=~checks
+                pending=(checks.all(-1)&~found[ids]).nonzero(as_tuple=True)[0]
+                active=ids[pending]
+                if not len(active):continue
+                valid=torch.ones(len(active),device=q.device,dtype=torch.bool)
                 if getattr(c,'full_travel_check',False):
-                    dq,travel_valid,_=self.geometry.travel_witness(point,q,j,limits,measured,
-                        sim.base_pos,sim.base_quat,yaw)
+                    dq,travel_valid,_=self.geometry.travel_witness(point[active],q[active],j[active],limits[active],measured[active],
+                        sim.base_pos[active],sim.base_quat[active],yaw[active])
                     # A newly recovered endpoint is not itself a safe path.
                     # Reuse its witness rather than running the solver twice.
                     refined=self.geometry.last_travel_diagnostics['recovered']
-                    path_valid=self.geometry._target_path_allowed(point,point,q,j,limits,measured,
-                        start_clear,arm_points,legs,sim.base_pos,sim.base_quat,yaw,center,
-                        env.collision_lower_limits,env.collision_upper_limits,env.underground_limit,
-                        (dq,travel_valid))
+                    path_valid=self.geometry.target_path_allowed(point[active],point[active],q[active],j[active],limits[active],measured[active],
+                        start_clear[active],arm_points[active],legs[active],sim.base_pos[active],sim.base_quat[active],yaw[active],center[active],
+                        lower=env.collision_lower_limits,upper=env.collision_upper_limits,underground=env.underground_limit,
+                        witness=(dq,travel_valid))
                     travel_valid &= ~refined | path_valid
                     valid &= travel_valid
                 cap=getattr(c,'max_offset_norm',None)
                 if cap is not None:
-                    valid &= (point-nominal).norm(dim=-1)<=cap+1e-6
-                selected=torch.where((valid&~found)[:,None],point,selected);found |= valid
+                    valid &= (point[active]-nominal[active]).norm(dim=-1)<=cap+1e-6
+                selected[active]=torch.where(valid[:,None],point[active],selected[active])
+                found[active] |= valid
             self.recovery_failed.copy_(recovering & ~found)
             # A workspace-valid numerical placeholder, NOT a certified target.
             # References never actuate the robot. Finish the issued action's
             # interval and terminate only these rows through normal bookkeeping.
             return torch.where(self.recovery_failed[:,None],midpoint,selected)
 
-        if c.compile_geometry and not getattr(self, '_recovery_geometry_ready', False):
+        execution_mode=torch.is_inference_mode_enabled()
+        recovery_modes=getattr(self,'_recovery_geometry_modes',set())
+        if c.compile_geometry and execution_mode not in recovery_modes:
             # Warm the rare recovery-only 2D signature during the first interval,
             # not minutes later. This pure query changes no reference/RNG state.
-            self.geometry.point_clearance(body(nominal),arm_points,legs)
+            self.geometry.recovery_clearance(body(nominal),arm_points,legs)
+            recovery_modes.add(execution_mode)
+            self._recovery_geometry_modes=recovery_modes
             self._recovery_geometry_ready=True
 
         self.target=self.reference.advance(nominal=nominal,nominal_velocity=nominal_velocity,center=center,

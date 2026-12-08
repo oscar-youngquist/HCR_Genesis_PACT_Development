@@ -63,7 +63,7 @@ def test_adapter_geometry_subset_matches_full_batch(monkeypatch):
     assert checked
 
 
-def test_default_adapter_keeps_full_batch_and_reference_parity(monkeypatch):
+def test_default_adapter_compacts_without_changing_checkpoint_settings(monkeypatch):
     from test_b1z1_compliance_review import actual_urdf_task
     from legged_gym.envs.b1z1 import compliance_task
     _, _, _, task = actual_urdf_task()
@@ -71,16 +71,18 @@ def test_default_adapter_keeps_full_batch_and_reference_parity(monkeypatch):
     assert not task.geometry.graph_target_checks
     calls = []
     def fixed(candidate, previous, predicate, *, select_path):
-        assert select_path is None
-        def checked(end, start):
-            calls.append(len(end))
-            assert len(end) == len(candidate)
-            return predicate(end, start)
-        return clip_prefix(candidate, previous, checked)
+        assert select_path is not None
+        def select(ids):
+            calls.append(len(ids))
+            assert len(ids) <= len(candidate)
+            return select_path(ids)
+        result=clip_prefix(candidate, previous, predicate, select_path=select)
+        torch.testing.assert_close(result,clip_prefix(candidate,previous,predicate),rtol=0,atol=0)
+        return result
     monkeypatch.setattr(compliance_task, 'clip_prefix', fixed)
     for _ in range(4):
         task.begin()
-    assert calls and set(calls) == {task.env.num_envs}
+    assert calls
 
 
 def test_fixed_refinement_shapes_do_not_follow_unsafe_counts():
