@@ -1,5 +1,8 @@
 # B1Z1 PACT collection optimization
 
+This records the initial optimization round. The subsequent execution changes
+and matched measurements are documented in [the follow-up](b1z1_collection_followup.md).
+
 This is an execution-only change to compliance checking. Training settings,
 randomization, sampling, physical forces, rewards, architectures, and the
 reference/filter equations are unchanged. Zero loading does not bypass checks.
@@ -13,8 +16,9 @@ reference/filter equations are unchanged. Zero loading does not bypass checks.
   diagnostics for recovering robots. Witness solves visit only unresolved,
   geometrically admissible recovering rows. A supplied witness is reused for
   its path check; it does not bypass that check.
-- Pure FK, Jacobian and weighted-DLS kernels are compiled separately from the
-  bounded refinement loop. No witness is cached across different targets or
+- In this initial round, pure FK, Jacobian and weighted-DLS kernels were compiled
+  separately from the bounded refinement loop (the follow-up fuses refinement).
+  No witness is cached across different targets or
   configurations. The unused local probe is no longer evaluated when a finite
   travel witness has already been supplied.
 - Small batches duplicate their last row and discard padded outputs. Kernels

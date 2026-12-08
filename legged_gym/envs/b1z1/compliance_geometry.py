@@ -167,7 +167,7 @@ class RobotGeometry:
             # Separate entry points leave FK used inside fused collision graphs
             # untouched. No result is cached across configurations or targets.
             self._travel_kernels={name:stable_batch(torch.compile(getattr(self,name),dynamic=True,fullgraph=True))
-                for name in ('arm_points','arm_position_jacobian','_travel_step')}
+                for name in ('arm_points','arm_position_jacobian','_travel_step','_refine_masked')}
 
     def travel_kernel(self,name,*args):
         kernels=getattr(self,'_travel_kernels',None)
@@ -200,8 +200,9 @@ class RobotGeometry:
         return result
 
     def target_path_allowed(self,*rows,lower,upper,underground,witness=None):
-        # Bound scratch by joint-probe count, including the full-batch first check.
-        size=max(1,self.cfg.collision_batch_size//self.cfg.collision_probe_steps)
+        # Bound target candidates separately from clearance scratch. Keeping a
+        # 4096-env first check together amortizes launches; all probes remain.
+        size=4096
         results=[]
         for start in range(0,len(rows[0]),size):
             part=tuple(x[start:start+size] for x in rows)
@@ -293,17 +294,14 @@ class RobotGeometry:
         desired=self.task_to_body(candidate,base_pos,base_quat,yaw)
         error=(self.travel_kernel('arm_points',end)[:,-1]-desired).norm(dim=-1)
         initial_error=error.clone()
-        for _ in range(self.cfg.full_travel_refinements):
-            ids=(error>self.cfg.full_travel_tolerance).nonzero().flatten()
-            if not len(ids):break
-            pose,jac=self.travel_kernel('arm_position_jacobian',end[ids])
-            delta=self.travel_kernel('_travel_step',end[ids],jac,limits[ids],desired[ids]-pose)
-            delta=delta*(self.cfg.full_travel_refinement_step/delta.abs().amax(-1).clamp_min(1e-12)).clamp_max(1)[:,None]
-            proposal=torch.maximum(torch.minimum(end[ids]+delta,hi[ids]),lo[ids])
-            residual=(self.travel_kernel('arm_points',proposal)[:,-1]-desired[ids]).norm(dim=-1)
-            better=residual<error[ids]
-            end[ids]=torch.where(better[:,None],proposal,end[ids])
-            error[ids]=torch.minimum(error[ids],residual)
+        # Compact once, then freeze converged rows inside the fused loop instead
+        # of synchronizing/gathering a new subset at every opportunity.
+        ids=(error>self.cfg.full_travel_tolerance).nonzero().flatten()
+        if len(ids):
+            refined,residual=self.travel_kernel('_refine_masked',end[ids],error[ids],
+                limits[ids],desired[ids],lo[ids],hi[ids])
+            end[ids]=refined
+            error[ids]=residual
         joint_ok=((end>=lo)&(end<=hi)).all(-1)
         finite=torch.isfinite(end).all(-1)&torch.isfinite(error)
         ok=(error<=self.cfg.full_travel_tolerance)&joint_ok&finite
@@ -314,6 +312,20 @@ class RobotGeometry:
             no_witness=~ok, joint_margin=joint_ok, nonfinite=~finite,
             residual_above_tolerance=error>self.cfg.full_travel_tolerance)
         return end-q,ok,error
+
+    def _refine_masked(self,end,error,limits,desired,lo,hi):
+        # Fixed opportunities, with converged rows frozen entirely on device.
+        for _ in range(self.cfg.full_travel_refinements):
+            active=error>self.cfg.full_travel_tolerance
+            pose,jac=self.arm_position_jacobian(end)
+            delta=self._travel_step(end,jac,limits,desired-pose)
+            delta=delta*(self.cfg.full_travel_refinement_step/delta.abs().amax(-1).clamp_min(1e-12)).clamp_max(1)[:,None]
+            proposal=torch.maximum(torch.minimum(end+delta,hi),lo)
+            residual=(self.arm_points(proposal)[:,-1]-desired).norm(dim=-1)
+            better=active&(residual<error)
+            end=torch.where(better[:,None],proposal,end)
+            error=torch.where(active,torch.minimum(error,residual),error)
+        return end,error
 
     def forward(self,q):
         n=len(q); eye=torch.eye(3,device=q.device,dtype=q.dtype).expand(n,3,3)

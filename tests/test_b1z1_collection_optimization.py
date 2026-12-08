@@ -1,5 +1,6 @@
 """Execution-only optimizations must preserve predicates and accepted states."""
 import torch
+import pytest
 from legged_gym.envs.b1z1.ee_collision import clip_prefix
 from test_b1z1_compliance_review import actual_urdf_task
 
@@ -130,3 +131,98 @@ def test_recovery_witnesses_only_visit_unresolved_recovering_rows(monkeypatch):
     task.begin()
     assert sizes == [1]  # First valid anchor; no later witness work.
     assert not task.recovery_failed.any()
+
+
+@pytest.mark.parametrize('recovering', [[1], [0, 2]])
+def test_recovery_prefix_checks_only_matching_recovering_rows(monkeypatch, recovering):
+    _, _, _, task = actual_urdf_task()
+    task.env.cfg.compliance.full_travel_check = True
+    task.geometry.cfg.full_travel_check = True
+    task.geometry.cfg.full_travel_tolerance = .025
+    task.env.simulator.dof_pos[:, task.arm_ids[0]] += torch.tensor([-.1, .2, .3])
+    task.env.simulator.ee_pos.copy_(task.geometry.forward(task.env.simulator.dof_pos)[0])
+    task.reference.initialized.fill_(True)
+    task.reference.accepted.copy_(task.env.simulator.ee_pos)
+    task.reference.accepted[recovering] = -5
+    advance = task.reference.advance
+    seen = []
+
+    def call(**kw):
+        compact = kw['recovery_safe']
+        full = kw['target_safe']
+
+        def checked(candidate, previous, ids):
+            seen.append(ids.clone())
+            assert ids.tolist() == recovering
+            assert len(candidate) == len(previous) == len(recovering)
+            all_candidates = task.nominal(0)[0].clone()
+            all_previous = all_candidates.clone()
+            all_candidates[ids], all_previous[ids] = candidate, previous
+            expected = full(all_candidates, all_previous)[ids]
+            result = compact(candidate, previous, ids)
+            torch.testing.assert_close(result, expected, rtol=0, atol=0)
+            return result
+
+        kw['recovery_safe'] = checked
+        return advance(**kw)
+
+    monkeypatch.setattr(task.reference, 'advance', call)
+    task.begin()
+    assert len(seen) == 1
+
+
+def test_masked_refinement_freezes_converged_rows_and_keeps_margins():
+    from test_b1z1_travel_coordinates import geo
+    g, full = geo()
+    end = full[:, g.arm_ids].clone()
+    desired = g.arm_points(end)[:, -1].clone()
+    desired[1:, 0] += .2
+    error = (g.arm_points(end)[:, -1] - desired).norm(dim=-1)
+    limits = end.new_tensor([-3., 3.]).expand(*end.shape, 2)
+    lo, hi = limits[..., 0] + g.cfg.joint_margin, limits[..., 1] - g.cfg.joint_margin
+    result, residual = g._refine_masked(end, error, limits, desired, lo, hi)
+    assert torch.equal(result[:1], end[:1])
+    assert torch.equal(residual[:1], error[:1])
+    assert (residual <= error).all()
+    assert ((result >= lo) & (result <= hi)).all()
+
+
+def test_target_candidate_chunks_preserve_order_and_remainder(monkeypatch):
+    _, _, _, task = actual_urdf_task()
+    g = task.geometry
+    g.cfg.full_travel_check = False
+    sizes = []
+
+    def predicate(candidate, *args):
+        sizes.append(len(candidate))
+        return candidate[:, 0].remainder(2) == 0
+
+    monkeypatch.setattr(g, '_target_path_allowed', predicate)
+    candidates = torch.arange(4099).float()[:, None]
+    result = g.target_path_allowed(candidates, lower=None, upper=None, underground=None)
+    assert sizes == [4096, 3]
+    assert torch.equal(result, candidates[:, 0].remainder(2) == 0)
+
+
+def test_refinement_selects_initial_failures_once(monkeypatch):
+    from test_b1z1_travel_coordinates import geo
+    g, full = geo()
+    measured, j, _, _ = g.forward(full)
+    q = full[:, g.arm_ids]
+    limits = q.new_tensor([-3., 3.]).expand(*q.shape, 2)
+    target = measured.clone()
+    target[1:, 0] += .2
+    zero = torch.zeros_like(measured)
+    quat = q.new_tensor([0., 0., 0., 1.]).expand(len(q), -1)
+    refine = g._refine_masked
+    rows = []
+
+    def checked(end, *args):
+        rows.append(len(end))
+        return refine(end, *args)
+
+    monkeypatch.setattr(g, '_refine_masked', checked)
+    g.travel_witness(target, q, j, limits, measured, zero, quat, q.new_zeros(len(q)))
+    failed = int((g.last_travel_diagnostics['initial_residual'] > g.cfg.full_travel_tolerance).sum())
+    assert 0 < failed < len(q)
+    assert rows == [failed]

@@ -223,6 +223,11 @@ class ComplianceTask:
             return clip_prefix(candidate,previous,allowed_path,
                 select_path=make_path)
 
+        def recovery_safe(candidate,previous,ids):
+            # Both prefix compaction levels use the original environment IDs.
+            return clip_prefix(candidate,previous,make_path(ids),
+                select_path=lambda selected:make_path(ids[selected]))
+
         def recovery_anchor(nominal,previous,recovering):
             from .compliance_bounds import feasible
             # Nominal first. If geometry has moved into it, try a finite set
@@ -284,7 +289,7 @@ class ComplianceTask:
             bounds=self.bounds,force=force,lever=lever,command=env.commands[:,:3],command_limits=self.command_limits,
             q=q,limits=limits,jacobian=j,collision_clearance=clear,dt=env.dt,target_safe=safe,
             measured_position=measured,torso_wrench=direct,collision_path_gate=path_gate,
-            recovery_anchor=recovery_anchor,collision_start=start_clear)
+            recovery_anchor=recovery_anchor,collision_start=start_clear,recovery_safe=recovery_safe)
         # No feasible intersection is an explicit per-environment termination,
         # never a silently accepted out-of-envelope training target.
         self.recovery_failed |= self.reference.constraint_invalid

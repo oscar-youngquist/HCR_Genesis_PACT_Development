@@ -286,7 +286,7 @@ class ComplianceReference:
     @torch.no_grad()
     def advance(self,*,nominal,nominal_velocity,center,bounds,force,lever,command,command_limits,
                 q,limits,jacobian,collision_clearance,dt,target_safe=None,measured_position=None,torso_wrench=None,
-                collision_path_gate=None, recovery_anchor=None, collision_start=None):
+                collision_path_gate=None, recovery_anchor=None, collision_start=None, recovery_safe=None):
         c=self.cfg
         cap=getattr(c,'max_offset_norm',None)
         from .compliance_bounds import offset_prefix
@@ -308,7 +308,10 @@ class ComplianceReference:
                 recovery_request,hit=offset_prefix(anchor,recovery_request,nominal,cap)
                 self.cap_active |= hit & recovering
             recovered,_=self.bound_reference(recovery_request,torch.zeros_like(previous),center,bounds,start=anchor)
-            if target_safe is not None:recovered=target_safe(recovered,anchor)
+            if recovery_safe is not None:
+                ids=recovering.nonzero(as_tuple=True)[0]
+                recovered[ids]=recovery_safe(recovered[ids],anchor[ids],ids)
+            elif target_safe is not None:recovered=target_safe(recovered,anchor)
             previous=torch.where(recovering[:,None],recovered,previous)
             self.delta.copy_(torch.where(recovering[:,None],previous-nominal,self.delta))
             self.rate.copy_(torch.where(recovering[:,None],torch.zeros_like(self.rate),self.rate))
