@@ -118,7 +118,7 @@ Collection procedure
    varied bandwidth/amplitude, both motion directions, temperatures and voltages.
    Record repeated independent sessions. Every session must include all FOUR
    gain/excitation configurations below, with stabilizing PD active throughout.
-   Use consecutive ``--session-index`` values for counterbalancing.
+   Automatic session allocation supplies consecutive counterbalance indices.
    Single-trial collection remains a diagnostic tool,
    and cannot alone form a Stage-1 split.
 4. Preview with default dry-run, then IsaacLab. Commands use quintic startup,
@@ -181,12 +181,13 @@ not change the intended excitation. Gains remain constant within each trial.
 The session's initial measured q anchors startup and return targets continuously
 between trials; each replay still initializes from its own measured initial q/dq.
 
-``--session-index`` is mandatory for session collection. For indices 0,1,2,3,
+Normal collection allocates ``--session`` and ``--session-index`` automatically.
+For indices 0,1,2,3,
 the Williams design uses orders [0,1,3,2], [1,2,0,3], [2,3,1,0], [3,0,2,1], with
 conditions numbered by the protocol's profile order and position_only/position_ff.
 Across this four-session cycle, each condition occupies every ordinal position
 and every directed adjacent pair occurs once. Continue with index 4 (cycle repeats),
-5, etc.; do not reuse index 0 for every new session. Metadata records the index,
+5, etc. automatically; do not reset the counter for every new session. Metadata records the index,
 ordinal position and full condition order. Prefer complete cycles when practical.
 The scheduler supports other configured condition counts without robot assumptions.
 
@@ -194,6 +195,16 @@ Position settings may override f0/f1 (Hz), duration/ramp_s/settle_s (seconds),
 amplitude (rad per joint) and phase (rad per joint). Each trial smoothly approaches
 home from measured q, settles, ramps excitation on/off, settles, and smoothly
 returns to the session's initial target, then settles again with PD active.
+The default active excitation is **30 seconds** in both ``go2.json`` and
+``go2_paired.json``. Startup and return remain 3 seconds each, and the three
+settling intervals remain 1 second each: **39 seconds per trial**, approximately
+**156 seconds (2 minutes 36 seconds) per four-trial session**, plus command-history
+initialization, transport setup and saving. The excitation envelope is included
+within those 30 active seconds. Twelve sessions total about **31 minutes 12
+seconds of scheduled motion/settling**, before setup, inspections and breaks.
+Preview reports the exact synthetic timestamp span (39.044 seconds per default
+trial including delay history); hardware prehistory is currently 0.060 seconds.
+Protocol overrides still take precedence over the base configuration's duration.
 Fixture restraint is required through all stages.
 FF independently specifies amplitude (Nm), f0/f1 (Hz), phase (rad), seed and
 slew_limit (Nm/s); scalars broadcast to the configured joint count. Seeded phase
@@ -434,20 +445,72 @@ optimizer dependencies into your chosen environment::
     python -m sysid --help
     python legged_gym/scripts/sysid/run_go2_sysid.py --help
 
-Default four-condition preview and collection (one command, four NPZ files)::
+Reusable basic command (default dry-run; exactly one four-condition session per
+invocation)::
 
-    python -m sysid collect --session preview --session-index 0 \
-      --out /tmp/go2-four-preview --preview
-    python -m sysid collect --session dry01 --session-index 0 \
-      --out /tmp/go2-four-dry
+    python -m sysid collect --out /tmp/go2-stage1
+
+Run that identical command again for the next independent session. No session name
+or index needs editing. To collect 12 synthetic sessions, invoke it 12 times::
+
+    for run in $(seq 1 12); do
+      python -m sysid collect --out /tmp/go2-stage1 || break
+    done
+
+This is twelve separate invocations, each producing four recordings. It is not a
+hardware unattended-motion procedure: independently verify the fixture, clearance,
+operator stop and robot condition before every authorized physical session.
+The command prints the resolved session ID, index, ordered trial IDs and output
+directory before collection starts. Default directories are ``session_0000``,
+``session_0001``, etc. beneath::
+
+    DATASET_ROOT/SOURCE/robot_ROBOT-SLUG-SHA256/session_NNNN/
+
+``SOURCE`` is ``dry-run``, ``isaaclab`` or ``hardware``. The robot namespace uses a
+readable sanitized identity plus its full SHA256, so distinct physical identities
+cannot accidentally share a counter through filename sanitization. The exact
+counter/status ledger is ``DATASET_ROOT/SOURCE/robot_ROBOT-SLUG-SHA256/.sessions.json``;
+``.sessions.lock`` in that directory serializes allocations and status updates.
+Keep the dataset root and ``--robot-id`` unchanged across repeated sessions of the
+same physical robot. Dry-run and IsaacLab datasets each have their own counters;
+neither advances the hardware index. Recordings retain session ID/index, the full
+Williams schedule and a reference to this ledger in their metadata.
+
+The ledger records ``reserved``, ``completed`` or ``aborted`` for each invocation.
+An index is durably reserved before recording or transport begins and is never
+recycled, even if collection fails or is interrupted. Ctrl-C and handled failures
+record ``aborted``; a killed process, power loss or unavailable disk can leave
+``reserved``, which means incomplete, never successful. Retain partial data for
+diagnosis and exclude the entire incomplete session from fitting. Do not delete
+or reset counters to fill gaps. Use a local POSIX filesystem supporting ``flock``,
+atomic rename and fsync; network/object-store mounts are not supported for
+allocation. Concurrent processes get distinct indices/directories, but this is
+not authorization to control the same physical robot concurrently.
+
+Argument, waveform/recording preflight and hardware authorization checks precede
+reservation. Preview/help do not consume indices; a preview's proposed index is
+nonbinding because another process may reserve it afterward. Preview and IsaacLab
+collection commands::
+
+    python -m sysid collect --out /tmp/go2-stage1 --preview
     python -m sysid collect --mode isaaclab --robot-id synthetic \
-      --session sim01 --session-index 0 --out /tmp/go2-four-sim
-
-For the next independent session, increment the index; the explicit protocol
-option is useful when previewing an edited copy::
-
+      --out /tmp/go2-stage1
     python -m sysid collect --protocol sysid/configs/go2_paired.json \
-      --session dry02 --session-index 1 --out /tmp/go2-four-dry02
+      --out /tmp/go2-stage1 --preview
+
+To retain the original explicit layout, supply **both** overrides. In this mode
+``--out`` is the session directory itself, the automatic counter is untouched,
+and completion/abort status is stored in ``--out/session_status.json``::
+
+    python -m sysid collect --session operator-session-07 --session-index 7 \
+      --out /tmp/explicit-session-07
+
+Use fresh IDs, correct counterbalance indices and new directories when operating
+manually; repeated explicit outputs are rejected. Supplying just one override
+is rejected before reservation to avoid silently mixing manual and automatic
+identity schemes. Both ``legged_gym/scripts/sysid/run_go2_sysid.py`` and the
+existing ``scripts/run_sysid_isaaclab.sh`` wrapper forward to this same CLI and
+inherit automatic allocation; neither runs extra sessions.
 
 A single diagnostic trial must be requested explicitly. This is not a complete
 Stage-1 dataset::
@@ -459,8 +522,8 @@ Stage-1 dataset::
 Preview writes ``preview.json`` with resolved specifications, duration, q ranges,
 FF peaks and ideal published torque integrals. It never opens a transport, even
 if ``--mode hardware`` is supplied. Protocol collection writes separate NPZ files
-for each paired trial under ``--out``. Edit a copy of the protocol for different
-bandwidth, amplitude, phases, seeds or joint selections; keep the robot/controller
+for each paired trial under the resolved session directory. Edit a copy of the
+protocol for different bandwidth, amplitude, phases, seeds or joint selections; keep the robot/controller
 contract fixed. Preview every changed protocol and inspect clearance separately.
 
 Future hardware procedure (NOT executed or hardware-validated here)::
@@ -468,15 +531,17 @@ Future hardware procedure (NOT executed or hardware-validated here)::
     python -m sysid collect --mode hardware --enable-hardware \
       --protocol sysid/configs/go2_paired.json \
       --fixture-confirmed --interface eth0 --robot-id GO2-SERIAL-REPLACE \
-      --session cold-session-01 --session-index 0 --condition cold-28V \
-      --estop-file /tmp/go2-sysid-stop --out data/serial/cold01
+      --condition cold-28V \
+      --estop-file /tmp/go2-sysid-stop --out data/go2-stage1
     # In another terminal, touch /tmp/go2-sysid-stop to latch a stop.
 
 Repeat independently across sessions/conditions. Put paths to only one physical
 robot's complete recordings in a split manifest; do not fit dry-run fixtures as
 physical evidence::
 
-    python -m sysid split data/serial/*/*.npz --out results/split.json --seed 17
+    python -m sysid split \
+      data/go2-stage1/hardware/robot_GO2-SERIAL-REPLACE-*/session_*/*.npz \
+      --out results/split.json --seed 17
     python -m sysid fit --manifest results/split.json --out results/fit \
       --population 16 --generations 30 --seed 3
     python -m sysid fit --manifest results/split.json --out results/fit \
@@ -492,9 +557,9 @@ physical evidence::
       --out results/final_test.json
     python -m sysid export --model results/model.json --report results/final_test.json \
       --out results/export.json
-    python -m sysid replay --recording data/serial/cold01/coordinated-deployment_30-position_ff.npz \
+    python -m sysid replay --recording data/go2-stage1/hardware/robot_GO2-SERIAL-REPLACE-*/session_0000/coordinated-deployment_30-position_ff.npz \
       --model results/model.json --out results/replay.npz
-    python -m sysid plot --recording data/serial/cold01/coordinated-deployment_30-position_ff.npz \
+    python -m sysid plot --recording data/go2-stage1/hardware/robot_GO2-SERIAL-REPLACE-*/session_0000/coordinated-deployment_30-position_ff.npz \
       --trajectory results/replay.npz --out results/plots
 
 Pass ``--config my_config.json`` BEFORE the subcommand for another configuration.
@@ -539,9 +604,16 @@ histories. No RL environment or default training config imports this helper.
 Checks and remaining limitations
 --------------------------------
 
-Run ``PYTHONPATH=/tmp/hcr-sysid-deps:. python -m pytest -q tests/test_sysid.py``
-when using the temporary dependency directory, or simply pytest with the sysid
-extra installed. The tests cover permutations/non-12 dimensions, timestamp holds,
+Run the focused suite with the sysid extra installed (or prefix the command with
+``PYTHONPATH=/tmp/hcr-sysid-deps:.`` when using the temporary dependency directory)::
+
+    python -m pytest -q tests/test_sysid.py tests/test_sysid_sessions.py
+
+Session regressions cover both 30-second defaults and protocol overrides,
+persistent/concurrent allocation, aborted and unfinished sessions, no overwrite,
+preview/help, source/robot/dataset separation, explicit overrides, diagnostic
+behavior, wrapper collection and schedule/metadata consistency. The existing tests
+cover permutations/non-12 dimensions, timestamp holds,
 delay prehistory, measured nonzero dq, bias signs, native parameter mappings,
 controller saturation, checkpoint/RNG resume, split leakage, grouped uncertainty,
 correlated sampling and hardware guards. Regressions include compatible trial

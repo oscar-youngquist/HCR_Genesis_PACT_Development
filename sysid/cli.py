@@ -17,9 +17,15 @@ def parser():
     collect.add_argument(
         "--mode", choices=["dry-run", "isaaclab", "hardware"], default="dry-run"
     )
-    collect.add_argument("--out", required=True)
+    collect.add_argument(
+        "--out",
+        required=True,
+        help="Dataset root for automatic sessions; directory for explicit sessions; file for diagnostics",
+    )
     collect.add_argument("--robot-id", default="synthetic")
-    collect.add_argument("--session", required=True)
+    collect.add_argument(
+        "--session", help="Explicit session ID (for sessions, also supply --session-index)"
+    )
     collect.add_argument(
         "--trial",
         help="Explicit single-trial diagnostic; default is a complete session",
@@ -30,11 +36,11 @@ def parser():
     collect.add_argument(
         "--session-index",
         type=int,
-        help="Consecutive session number for counterbalanced ordering (start at 0)",
+        help="Explicit counterbalance index (also supply --session); default: allocate next",
     )
     collect.add_argument("--allow-incomplete", action="store_true")
     collect.add_argument(
-        "--protocol", help="Paired protocol JSON; --out is a session directory"
+        "--protocol", help="Paired protocol JSON; automatic --out is a dataset root"
     )
     collect.add_argument(
         "--preview",
@@ -191,91 +197,159 @@ def smoke(backend, c, out):
     )
 
 
-def main(argv=None):
-    args = parser().parse_args(argv)
-    c = load_config(args.config)
-    if args.action == "collect":
-        from .protocol import expand_protocol
-        from .config import digest
+def collect(args, c):
+    """Preflight the full session before reserving an index or opening transport.
 
-        if args.protocol or not args.trial:
-            if args.session_index is None:
-                raise ValueError(
-                    "Session collection requires --session-index (0, 1, ... for counterbalancing)"
-                )
-            if args.trial or args.joints or args.feedforward or args.gain_profile:
-                raise ValueError(
-                    "Protocol owns trial ids, selected joints and feedforward"
-                )
-            protocol_path = (
-                Path(args.protocol) if args.protocol else ROOT / c["default_protocol"]
-            )
-            protocol = json.loads(protocol_path.read_text())
-            trials = expand_protocol(
-                c, protocol, args.session_index, args.allow_incomplete
-            )
-            jobs = [
-                (tc, spec, Path(args.out) / f"{spec['trial_id']}.npz")
-                for tc, spec in trials
-            ]
-        else:
-            if not args.trial:
-                raise ValueError("Specify --trial or --protocol")
-            protocol = None
-            from .protocol import trial_config
+    One call collects one configured session. Automatic allocation changes only
+    identity, output location and Williams ordering, never trajectory settings.
+    The diagnostic --trial path intentionally keeps its previous file semantics.
+    """
+    from .protocol import expand_protocol, trial_config
+    from .config import digest
+    from .sessions import SessionStore, Reservation
+    from .adapters import validate_adapter
 
-            spec = {"gain_profile": args.gain_profile or c["default_gain_profile"]}
-            jobs = [(trial_config(c, spec), spec, Path(args.out))]
-        recordings = []
-        for tc, spec, path in jobs:
-            meta = metadata(
-                tc,
-                args.robot_id,
-                args.session,
-                spec.get("trial_id", args.trial) if spec else args.trial,
-                args.mode,
-                spec.get("condition", args.condition) if spec else args.condition,
-            )
-            if protocol:
-                meta.update(protocol=protocol, protocol_hash=digest(protocol))
-            r = dry_run(tc, meta, args.joints, args.kind, args.feedforward, trial=spec)
-            recordings.append((tc, meta, spec, path, r))
-        if args.preview:
-            preview = []
-            for tc, meta, spec, path, r in recordings:
-                a = r.arrays
-                preview.append(
-                    dict(
-                        trial=r.meta["trial_spec"],
-                        duration_s=float(a["command_t"][-1]),
-                        q_min=a["q_des"].min(axis=0).tolist(),
-                        q_max=a["q_des"].max(axis=0).tolist(),
-                        ff_peak=np.abs(a["tau_ff"]).max(axis=0).tolist(),
-                        published_ff_integral=np.sum(
-                            a["tau_ff"][:-1] * np.diff(a["command_t"])[:, None], axis=0
-                        ).tolist(),
-                        source="kinematic preview; no physical validation",
-                    )
-                )
-            write_json(
-                Path(args.out) / "preview.json" if protocol else args.out, preview
-            )
-            print("Preview written; no transport opened")
-            return
-        # Preflight every output before any hardware transport can be opened.
-        if any(
-            path.exists() or path.with_suffix(".journal.jsonl").exists()
-            for _, _, _, path, _ in recordings
+    is_session = bool(args.protocol or not args.trial)
+    automatic = is_session and args.session is None and args.session_index is None
+    if args.session_index is not None and args.session_index < 0:
+        raise ValueError("--session-index must be nonnegative")
+    if (
+        is_session
+        and not automatic
+        and (args.session is None or args.session_index is None)
+    ):
+        raise ValueError(
+            "Supply both --session and --session-index, or omit both for automatic allocation"
+        )
+    if not is_session and not args.session:
+        raise ValueError("Single-trial diagnostics require --session")
+    index, name, out = args.session_index, args.session, Path(args.out)
+    store = SessionStore(out, args.robot_id, args.mode) if automatic else None
+    if store:
+        # Merely inspecting the next index consumes nothing. Another process can
+        # reserve it during preflight; the authoritative order is set after reserve.
+        index, name, out = store.preview()
+    if is_session:
+        if args.trial or args.joints or args.feedforward or args.gain_profile:
+            raise ValueError("Protocol owns trial ids, selected joints and feedforward")
+        protocol_path = (
+            Path(args.protocol) if args.protocol else ROOT / c["default_protocol"]
+        )
+        protocol = json.loads(protocol_path.read_text())
+        trials = expand_protocol(c, protocol, index, args.allow_incomplete)
+        jobs = [(tc, spec, out / f"{spec['trial_id']}.npz") for tc, spec in trials]
+        if len({path for _, _, path in jobs}) != len(jobs) or any(
+            path.parent != out for _, _, path in jobs
         ):
-            raise ValueError("Collection output already exists")
-        if args.mode == "hardware":
-            hardware_authorization(
-                args.enable_hardware,
-                args.robot_id,
-                args.fixture_confirmed,
-                args.interface,
-                args.estop_file,
+            raise ValueError(
+                "Trial IDs must produce distinct filenames within the session"
             )
+    else:
+        protocol = None
+        spec = {"gain_profile": args.gain_profile or c["default_gain_profile"]}
+        jobs = [(trial_config(c, spec), spec, out)]
+
+    recordings = []
+    for tc, spec, path in jobs:
+        meta = metadata(
+            tc,
+            args.robot_id,
+            name,
+            spec.get("trial_id", args.trial),
+            args.mode,
+            spec.get("condition", args.condition),
+        )
+        if is_session:
+            meta.update(
+                protocol=protocol, protocol_hash=digest(protocol), session_index=index
+            )
+        # All waveform, processed-command, limits and recording-contract validation
+        # happens here, before allocation. No transport or simulator is opened.
+        r = dry_run(tc, meta, args.joints, args.kind, args.feedforward, trial=spec)
+        recordings.append((tc, meta, spec, path, r))
+    if args.mode == "hardware":
+        validate_adapter(c)
+    if args.preview:
+        # A diagnostic uses a file path rather than a session directory. Never
+        # replace a prior recording with its preview, even before reservation.
+        if not is_session and out.exists():
+            raise ValueError("Preview output already exists")
+        preview = []
+        for tc, meta, spec, path, r in recordings:
+            a = r.arrays
+            preview.append(
+                dict(
+                    session_id=name,
+                    session_index=index,
+                    output_directory=str(out),
+                    trial=r.meta["trial_spec"],
+                    duration_s=float(a["command_t"][-1]),
+                    q_min=a["q_des"].min(axis=0).tolist(),
+                    q_max=a["q_des"].max(axis=0).tolist(),
+                    ff_peak=np.abs(a["tau_ff"]).max(axis=0).tolist(),
+                    published_ff_integral=np.sum(
+                        a["tau_ff"][:-1] * np.diff(a["command_t"])[:, None], axis=0
+                    ).tolist(),
+                    source="kinematic preview; no physical validation",
+                )
+            )
+        write_json(Path(args.out) / "preview.json" if is_session else args.out, preview)
+        print(
+            f"Preview session {name}, index {index}, prospective output {out} (not reserved)"
+        )
+        print("Trial order: " + " -> ".join(r.meta["trial_id"] for *_, r in recordings))
+        print("Preview written; no transport opened and no index consumed", flush=True)
+        return
+    # Check authorization, paths and every trial before any persistent reservation.
+    if not automatic and any(
+        path.exists() or path.with_suffix(".journal.jsonl").exists()
+        for _, _, _, path, _ in recordings
+    ):
+        raise ValueError("Collection output already exists")
+    if is_session and not automatic and (out / "session_status.json").exists():
+        raise ValueError("Session status already exists; use a new output directory")
+    if args.mode == "hardware":
+        hardware_authorization(
+            args.enable_hardware,
+            args.robot_id,
+            args.fixture_confirmed,
+            args.interface,
+            args.estop_file,
+        )
+
+    reservation = None
+    simulator_started = False
+    try:
+        if is_session:
+            reservation = (
+                store.reserve()
+                if automatic
+                else Reservation.explicit(out, name, index, args.robot_id, args.mode)
+            )
+            index, name, out = reservation.index, reservation.name, reservation.out
+            # Reorder preflighted recordings using the *reserved* index. This also
+            # handles two invocations that previewed the same index concurrently.
+            by_id = {
+                r.meta["trial_id"]: (tc, meta, r) for tc, meta, _, _, r in recordings
+            }
+            recordings = []
+            for _, spec in expand_protocol(c, protocol, index, args.allow_incomplete):
+                tc, meta, r = by_id[spec["trial_id"]]
+                identity = dict(
+                    session_id=name,
+                    session_index=index,
+                    session_status_path=str(reservation.status_path.resolve()),
+                )
+                meta.update(identity)
+                r.meta.update(identity)
+                r.meta["trial_spec"]["schedule"] = spec["schedule"]
+                recordings.append((tc, meta, spec, out / f"{spec['trial_id']}.npz", r))
+        print(f"Session: {name}; index: {index}; output: {out}", flush=True)
+        print(
+            "Trial order: " + " -> ".join(r.meta["trial_id"] for *_, r in recordings),
+            flush=True,
+        )
+        if args.mode == "hardware":
             tc, meta, spec, path, _ = recordings[0]
             collect_hardware(
                 tc,
@@ -293,12 +367,62 @@ def main(argv=None):
                     (tc, meta, spec, path) for tc, meta, spec, path, _ in recordings
                 ],
             )
-            return
-        if args.mode == "dry-run":
+        elif args.mode == "dry-run":
             for tc, meta, spec, path, r in recordings:
                 r.save(path)
-            print("Saved dry-run kinematic recordings; not physical validation")
-            return
+            print(
+                "Saved dry-run kinematic recordings; not physical validation",
+                flush=True,
+            )
+        else:
+            from .adapters.isaaclab import IsaacLabBackend
+
+            simulator_started = True
+            backend = IsaacLabBackend(c, capacity=4, device=args.device)
+            for tc, meta, spec, path, r in recordings:
+                tr = replay(backend, c, r, [ParameterSpace(c).nominal])
+                r.arrays.update(q=tr["q"][0], dq=tr["dq"][0])
+                r.meta["source"] = "isaaclab-synthetic"
+                r.validate(c).save(path)
+        if reservation:
+            reservation.finish("completed")
+    except BaseException as error:
+        # Includes Ctrl-C. Partial recordings/journals remain for diagnosis; the
+        # whole session is incomplete and its index is never returned to the pool.
+        if reservation:
+            try:
+                reservation.finish("aborted", f"{type(error).__name__}: {error}")
+            except Exception as status_error:
+                # A failed disk may prevent status updates, but the earlier durable
+                # 'reserved' entry still burns the index and means incomplete.
+                print(f"Could not record abort status: {status_error}", flush=True)
+        if simulator_started:
+            simulator_failure()
+        raise
+    else:
+        if simulator_started:
+            # Kit may terminate the process during close. Persist completion first.
+            backend.close()
+
+
+def simulator_failure():
+    """Preserve failure status before native Kit teardown can mask an exception."""
+    import os
+    import sys
+    import traceback
+
+    traceback.print_exc()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(1)
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
+    c = load_config(args.config)
+    if args.action == "collect":
+        collect(args, c)
+        return
     if args.action == "split":
         split_recordings(
             args.recordings, c, args.out, args.seed, args.group, args.allow_incomplete
@@ -339,13 +463,7 @@ def main(argv=None):
         backend = IsaacLabBackend(
             c, capacity=max(4, getattr(args, "population", 4)), device=args.device
         )
-        if args.action == "collect":
-            for tc, meta, spec, path, r in recordings:
-                tr = replay(backend, c, r, [ParameterSpace(c).nominal])
-                r.arrays.update(q=tr["q"][0], dq=tr["dq"][0])
-                r.meta["source"] = "isaaclab-synthetic"
-                r.validate(c).save(path)
-        elif args.action == "replay":
+        if args.action == "replay":
             from .analysis import read_bundle
 
             p = (
@@ -423,14 +541,7 @@ def main(argv=None):
         # crashes in some supported binary builds. At this simulator-only CLI
         # boundary, retain the traceback and nonzero status explicitly; the OS
         # releases native/GPU resources. Last complete checkpoints remain valid.
-        import os
-        import sys
-        import traceback
-
-        traceback.print_exc()
-        sys.stdout.flush()
-        sys.stderr.flush()
-        os._exit(1)
+        simulator_failure()
     else:
         backend.close()
 

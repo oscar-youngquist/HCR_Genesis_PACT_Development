@@ -1,3 +1,46 @@
+Automatic session allocation checks (2026-12-08)
+===============================================
+
+These checks cover the focused duration/allocation change on ``go2_sys_id``.
+They are synthetic software checks, not physical validation. Commands::
+
+    PYTHONPATH=/tmp/hcr-sysid-deps:. python -m pytest -q \
+      tests/test_sysid.py tests/test_sysid_sessions.py
+    python -m compileall -q sysid tests/test_sysid_sessions.py
+    bash -n scripts/run_sysid_isaaclab.sh
+    git diff --check
+
+Result: **99 passed in 13.24 seconds** (79 existing checks plus 20 new session
+checks). New coverage includes both 30-second defaults and protocol duration
+overrides; persistent incrementing; twelve allocations/status updates from four
+concurrent processes; interrupted/aborted runs and partial data preservation;
+failed status writes; missing/colliding counter data; preview/help without
+reservation; source, robot and dataset isolation; argument, waveform and hardware
+authorization failures before reservation; explicit session overrides; diagnostic
+behavior; legacy-wrapper collection; and recording metadata/Williams order using
+the reserved index, including a preflight/allocation race. Compile, shell syntax
+and whitespace checks passed. No test opens a hardware transport.
+
+Dry-run smoke commands (the first command was invoked twice)::
+
+    python -m sysid collect --out /tmp/go2-session-smoke-20261208-lyp4y6qc
+    python legged_gym/scripts/sysid/run_go2_sysid.py collect \
+      --out /tmp/go2-session-smoke-20261208-lyp4y6qc --preview
+
+Result: two completed sessions, indices 0 and 1, four recordings per session,
+correct Williams orders and validated per-trial metadata. Each recording contains
+30 seconds of active excitation and a 39.044-second synthetic command timestamp
+span, including startup/return, settling and delay history. The wrapper preview
+proposed index 2 and left the ledger byte-identical. The local smoke artifact is
+``/tmp/go2-session-smoke-20261208-lyp4y6qc/smoke_result.json``; recordings and the
+persistent counter are under its sibling ``dry-run/robot_synthetic-*/`` directory.
+These are kinematic fixtures and cannot establish hardware or dynamics validity.
+
+IsaacLab was **not rerun for this focused change**. No hardware motion, policy/QP
+execution, Stage 2, RL training or training-default changes occurred. The native
+IsaacLab result below is historical evidence for the preceding implementation,
+not a claim that the new allocation path has been exercised in IsaacLab.
+
 Phase-1 implementation checks (2026-12-07)
 ========================================
 
@@ -148,5 +191,5 @@ New implementation/configuration: ``sysid/protocol.py`` and
 Documentation/evidence: ``docs/go2_sysid_phase1.rst``, this file and new
 ``docs/sysid/four_condition_synthetic_check.json``. PACE sources, LICENSE, NOTICE and pinned
 revision remain byte-identical (all manifest hashes verified). The IsaacLab backend and training defaults are unchanged. The same physical
-parameters are shared across all controller/excitation conditions. Full current implementation hashes
-match the native check's recorded provenance.
+parameters are shared across all controller/excitation conditions. Implementation hashes in that native check identify the version tested on
+2026-12-07; subsequent duration/allocation changes are covered separately above.
