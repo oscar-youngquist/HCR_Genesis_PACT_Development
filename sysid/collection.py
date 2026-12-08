@@ -5,11 +5,13 @@ The independent watchdog and publisher check safety without waiting on disk writ
 """
 from pathlib import Path
 import json
+import math
+import gc
 import threading
 import queue
 import time
 import numpy as np
-from .config import digest, compatibility, gains, gain_profile
+from .config import digest, compatibility, gains, gain_profile, check_position
 from .protocol import trial_config
 from copy import deepcopy
 from .data import Recording, COMMAND_FIELDS
@@ -120,6 +122,17 @@ class SafetyGuard:
         self.c = c
         self.stopped = threading.Event()
         self.orientation = None
+        # The validated robot contract is immutable during a session. Resolve
+        # registry gains and broadcast arrays once, not twice per 500 Hz check.
+        self.profile_gains = {name: gains(c, name) for name in c["gain_profiles"]}
+        self.gain_tolerance = {
+            name: {k: 1e-8 + 1e-5 * np.abs(v) for k, v in values.items()}
+            for name, values in self.profile_gains.items()
+        }
+        self.limits = {
+            k: np.asarray(c[k]) for k in
+            ("q_min", "q_max", "velocity_limit", "ff_limit", "effort_limit")
+        }
 
     def check(self, now, state, updated, command, estop=False, profile=None):
         if estop:
@@ -127,46 +140,60 @@ class SafetyGuard:
         if self.stopped.is_set():
             raise RuntimeError("Emergency stop latched")
         if now - state["t"] > self.c["timing"]["state_timeout"] or state["t"] > now:
-            raise RuntimeError("Stale/invalid state timestamp")
+            raise RuntimeError(
+                f"Stale/invalid state timestamp: age={now - state['t']:.6f}s, "
+                f"limit={self.c['timing']['state_timeout']:.6f}s"
+            )
         if now - updated > self.c["timing"]["command_timeout"] or updated > now:
-            raise RuntimeError("Stale/invalid command timestamp")
+            raise RuntimeError(
+                f"Stale/invalid command timestamp: age={now - updated:.6f}s, "
+                f"limit={self.c['timing']['command_timeout']:.6f}s"
+            )
         if "base_quaternion_wxyz" in state:
             quat = np.asarray(state["base_quaternion_wxyz"], dtype=float)
             if (
                 quat.shape != (4,)
                 or not np.isfinite(quat).all()
-                or not np.isclose(np.linalg.norm(quat), 1.0, atol=1e-3)
+                or abs(np.linalg.norm(quat) - 1.0) > 1e-3 + 1e-5
             ):
                 raise RuntimeError("Invalid base orientation")
             if self.orientation is None:
                 self.orientation = quat.copy()
-            angle = 2 * np.arccos(
-                np.clip(abs(np.dot(quat, self.orientation)), 0.0, 1.0)
-            )
+            angle = 2 * math.acos(min(1.0, abs(float(np.dot(quat, self.orientation)))))
             if angle > self.c.get("fixture_rotation_limit_rad", 0.05):
                 raise RuntimeError("Torso fixture moved")
         q, dq = np.array(state["q"]), np.array(state["dq"])
         if not np.isfinite(q).all() or not np.isfinite(dq).all():
             raise RuntimeError("Nonfinite measured state")
-        if (
-            np.any(q < self.c["q_min"])
-            or np.any(q > self.c["q_max"])
-            or np.any(np.abs(dq) > self.c["velocity_limit"])
-        ):
-            raise RuntimeError("Measured motion limit")
+        if q.shape != self.limits["q_min"].shape or dq.shape != q.shape:
+            raise RuntimeError("Invalid measured joint dimensions")
+        if np.any(q < self.limits["q_min"]) or np.any(q > self.limits["q_max"]):
+            try:
+                check_position(self.c, q, "Measured motion limit (hardware position)")
+            except ValueError as exc:
+                raise RuntimeError(str(exc)) from exc
+        if np.any(np.abs(dq) > self.limits["velocity_limit"]):
+            bad = np.flatnonzero(np.abs(dq) > self.limits["velocity_limit"])
+            detail = "; ".join(
+                f"{self.c['joint_names'][i]} dq={dq[i]:.6f} rad/s, "
+                f"limit={self.limits['velocity_limit'][i]:.6f} rad/s" for i in bad
+            )
+            raise RuntimeError(f"Measured motion limit (velocity): {detail}")
         for k in COMMAND_FIELDS:
             if np.shape(command[k]) != q.shape or not np.isfinite(command[k]).all():
                 raise RuntimeError("Invalid command packet")
-        if np.any(command["q_des"] < self.c["q_min"]) or np.any(
-            command["q_des"] > self.c["q_max"]
+        if np.any(command["q_des"] < self.limits["q_min"]) or np.any(
+            command["q_des"] > self.limits["q_max"]
         ):
             raise RuntimeError("Command position limit")
-        if np.any(np.abs(command["tau_ff"]) > self.c["ff_limit"]):
+        if np.any(np.abs(command["tau_ff"]) > self.limits["ff_limit"]):
             raise RuntimeError("Feedforward limit")
+        name = profile or gain_profile(self.c)
+        expected, tolerance = self.profile_gains[name], self.gain_tolerance[name]
         if (
-            not np.allclose(command["kp"], gains(self.c, profile)["kp"])
-            or not np.allclose(command["kd"], gains(self.c, profile)["kd"])
-            or not np.allclose(command["dq_des"], 0)
+            np.any(np.abs(command["kp"] - expected["kp"]) > tolerance["kp"])
+            or np.any(np.abs(command["kd"] - expected["kd"]) > tolerance["kd"])
+            or np.any(np.abs(command["dq_des"]) > 1e-8)
         ):
             raise RuntimeError("Deployment gain/desired-velocity mismatch")
         torque = (
@@ -174,7 +201,7 @@ class SafetyGuard:
             + command["kd"] * (command["dq_des"] - dq)
             + command["tau_ff"]
         )
-        if np.any(np.abs(torque) > self.c["effort_limit"]):
+        if np.any(np.abs(torque) > self.limits["effort_limit"]):
             raise RuntimeError("Predicted PD+FF effort limit")
 
 
@@ -211,6 +238,12 @@ class AsyncJournal:
         self.finished = threading.Event()
         self.closing = threading.Event()
         self.pending_since = None
+        self.writer_stage = "open"
+        self.stage_started = time.monotonic()
+        self.packets_written = 0
+        self.batches_written = 0
+        self.max_batch_packets = 0
+        self.max_flush_age_s = 0.0
         self.states, self.commands = [], []
         self.opener = opener or (lambda: Path(path).open("x"))
         self.thread = threading.Thread(
@@ -239,15 +272,26 @@ class AsyncJournal:
         # queue.mutex protects only its deque, never any filesystem operation.
         with self.queue.mutex:
             oldest = self.queue.queue[0][0] if self.queue.queue else None
+            queued = len(self.queue.queue)
         stamps = [t for t in (oldest, self.pending_since) if t is not None]
         if stamps and now - min(stamps) > self.timeout:
-            self.fail("Logging blocked beyond write timeout; trial invalid")
+            self.fail(
+                f"Logging blocked beyond write timeout: age={now - min(stamps):.6f}s, "
+                f"limit={self.timeout:.6f}s, queued={queued}, "
+                f"stage={self.writer_stage}, stage_age={now - self.stage_started:.6f}s, "
+                f"written={self.packets_written}; trial invalid"
+            )
         return not self.failed.is_set()
 
     def _write(self):
+        def stage(name):
+            self.stage_started = time.monotonic()
+            self.writer_stage = name
+
         try:
             with self.opener() as stream:
                 while not self.failed.is_set():
+                    stage("idle")
                     try:
                         stamp, kind, packet = self.queue.get(timeout=0.01)
                     except queue.Empty:
@@ -255,18 +299,52 @@ class AsyncJournal:
                             break
                         continue
                     self.pending_since = stamp
-                    stream.write(
+                    # Amortize write/flush syscalls and GIL handoffs. Keep the
+                    # oldest packet visible to the watchdog throughout batching,
+                    # serialization and disk I/O; never reset its age on dequeue.
+                    stage("batch")
+                    batch = [(stamp, kind, packet)]
+                    deadline = time.monotonic() + min(0.01, self.timeout / 4)
+                    while len(batch) < 64 and not self.failed.is_set():
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        try:
+                            item = (
+                                self.queue.get_nowait() if self.closing.is_set()
+                                else self.queue.get(timeout=remaining)
+                            )
+                        except queue.Empty:
+                            break
+                        batch.append(item)
+                    if self.failed.is_set():
+                        break
+                    stage("serialize")
+                    text = "".join(
                         json.dumps(dict(type=kind, **packet), allow_nan=False) + "\n"
+                        for _, kind, packet in batch
                     )
+                    stage("write")
+                    stream.write(text)
+                    stage("flush")
                     stream.flush()
-                    if kind == "state":
-                        self.states.append(packet)
-                    elif kind == "command":
-                        self.commands.append(packet)
+                    self.max_flush_age_s = max(
+                        self.max_flush_age_s, time.monotonic() - stamp
+                    )
+                    self.batches_written += 1
+                    self.packets_written += len(batch)
+                    self.max_batch_packets = max(self.max_batch_packets, len(batch))
+                    for _, kind, packet in batch:
+                        if kind == "state":
+                            self.states.append(packet)
+                        elif kind == "command":
+                            self.commands.append(packet)
                     self.pending_since = None
+                stage("close")
         except BaseException as exc:
             self.fail(f"Logging failure: {exc}; trial invalid")
         finally:
+            stage("finished")
             self.finished.set()
 
     def close(self, timeout=2.0):
@@ -397,6 +475,13 @@ def collect_hardware(
             latest = packet
         journal.submit("state", packet)
 
+    # Cyclic GC scans the growing recording buffers while holding the GIL.
+    # Collect before opening DDS, then defer those scans until commands stop.
+    # Reference counting still reclaims acyclic temporaries during collection.
+    gc_was_enabled = gc.isenabled()
+    if gc_was_enabled:
+        gc.collect()
+        gc.disable()
     try:
         transport = create_transport(
             c,
@@ -417,15 +502,7 @@ def collect_hardware(
         # starting target here. The analytic quintic peak speed guards new ramps
         # without blocking the active producer on waveform construction.
         for tc, tm, trajectory, destination in prepared:
-            if np.any(
-                1.875
-                * np.abs(np.asarray(tc["home"]) - initial)
-                / tc["excitation"]["ramp_s"]
-                > tc["velocity_limit"]
-            ):
-                raise ValueError("Measured startup/return exceeds velocity limit")
-            trajectory.initial = initial.copy()
-            trajectory.spec["initial_q"] = initial.tolist()
+            trajectory.bind_initial(initial)
         processor = CommandProcessor(c, initial)
         current = processor.update(initial, np.zeros_like(initial))
         updated = published = time.monotonic()
@@ -452,7 +529,10 @@ def collect_hardware(
                         profile=profile,
                     )
                     if now - last_pub > c["timing"]["command_timeout"]:
-                        raise RuntimeError("Stalled transport publication")
+                        raise RuntimeError(
+                            f"Stalled transport publication: age={now - last_pub:.6f}s, "
+                            f"limit={c['timing']['command_timeout']:.6f}s"
+                        )
             except BaseException as exc:
                 worker_failed(exc)
 
@@ -534,8 +614,19 @@ def collect_hardware(
             # Extra final settling keeps stabilizing PD active before the next
             # profile; no zero-torque gap, SDK reopen or watchdog reset occurs.
             end = start + trajectory.duration
+            stance_checked = False
+            excitation_start = start + tc["excitation"]["ramp_s"] + trajectory.settle
             while time.monotonic() < end and not guard.stopped.is_set():
                 now = time.monotonic()
+                if not stance_checked and now >= excitation_start:
+                    with lock:
+                        state = latest
+                    trajectory.check_startup(state["q"])
+                    stance_checked = True
+                    journal.submit(
+                        "startup_complete",
+                        dict(t=now, trial_index=index, measured_q=state["q"], target_q=tc["home"]),
+                    )
                 cmd = processor.update(*trajectory.at(max(0, now - start)))
                 with lock:
                     current, updated = cmd, now
@@ -548,16 +639,20 @@ def collect_hardware(
     except BaseException as exc:
         fail(exc)
     finally:
-        if len(completed) == len(prepared) and not failure and not guard.stopped.is_set():
-            normal_shutdown.set()
-        guard.stopped.set()
-        request_stop()
-        for thread in (publisher, watchdog, stop_thread):
-            if thread is not None:
-                thread.join(timeout=0.5)
-                if thread.is_alive():
-                    failure.append(f"{thread.name} did not stop; trial invalid")
-        journal.close(logging.get("drain_timeout_s", 2.0))
+        try:
+            if len(completed) == len(prepared) and not failure and not guard.stopped.is_set():
+                normal_shutdown.set()
+            guard.stopped.set()
+            request_stop()
+            for thread in (publisher, watchdog, stop_thread):
+                if thread is not None:
+                    thread.join(timeout=0.5)
+                    if thread.is_alive():
+                        failure.append(f"{thread.name} did not stop; trial invalid")
+            journal.close(logging.get("drain_timeout_s", 2.0))
+        finally:
+            if gc_was_enabled:
+                gc.enable()
     if failure or journal.failed.is_set():
         raise RuntimeError(
             f"Collection aborted: {failure}; partial journal is NOT fit-ready"
@@ -574,7 +669,12 @@ def collect_hardware(
         recordings.append(
             record_packets(
                 tc,
-                tm,
+                dict(tm, logging_diagnostics=dict(
+                    packets_written=journal.packets_written,
+                    batches_written=journal.batches_written,
+                    max_batch_packets=journal.max_batch_packets,
+                    max_flush_age_s=journal.max_flush_age_s,
+                )),
                 journal.states,
                 commands,
                 out.with_suffix(".journal.jsonl"),

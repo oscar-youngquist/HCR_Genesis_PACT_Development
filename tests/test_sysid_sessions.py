@@ -18,14 +18,15 @@ from sysid.sessions import SessionStore
 from sysid.trajectory import Excitation
 
 
-@pytest.fixture
-def collection_args(tmp_path):
+@pytest.fixture(params=["williams", "random"])
+def collection_args(tmp_path, request):
     """Use the same four-condition CLI with short, small-motion test waveforms."""
     c = load_config()
     c["excitation"].update(duration=0.12, ramp_s=0.12, settle_s=0.02)
     c["excitation_amplitude"] = [0.005] * len(c["joint_names"])
     protocol = dict(
         version=2,
+        order=request.param,
         gain_profiles=list(c["gain_profiles"]),
         pairs=[
             dict(
@@ -37,6 +38,8 @@ def collection_args(tmp_path):
             )
         ],
     )
+    if request.param == "random":
+        protocol["order_seed"] = 2302
     protocol_path = tmp_path / "protocol.json"
     write_json(protocol_path, protocol)
     c["default_protocol"] = str(protocol_path)
@@ -59,6 +62,42 @@ def collection_args(tmp_path):
 
 def ledger(store):
     return json.loads(store.path.read_text())
+
+
+def test_random_order_reproducible_complete_and_waveforms_unchanged(collection_args):
+    _, c, protocol = collection_args
+    balanced = dict(protocol, order="williams")
+    balanced.pop("order_seed", None)
+    baseline = {spec["trial_id"]: spec for _, spec in expand_protocol(c, balanced)}
+    shuffled = dict(protocol, order="random", order_seed=2302)
+    orders = []
+    for index in range(8):
+        trials = expand_protocol(c, shuffled, index)
+        order = [s["trial_id"] for _, s in trials]
+        orders.append(tuple(order))
+        assert set(order) == set(baseline) and len(order) == 4
+        assert order == [s["trial_id"] for _, s in expand_protocol(c, shuffled, index)]
+        for ordinal, (_, spec) in enumerate(trials):
+            schedule = spec["schedule"]
+            assert schedule["method"] == "random"
+            assert schedule["ordinal"] == ordinal
+            assert schedule["seed_entropy"] == [2302, index]
+            assert schedule["condition_order"] == [
+                f"{s['gain_profile']}/{s['excitation_mode']}" for _, s in trials
+            ]
+            # Ordering must not change gains, position waves or FF realizations.
+            assert {k: v for k, v in spec.items() if k != "schedule"} == {
+                k: v for k, v in baseline[spec["trial_id"]].items() if k != "schedule"
+            }
+    assert len(set(orders)) > 1
+
+
+@pytest.mark.parametrize("seed", [None, -1, True, 1.5])
+def test_random_order_requires_explicit_valid_seed(collection_args, seed):
+    _, c, protocol = collection_args
+    protocol = dict(protocol, order="random", order_seed=seed)
+    with pytest.raises(ValueError, match="order_seed"):
+        expand_protocol(c, protocol)
 
 
 def test_default_durations_and_protocol_override():

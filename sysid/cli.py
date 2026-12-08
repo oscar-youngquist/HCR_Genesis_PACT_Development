@@ -36,7 +36,7 @@ def parser():
     collect.add_argument(
         "--session-index",
         type=int,
-        help="Explicit counterbalance index (also supply --session); default: allocate next",
+        help="Explicit schedule index (also supply --session); default: allocate next",
     )
     collect.add_argument("--allow-incomplete", action="store_true")
     collect.add_argument(
@@ -201,7 +201,7 @@ def collect(args, c):
     """Preflight the full session before reserving an index or opening transport.
 
     One call collects one configured session. Automatic allocation changes only
-    identity, output location and Williams ordering, never trajectory settings.
+    identity, output location and condition ordering, never trajectory settings.
     The diagnostic --trial path intentionally keeps its previous file semantics.
     """
     from .protocol import expand_protocol, trial_config

@@ -25,5 +25,6 @@
     "reference_20",
     "deployment_30"
   ],
-  "order": "williams"
+  "order": "random",
+  "order_seed": 2302
 }
