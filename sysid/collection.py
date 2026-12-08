@@ -345,6 +345,7 @@ def collect_hardware(
     publisher = watchdog = None
     stop_thread = None
     stop_lock = threading.Lock()
+    normal_shutdown = threading.Event()
     updated = published = time.monotonic()
     update_seq = 0
 
@@ -372,6 +373,14 @@ def collect_hardware(
         failure.append(str(reason))
         guard.stopped.set()
         request_stop()
+
+    def worker_failed(exc):
+        # A worker may already be inside guard.check when successful teardown
+        # latches the stop event. That expected cancellation is not a fault.
+        # Real faults (including transport errors) must still invalidate data.
+        if normal_shutdown.is_set() and str(exc) == "Emergency stop latched":
+            return
+        fail(exc)
 
     logging = c.get("logging", {})
     journal = AsyncJournal(
@@ -445,7 +454,7 @@ def collect_hardware(
                     if now - last_pub > c["timing"]["command_timeout"]:
                         raise RuntimeError("Stalled transport publication")
             except BaseException as exc:
-                fail(exc)
+                worker_failed(exc)
 
         def publish():
             nonlocal published
@@ -493,7 +502,7 @@ def collect_hardware(
                         deadline = now + c["timing"]["publish_dt"]
                     guard.stopped.wait(max(0, deadline - now))
             except BaseException as exc:
-                fail(exc)
+                worker_failed(exc)
 
         watchdog = threading.Thread(target=watch, daemon=True, name="sysid-watchdog")
         publisher = threading.Thread(
@@ -539,6 +548,8 @@ def collect_hardware(
     except BaseException as exc:
         fail(exc)
     finally:
+        if len(completed) == len(prepared) and not failure and not guard.stopped.is_set():
+            normal_shutdown.set()
         guard.stopped.set()
         request_stop()
         for thread in (publisher, watchdog, stop_thread):
