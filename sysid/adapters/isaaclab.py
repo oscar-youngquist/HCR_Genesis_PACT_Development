@@ -162,7 +162,17 @@ class IsaacLabBackend:
                     config.set_merge_fixed_ignore_inertia(False)
                 return config
 
-        converted = NominalUrdfConverter(urdf_cfg)
+        from .usd_cleanup import repair_visual_references, quiet_usd_import
+
+        with quiet_usd_import():
+            converted = NominalUrdfConverter(urdf_cfg)
+            repaired_visuals = repair_visual_references(Path(converted.usd_path).parent)
+        if repaired_visuals:
+            print(
+                f"Removed {len(repaired_visuals)} dangling importer visual references before cloning; "
+                "physics and valid visuals unchanged",
+                flush=True,
+            )
         spawn = sim.UsdFileCfg(
             usd_path=converted.usd_path,
             articulation_props=sim.ArticulationRootPropertiesCfg(
@@ -215,6 +225,7 @@ class IsaacLabBackend:
             self.sim._app_control_on_stop_handle = None
         self.ids = permutation(self.robot.joint_names, c["joint_names"])
         self.audit = audit_articulation(self.robot, self.major)
+        self.audit["repaired_visual_references"] = repaired_visuals
         import xml.etree.ElementTree as ET
 
         nominal_mass = sum(
@@ -298,7 +309,31 @@ class IsaacLabBackend:
             for x in (self.robot.data.joint_pos, self.robot.data.joint_vel)
         )
 
+    def state_tensor(self):
+        """Device snapshots for population scoring; no per-step CPU transfer."""
+        return tuple(
+            x[: self.active, self.ids].detach().clone()
+            for x in (self.robot.data.joint_pos, self.robot.data.joint_vel)
+        )
+
     def step(self, command, bias):
+        self.step_tensor(
+            {k: self.tensor(v) for k, v in command.items()}, self.tensor(bias)
+        )
+        if not self.torch.isfinite(self.robot.data.joint_pos).all():
+            raise RuntimeError("Nonfinite IsaacLab trajectory")
+
+    def step_tensor(self, command, bias):
+        # A smaller final winner replay pads inactive environments with the same
+        # candidate. All physics tensors remain float32 as required by PhysX.
+        def pad_device(value):
+            value = value.to(dtype=self.torch.float32)
+            if len(value) < self.capacity:
+                value = self.torch.cat(
+                    (value, value[:1].expand(self.capacity - len(value), -1))
+                )
+            return value
+
         q, dq = (
             self.robot.data.joint_pos[:, self.ids],
             self.robot.data.joint_vel[:, self.ids],
@@ -306,8 +341,8 @@ class IsaacLabBackend:
         effort = pd_effort(
             q,
             dq,
-            {k: self.pad(v) for k, v in command.items()},
-            self.pad(bias),
+            {k: pad_device(v) for k, v in command.items()},
+            pad_device(bias),
             self.limit,
             self.speed,
         )
@@ -315,8 +350,6 @@ class IsaacLabBackend:
         self.scene.write_data_to_sim()
         self.sim.step(render=False)
         self.scene.update(self.c["timing"]["physics_dt"])
-        if not self.torch.isfinite(self.robot.data.joint_pos).all():
-            raise RuntimeError("Nonfinite IsaacLab trajectory")
 
     def close(self):
         self.app.close()

@@ -35,13 +35,18 @@ def bootstrap(
     manifest_path,
     out,
     repeats=20,
-    generations=30,
-    population=16,
+    generations=200,
+    population=4096,
     seed=1,
     resume=False,
     velocity_weight=0.0,
     velocity_scale=1.0,
     allow_incomplete=False,
+    *,
+    sigma=0.5,
+    epsilon=0.01,
+    tensorboard=True,
+    save_optimization_process=False,
 ):
     if repeats < 1:
         raise ValueError("Bootstrap repeat count must be positive")
@@ -79,6 +84,10 @@ def bootstrap(
             velocity_weight=velocity_weight,
             velocity_scale=velocity_scale,
             allow_incomplete=allow_incomplete,
+            sigma=sigma,
+            epsilon=epsilon,
+            tensorboard=tensorboard,
+            save_optimization_process=save_optimization_process,
         )
         results.append(
             dict(
@@ -125,6 +134,10 @@ def bootstrap(
             velocity_weight=velocity_weight,
             velocity_scale=velocity_scale,
             allow_incomplete=allow_incomplete,
+            sigma=sigma,
+            epsilon=epsilon,
+            tensorboard=tensorboard,
+            save_optimization_process=save_optimization_process,
         )
         condition_refits.append(
             dict(

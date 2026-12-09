@@ -39,6 +39,10 @@ def compatibility(c):
     excluded = {
         "excitation",
         "excitation_amplitude",
+        # Collector-side trial center variation is already present in recorded
+        # q_des. Replay uses those transmitted targets; it is not a robot/model
+        # difference. Keep the full recording config hash immutable nonetheless.
+        "excitation_center_offset",
         "phase",
         "feedforward_excitation",
         "parameters",

@@ -4,17 +4,17 @@
 # state, immutable provenance, evaluated candidates paired with trajectories.
 """Bounded normalized CMA-ES; covariance describes search, not uncertainty."""
 from pathlib import Path
-import hashlib
 from copy import deepcopy
 import importlib.metadata
 import pickle
 import platform
 import random
 import sys
+import time
 import numpy as np
 from .config import ROOT, ParameterSpace, digest, file_digest
-from .replay import evaluate
-from .data import write_json
+from .replay import evaluate, evaluate_scores
+from .fit_logging import FitLog, write_progress
 from .protocol import require_coverage, condition_weights
 
 
@@ -152,13 +152,18 @@ def fit(
     recordings,
     out,
     provenance_data,
-    generations=30,
-    population=16,
+    generations=200,
+    population=4096,
     seed=0,
     resume=False,
     velocity_weight=0.0,
     velocity_scale=1.0,
     allow_incomplete=False,
+    *,
+    sigma=0.5,
+    epsilon=0.01,
+    tensorboard=True,
+    save_optimization_process=False,
 ):
     try:
         from cmaes import CMA
@@ -166,6 +171,8 @@ def fit(
         raise RuntimeError("Install the sysid extra: cmaes==0.12.0") from exc
     if generations < 1 or population < 4 or velocity_weight < 0 or velocity_scale <= 0:
         raise ValueError("Invalid optimizer/objective settings")
+    if not np.isfinite(sigma) or sigma <= 0 or not np.isfinite(epsilon) or epsilon < 0:
+        raise ValueError("Invalid CMA sigma/epsilon")
     coverage = require_coverage(c, [r.meta for r in recordings], allow_incomplete)
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
@@ -173,6 +180,10 @@ def fit(
     space = ParameterSpace(c)
     settings = dict(
         population=population,
+        sigma=sigma,
+        epsilon=epsilon,
+        scoring="streaming-timestamp-quadrature-v1",
+        save_optimization_process=save_optimization_process,
         seed=seed,
         velocity_weight=velocity_weight,
         velocity_scale=velocity_scale,
@@ -201,13 +212,13 @@ def fit(
             )
         optimizer = CMA(
             mean=np.zeros(len(space.entries)),
-            sigma=0.5,
+            sigma=sigma,
             bounds=np.tile([-1.0, 1.0], (len(space.entries), 1)),
             seed=seed,
             population_size=population,
         )
         state = dict(
-            version=1,
+            version=2,
             fingerprint=fingerprint,
             provenance=provenance_data,
             settings=settings,
@@ -216,67 +227,141 @@ def fit(
             best=None,
             archive=[],
             history=[],
+            progress=[],
+            stop_reason="running",
+            trajectory_export="pending",
             optimizer=optimizer,
         )
-    while state["generation"] < generations:
-        x = np.array([optimizer.ask() for _ in range(population)])
-        p = space.decode(x)
-        scores, trajectories, _ = evaluate(
-            backend, c, recordings, p, velocity_weight, velocity_scale
+    log = FitLog(out, space.labels, state["generation"], tensorboard)
+    try:
+        log.message(
+            f"PACE CMA-ES population={population} generations={generations} "
+            f"sigma={sigma} epsilon={epsilon} trials={len(recordings)}"
         )
-        if not np.isfinite(scores).all():
+        if resume:
+            write_progress(out, state)
+        while state["generation"] < generations:
+            # PACE's relative population spread is an optimization stop, not an
+            # uncertainty estimate. A stopped run remains stopped on resume.
+            if state.get("stop_reason") == "pace_relative_spread":
+                break
+            started = time.monotonic()
+            x = np.array([optimizer.ask() for _ in range(population)])
+            p = space.decode(x)
+            scores = evaluate_scores(
+                backend,
+                c,
+                recordings,
+                p,
+                velocity_weight,
+                velocity_scale,
+                progress=log.progress,
+            )
+            if not np.isfinite(scores).all():
+                raise RuntimeError(
+                    "Nonfinite objective; checkpoint remains at last complete generation"
+                )
+            optimizer.tell([(xi, float(score)) for xi, score in zip(x, scores)])
+            best_i = int(np.argmin(scores))
+            candidate = dict(
+                parameters=p[best_i].tolist(),
+                score=float(scores[best_i]),
+                generation=state["generation"],
+            )
+            state["archive"].append(candidate)
+            if state["best"] is None or candidate["score"] < state["best"]["score"]:
+                state["best"] = candidate
+            state["history"].append(scores.tolist())
+            state["generation"] += 1
+            state["trajectory_export"] = "pending"
+            spread = relative_score_spread(scores)
+            state["stop_reason"] = (
+                "pace_relative_spread"
+                if epsilon > 0 and spread < epsilon
+                else "generation_budget"
+                if state["generation"] >= generations
+                else "running"
+            )
+            state["progress"].append(
+                dict(
+                    generation=state["generation"],
+                    min_score=float(scores.min()),
+                    mean_score=float(scores.mean()),
+                    max_score=float(scores.max()),
+                    best_fit=state["best"]["score"],
+                    relative_spread=spread,
+                    generation_seconds=time.monotonic() - started,
+                    best_parameters=state["best"]["parameters"],
+                    population_mean=p.mean(axis=0).tolist(),
+                    population_std=p.std(axis=0).tolist(),
+                )
+            )
+            # Keep the stronger pre-existing convergence assessment for bootstrap
+            # evidence. A PACE spread stop alone must not certify uncertainty.
+            state["convergence"] = convergence_diagnostic(
+                state["history"], c, optimizer_converged(optimizer)
+            )
+            if save_optimization_process:
+                folder = out / "generations"
+                folder.mkdir(exist_ok=True)
+                # Small O(population * parameter_count) file, never trajectories.
+                target = folder / f"{state['generation']:06d}.npz"
+                tmp = target.with_suffix(".tmp")
+                with tmp.open("wb") as stream:
+                    np.savez_compressed(
+                        stream, parameters=p, normalized=x, scores=scores
+                    )
+                tmp.replace(target)
+            state.update(optimizer_rng=optimizer._rng.get_state(), rng=rng_state())
+            save_checkpoint(path, state)
+            write_progress(out, state)
+            log.generation(state, p, scores)
+        # Replay only the evaluated winner for export. Never pair an unevaluated
+        # CMA mean with another candidate's trajectory (an upstream inconsistency).
+        log.message("Replaying the evaluated best model for trajectory export")
+        score, trajectories, _ = evaluate(
+            backend,
+            c,
+            recordings,
+            [state["best"]["parameters"]],
+            velocity_weight,
+            velocity_scale,
+        )
+        if not np.isclose(score[0], state["best"]["score"], rtol=1e-3, atol=1e-9):
             raise RuntimeError(
-                "Nonfinite objective; checkpoint remains at last complete generation"
+                f"Best-model replay score {score[0]} differs from scored candidate "
+                f"{state['best']['score']}; refusing mismatched trajectory export"
             )
-        optimizer.tell([(xi, float(score)) for xi, score in zip(x, scores)])
-        best_i = int(np.argmin(scores))
-        candidate = dict(
-            parameters=p[best_i].tolist(),
-            score=float(scores[best_i]),
-            generation=state["generation"],
+        state["best_trajectories"] = [
+            {k: (v[0] if k != "t" else v) for k, v in tr.items()} for tr in trajectories
+        ]
+        save_trajectories(
+            out / "best_fit_trajectories.npz",
+            state["best"]["parameters"],
+            state["best_trajectories"],
         )
-        state["archive"].append(candidate)
-        if state["best"] is None or candidate["score"] < state["best"]["score"]:
-            state["best"] = candidate
-            state["best_trajectories"] = [
-                {k: (v[best_i] if k != "t" else v) for k, v in tr.items()}
-                for tr in trajectories
-            ]
-        state["history"].append(scores.tolist())
-        state["generation"] += 1
-        state.update(optimizer_rng=optimizer._rng.get_state(), rng=rng_state())
-        state["convergence"] = convergence_diagnostic(
-            state["history"], c, optimizer_converged(optimizer)
+        # The exact trajectory score is recorded separately from the search score
+        # so rounding differences do not change resume's candidate selection.
+        state["best"]["trajectory_score"] = float(score[0])
+        state["trajectory_export"] = "complete"
+        write_progress(out, state)
+        log.message(
+            f"Finished: {state['stop_reason']}; best_fit={state['best']['score']:.7g}"
         )
-        save_checkpoint(path, state)
-        print(
-            f"generation={state['generation']} best_fit={state['best']['score']:.7g}",
-            flush=True,
+        return state
+    except BaseException as error:
+        log.message(
+            f"Fit interrupted: {type(error).__name__}: {error}; resume last complete checkpoint"
         )
-    write_json(
-        out / "fit.json",
-        {
-            k: state[k]
-            for k in (
-                "version",
-                "fingerprint",
-                "provenance",
-                "settings",
-                "generation",
-                "best",
-                "archive",
-                "history",
-                "convergence",
-                "coverage",
-            )
-        },
-    )
-    save_trajectories(
-        out / "best_fit_trajectories.npz",
-        state["best"]["parameters"],
-        state["best_trajectories"],
-    )
-    return state
+        raise
+    finally:
+        log.close()
+
+
+def relative_score_spread(scores):
+    """PACE (max-min)/min, defined at a perfect-zero population as well."""
+    minimum, maximum = float(np.min(scores)), float(np.max(scores))
+    return (maximum - minimum) / max(abs(minimum), 1e-15)
 
 
 def save_trajectories(path, parameters, trajectories):

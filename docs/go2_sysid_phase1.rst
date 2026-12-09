@@ -367,14 +367,74 @@ coverage is recomputed and checked on load; the manifest does not silently
 authorize later commands. Single-trial replay/plot remain diagnostic operations.
 
 Bounded normalized CMA-ES uses cmaes 0.12.0, parallel articulation candidates and
-serial complete trials. Every generation checkpoint stores full optimizer state,
-its separately preserved RNG, Python/NumPy/Torch/CUDA RNGs, progress, evaluated
-champions and matching trajectories. Provenance includes full config, split/data
-hashes, implementation/assets/mesh hashes, package versions and loaded IsaacLab
-source hashes. Resume rejects provenance/objective changes. Generations are a
-total target, so resuming from 10 with --generations 30 runs 20 more. Checkpoints
-are trusted local pickle files; do not load an untrusted checkpoint. Exact GPU
-bitwise reproducibility is not promised across hardware/PhysX versions.
+serial complete trials. Defaults now match the reviewed PACE implementation:
+4,096 candidates/articulations, 200 generations, normalized initial mean zero,
+sigma 0.5, seed 0 and relative population-score spread epsilon 0.01. These values
+come from the pinned upstream environment configuration and optimizer, not an
+assumption that the paper's runtime transfers to this dataset. Each candidate is
+ONE physical model evaluated across all fit trials and all four conditions;
+4,096 does not mean 4,096 independent experiments. Configured parameter sharing
+is retained. Gains and nominal link inertias remain fixed known inputs.
+
+As in PACE, residuals accumulate during parallel simulation. The new scorer
+retains two physics snapshots and per-candidate/per-joint sums on the GPU rather
+than copying every physics step to the CPU or saving the whole population's
+trajectories. Timestamped command holds, measured q/dq initialization, bias signs,
+condition balancing and irregular-time quadrature remain intact. Unlike PACE's
+uniform sample average, this preserves the measured timestamp integral. Optional
+normalized velocity residuals still default to zero weight. Only the evaluated
+best candidate is replayed for trajectory export, with its score checked against
+the optimization score; an unevaluated CMA mean is never exported as the winner.
+
+``--epsilon 0`` disables PACE's early stop. Otherwise a generation whose
+(max_score-min_score)/min_score is below epsilon ends the run (a 1e-15 denominator
+floor defines the perfect-zero case). This is a search stop, not an uncertainty
+claim. A spread-stopped run remains stopped on resume; choose epsilon zero from
+the start if a longer fixed-budget convergence study is needed. Default fit and
+bootstrap budgets can be expensive for many full-length trials. Use an explicit
+smaller ``--population`` for resource-limited experiments; the value also sets
+the number of parallel articulations. No automatic reduction silently changes
+the search settings.
+
+Every completed generation checkpoints the optimizer, its separately preserved
+RNG, Python/NumPy/Torch/CUDA RNGs, scores, progress and evaluated champions.
+Trajectory arrays are exported once at completion, not stored in every checkpoint.
+Provenance includes full config, split/data hashes, implementation/assets/mesh
+hashes, package versions and loaded IsaacLab source hashes. Resume rejects
+provenance/objective changes. Generations are a total target: resuming a
+budget-limited 200-generation run with --generations 400 runs 200 more.
+Checkpoints are trusted local pickle files; do not load an untrusted checkpoint.
+Exact GPU bitwise reproducibility is not promised across hardware/PhysX versions.
+
+Persistent diagnostics are written inside the fit directory:
+
+* ``fit.log``: UTC-stamped trial/time progress, generation statistics, best
+  parameters, completion and interruption messages; appended on resume.
+* ``progress.jsonl``: one row per completed generation, including min/mean/max
+  score, best score, relative spread, elapsed time and parameter summaries.
+* ``fit.json``: atomic current result/provenance snapshot after each generation.
+  ``trajectory_export=pending`` means the best trajectory has not yet been
+  regenerated; ``complete`` confirms the matching export exists.
+* ``tensorboard/``: live score scalars, best parameters and search-population
+  histograms. Install the sysid extra for TensorBoard, or explicitly disable it
+  with ``--no-tensorboard``. Missing TensorBoard warns and keeps text/JSON logging.
+* ``--save-optimization-process`` additionally writes each generation's actual
+  physical/normalized candidates and scores to ``generations/000001.npz`` etc.
+  Search histograms/covariance are never interpreted as physical uncertainty.
+
+JSON progress is rebuilt from the authoritative checkpoint on resume, preventing
+duplicate generations after an interrupted write. Monitor with, for example::
+
+    tail -f results/fit/fit.log
+    tensorboard --logdir results/fit/tensorboard
+
+The importer can generate dangling references for merged fixed links without
+visual geometry. During conversion only, ``omni.usd`` warnings are muted (errors
+remain visible); the missing visual references are then removed from generated
+USD layers before cloning. The prior channel level is restored before simulation.
+Physics layers and valid visual references are unchanged. This addresses the
+repeated unresolved-visual-reference startup warnings without globally hiding
+simulator warnings/errors.
 
 Bootstrap resamples whole fit sessions (including all four gain/mode cells) WITH replacement and runs a new
 complete fit for every sample. It records group draws, seeds and optimizer
@@ -543,13 +603,13 @@ physical evidence::
       data/go2-stage1/hardware/robot_GO2-SERIAL-REPLACE-*/session_*/*.npz \
       --out results/split.json --seed 17
     python -m sysid fit --manifest results/split.json --out results/fit \
-      --population 16 --generations 30 --seed 3
+      --population 4096 --generations 200 --seed 0
     python -m sysid fit --manifest results/split.json --out results/fit \
-      --population 16 --generations 60 --seed 3 --resume
+      --population 4096 --generations 400 --seed 0 --resume
     python -m sysid bootstrap --manifest results/split.json --out results/bootstrap \
-      --population 16 --generations 60 --repeats 20 --seed 31
+      --population 4096 --generations 200 --repeats 20 --seed 31
     python -m sysid bootstrap --manifest results/split.json --out results/bootstrap \
-      --population 16 --generations 120 --repeats 20 --seed 31 --resume
+      --population 4096 --generations 400 --repeats 20 --seed 31 --resume
     python -m sysid freeze --manifest results/split.json --fit-dir results/fit \
       --bootstrap results/bootstrap/bootstrap.json --out results/model.json \
       --tolerance 0.25 --absolute-tolerance 0.00001
@@ -586,6 +646,116 @@ ensemble. This tiny optimization budget tests execution, not recovery accuracy
 or uncertainty coverage; it must retain an insufficient-evidence label. It runs no hardware
 and no RL. It creates its short-duration config alongside results. This command
 must fail clearly when IsaacLab is unavailable; no other simulator is substituted.
+
+Prepared imported hardware dataset
+----------------------------------
+
+The local ``sysid/data/go2_sysid_sessions_no_journals_20261209_062802`` import
+contains 64 recordings for ``unitre go2 edu 02`` from 16 completed sessions.
+Four aborted sessions in its ledger are excluded. The prepared experiment lives
+at ``sysid/data/fitting/unitre_go2_edu_02`` (the entire ``sysid/data/`` tree,
+including archives, configurations, manifests and results, is ignored by Git).
+Its ``config.json`` preserves the first recording's embedded configuration;
+collection limits and watchdog settings differ from the repository defaults.
+Do not substitute the default config or rewrite the original recordings.
+
+The immutable ``split.json`` uses seed 17 and complete sessions: 10 fit sessions
+(40 trials), 3 validation sessions (12 trials), and 3 final-test sessions
+(12 trials). All four gain/excitation conditions are present in every split.
+``preflight.json`` records configuration/manifest/ledger provenance and coverage.
+All recordings passed schema, config/asset compatibility, timing and gain checks;
+this is data-integrity preflight, not identified-model validation.
+
+The collector's ``excitation_center_offset`` is a trial trajectory setting,
+excluded from the robot/model compatibility contract like amplitude and phase.
+Its full embedded configuration remains hash-checked. Replay already uses actual
+published q_des, so it must not add this offset to commands a second time.
+
+From the repository root, start the offline fit on GPU 0::
+
+    ISAACLAB_SIF=/home/oyoungquist/isaaclab-apptainer-build/isaaclab-hcr-v2.sif \
+      bash scripts/run_sysid_isaaclab.sh \
+      --config sysid/data/fitting/unitre_go2_edu_02/config.json fit \
+      --manifest sysid/data/fitting/unitre_go2_edu_02/split.json \
+      --out sysid/data/fitting/unitre_go2_edu_02/fit_pace \
+      --device cuda:0 --population 4096 --generations 200 --seed 0
+
+The launcher binds the repository at both its host absolute path and
+``/workspace/repo`` so manifest paths remain readable in the container. The
+existing image contains IsaacLab 0.54.2 / IsaacSim 5.1.0; the existing default
+``SYSID_DEPENDENCIES=/tmp/hcr-sysid-deps`` supplies cmaes 0.12.0. No policy,
+hardware transport or RL task is launched. Fitting has not been started as part
+of preparing this dataset. Two hundred generations is a maximum search budget,
+not a convergence or uncertainty guarantee; epsilon may stop the search earlier.
+Use the fresh ``fit_pace`` output directory: checkpoints from the earlier
+16-candidate implementation cannot be resumed under changed code/settings.
+Existing runs and results are not overwritten. Follow this run with::
+
+    tail -f sysid/data/fitting/unitre_go2_edu_02/fit_pace/fit.log
+    tensorboard --logdir sysid/data/fitting/unitre_go2_edu_02/fit_pace/tensorboard
+
+For an interrupted run, repeat the same command with ``--resume``. To extend the
+budget, also increase ``--generations`` (for example to 400); that value is the
+total generation target, not an additional generation count. Keep config, split,
+code and runtime fixed for reproducible checkpoint resume. Bootstrap, freeze,
+final validation and export remain separate commands described above; pass this
+experiment's ``--config`` and manifest to those stages, and reserve final-test
+recordings for the frozen model and ensemble.
+
+
+Eight-trial exploratory subset of the imported dataset
+------------------------------------------------------
+
+``sysid/data/fitting/unitre_go2_edu_02/split_8trials.json`` retains two complete
+sessions from the original fit split: ``session_0011`` and ``session_0014``.
+Selection uses NumPy default_rng seed 17, choosing two entries without replacement
+from sorted original fitting session IDs. It does not use fit scores or held-out
+measurements. Each gain/excitation condition has exactly two trials. All 12
+validation and all 12 final-test manifest entries remain unchanged. The parent
+manifest hash, selection method and excluded sessions are recorded in the subset
+manifest; ``subset_8trials_preflight.json`` records the eight recording checks.
+Raw recordings and the original split are unchanged.
+
+Launch this as a NEW fit after stopping the old fit if it is still using the GPU::
+
+    ISAACLAB_SIF=/home/oyoungquist/isaaclab-apptainer-build/isaaclab-hcr-v2.sif \
+      bash scripts/run_sysid_isaaclab.sh \
+      --config sysid/data/fitting/unitre_go2_edu_02/config.json fit \
+      --manifest sysid/data/fitting/unitre_go2_edu_02/split_8trials.json \
+      --out sysid/data/fitting/unitre_go2_edu_02/fit_pace_8trials \
+      --device cuda:0 --population 4096 --generations 200 --seed 0
+
+The changed dataset cannot resume the original 40-trial checkpoint. Subsequent
+bootstrap/freeze/validate stages must use this same subset manifest. TensorBoard
+logs go to ``fit_pace_8trials/tensorboard`` and live progress to
+``fit_pace_8trials/fit.log``. At the observed 65.6 seconds per trial, estimate
+8.7 minutes per generation, subject to actual runtime variation. Two independent
+fit sessions cannot satisfy the existing experimental-uncertainty evidence gate;
+this subset is for faster exploratory fitting, not a sufficiently supported
+narrow randomization distribution. The full dataset remains available.
+
+
+Deployment-gain experiment (20 fitting trials)
+----------------------------------------------
+
+The prepared experiment under
+``sysid/data/fitting/unitre_go2_edu_02/deployment_only/`` contains ``config.json``,
+``split.json``, ``preflight.json`` and ``README.rst`` with exact launch/resume and
+monitoring commands. It selects both excitation modes at Kp=30, Kd=0.75 from all
+ten original fitting sessions: 20 trials, equally weighted across modes. It
+retains the original held-out session assignments, selecting six deployment-gain
+validation trials and six deployment-gain final-test trials. Original data and
+four-condition manifests remain unchanged.
+
+This explicit fit-only configuration declares only the deployment gain profile;
+coverage is complete for its two excitation conditions, without relaxing the
+standard four-condition default or command validation. The provided command uses
+``--epsilon 0`` for the requested full 200-generation budget (approximately 70
+hours at the previous measured throughput). Omitting that option at initial
+launch restores PACE's default early stopping. Do not change it on resume. The
+prepared run has not been launched. Its fitted-model evidence will apply only to
+the tested deployment-gain in-air conditions. See the experiment README for
+provenance, preflight checks and the unchanged uncertainty requirements.
 
 Opt-in integration example
 --------------------------

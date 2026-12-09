@@ -651,6 +651,20 @@ main(['replay','--recording','/definitely-missing-sysid-record.npz','--out','/tm
     assert "FileNotFoundError" in result.stderr
 
 
+def test_recorded_center_offset_is_trial_configuration(cfg, record):
+    # Robot-side collection may shift excitation centers between sessions. Its
+    # compatibility contract excludes this setting, while the immutable config
+    # retains it. No recording bytes need rewriting to replay actual q_des.
+    record.meta["config"]["excitation_center_offset"] = [0.0, 0.045]
+    record.meta["config_hash"] = digest(record.meta["config"])
+    before = copy.deepcopy(record.meta)
+    record.validate(cfg)
+    assert record.meta == before
+    record.meta["config"]["excitation_center_offset"][1] = -0.045
+    with pytest.raises(ValueError, match="integrity"):
+        record.validate(cfg)
+
+
 def test_trial_variation_compatible_but_contract_immutable(cfg, record):
     varied = copy.deepcopy(cfg)
     varied["phase"] = [0.2, -0.7]
@@ -1403,3 +1417,220 @@ def test_four_trial_hardware_orchestration_keeps_pd_active_with_fake(
     # Each trial keeps its own publication prehistory; zero-effort stop appears
     # only after all four, never among fit-ready commands or between profiles.
     assert len(packets) == sum(len(r.arrays["command_t"]) for r in rs)
+
+
+@pytest.mark.parametrize("epoch", [0.0, 1000000.0])
+def test_streaming_scores_match_timestamped_replay(cfg, record, epoch):
+    from sysid.replay import score_replay
+
+    c = copy.deepcopy(cfg)
+    c["parameters"]["bias"] = dict(
+        unit="rad",
+        groups=[
+            dict(name="shared", joints=c["joint_names"], bounds=[-0.1, 0.1], nominal=0)
+        ],
+    )
+    for key in ("command_t", "state_t", "command_update_t", "command_write_end_t"):
+        record.arrays[key] += epoch
+    # Irregular observation times, a nonzero initial velocity, encoder bias, and
+    # per-candidate delay expose row-based timing or sample-average regressions.
+    record.arrays["state_t"][1:-1:2] += 0.0003
+    record.arrays["dq"][0] = [0.3, -0.2]
+    space = ParameterSpace(c)
+    candidates = space.decode(
+        np.array([[-0.8] * len(space.entries), [0.2] * len(space.entries)])
+    )
+    reference = metrics(record, replay(Rotor(c), c, record, candidates), 0.3, 2.5)
+    streamed = score_replay(Rotor(c), c, record, candidates, 0.3, 2.5)
+    for key in reference:
+        np.testing.assert_allclose(
+            streamed[key], reference[key], rtol=1e-11, atol=1e-12
+        )
+
+
+def _four_fit_records(cfg):
+    return [
+        dry_run(
+            cfg,
+            metadata(cfg, "serial-one", "s", profile + mode, "synthetic", "cold"),
+            feedforward=0.1 if mode == "position_ff" else 0,
+            trial={"gain_profile": profile},
+        )
+        for profile in cfg["gain_profiles"]
+        for mode in ("position_only", "position_ff")
+    ]
+
+
+def test_pace_cli_defaults():
+    from sysid.cli import parser
+
+    for action in ("fit", "bootstrap"):
+        args = parser().parse_args([action, "--manifest", "split.json", "--out", "fit"])
+        assert (args.population, args.generations, args.sigma, args.epsilon) == (
+            4096,
+            200,
+            0.5,
+            0.01,
+        )
+        assert not args.no_tensorboard
+
+
+def test_fit_streams_population_and_keeps_analysis_logs(cfg, tmp_path, monkeypatch):
+    pytest.importorskip("cmaes")
+    import sysid.optim as optim
+
+    original = optim.evaluate
+    captures = []
+
+    def capture_only_winner(backend, c, records, parameters, *args):
+        assert len(parameters) == 1, "Population trajectories must never be retained"
+        captures.append(parameters)
+        return original(backend, c, records, parameters, *args)
+
+    monkeypatch.setattr(optim, "evaluate", capture_only_winner)
+    records = _four_fit_records(cfg)
+    state = optim.fit(
+        Rotor(cfg),
+        cfg,
+        records,
+        tmp_path,
+        {},
+        generations=2,
+        population=4,
+        epsilon=0,
+        tensorboard=False,
+        save_optimization_process=True,
+    )
+    assert len(captures) == 1
+    saved = json.loads((tmp_path / "fit.json").read_text())
+    rows = [
+        json.loads(line)
+        for line in (tmp_path / "progress.jsonl").read_text().splitlines()
+    ]
+    assert [r["generation"] for r in rows] == [1, 2]
+    assert saved["stop_reason"] == "generation_budget"
+    assert saved["trajectory_export"] == "complete"
+    assert saved["best"]["trajectory_score"] == pytest.approx(saved["best"]["score"])
+    assert len(saved["history"]) == 2
+    assert "trial=1/4" in (tmp_path / "fit.log").read_text()
+    assert "Best parameters:" in (tmp_path / "fit.log").read_text()
+    import pickle
+
+    checkpoint = pickle.loads((tmp_path / "checkpoint.pkl").read_bytes())
+    assert "best_trajectories" not in checkpoint
+    assert checkpoint["version"] == 2
+    assert checkpoint["trajectory_export"] == "pending"
+    with np.load(tmp_path / "generations/000002.npz") as samples:
+        assert samples["parameters"].shape == (4, len(ParameterSpace(cfg).entries))
+        np.testing.assert_allclose(samples["scores"], state["history"][-1])
+    # Crash after a checkpoint/log update must not duplicate progress on resume.
+    with (tmp_path / "progress.jsonl").open("a") as f:
+        f.write('{"generation":999}\n')
+    resumed = optim.fit(
+        Rotor(cfg),
+        cfg,
+        records,
+        tmp_path,
+        {},
+        generations=3,
+        population=4,
+        resume=True,
+        epsilon=0,
+        tensorboard=False,
+        save_optimization_process=True,
+    )
+    assert resumed["generation"] == 3
+    assert [
+        json.loads(x)["generation"]
+        for x in (tmp_path / "progress.jsonl").read_text().splitlines()
+    ] == [1, 2, 3]
+
+
+def test_pace_spread_stop_is_not_bootstrap_uncertainty(cfg, tmp_path):
+    pytest.importorskip("cmaes")
+    from sysid.optim import fit, relative_score_spread
+
+    class ConstantFixture(Rotor):
+        def step(self, command, bias):
+            pass  # Deliberately unidentifiable: every model has identical output.
+
+    records = _four_fit_records(cfg)
+    state = fit(
+        ConstantFixture(cfg),
+        cfg,
+        records,
+        tmp_path,
+        {},
+        generations=5,
+        population=4,
+        tensorboard=False,
+    )
+    assert state["generation"] == 1
+    assert state["stop_reason"] == "pace_relative_spread"
+    assert not state["convergence"]["assessed_converged"]
+    assert relative_score_spread(np.zeros(4)) == 0
+    assert np.isfinite(relative_score_spread(np.array([0.0, 1.0])))
+
+
+def test_importer_cleanup_only_removes_dangling_visual_references(
+    tmp_path, monkeypatch
+):
+    import sys
+    from types import SimpleNamespace as NS
+    from sysid.adapters.usd_cleanup import repair_visual_references
+
+    missing = NS(assetPath="physics.usd", primPath="/visuals/merged_link")
+    valid = NS(assetPath="physics.usd", primPath="/visuals/existing")
+    physics = NS(assetPath="physics.usd", primPath="/physics/missing")
+    absent_file = NS(assetPath="absent.usd", primPath="/visuals/missing")
+    internal = NS(assetPath="", primPath="/visuals/merged_internal")
+    refs = [missing, valid, physics, absent_file, internal]
+    proxy = NS(GetAppliedItems=lambda: refs.copy(), RemoveItemEdits=refs.remove)
+    prim = NS(name="visuals", HasInfo=lambda k: k == "references", referenceList=proxy)
+    saved = []
+    source = NS(
+        Traverse=lambda p, fn: fn("/Robot/visuals"),
+        GetPrimAtPath=lambda p: prim
+        if p == "/Robot/visuals"
+        else NS()
+        if p == "/visuals"
+        else None,
+        Save=lambda: saved.append(True),
+    )
+    target = NS(GetPrimAtPath=lambda p: p == "/visuals/existing")
+    (tmp_path / "base.usd").touch()
+    layers = {str(tmp_path / "base.usd"): source, "physics.usd": target}
+    sdf = NS(
+        Layer=NS(FindOrOpen=lambda p: layers.get(p)),
+        Path=NS(absoluteRootPath="/"),
+        ComputeAssetPathRelativeToLayer=lambda layer, asset: asset,
+    )
+    monkeypatch.setitem(sys.modules, "pxr", NS(Sdf=sdf))
+    removed = repair_visual_references(tmp_path)
+    assert len(removed) == 2 and removed[0]["target"] == "/visuals/merged_link"
+    assert refs == [valid, physics, absent_file]
+    assert saved == [True]
+
+
+def test_usd_warning_filter_is_scoped_and_restored(monkeypatch):
+    import sys
+    from types import SimpleNamespace as NS
+    from sysid.adapters.usd_cleanup import quiet_usd_import
+
+    changes = []
+    logger = NS(
+        get_channel_level=lambda channel: (0, "warn", "inherit"),
+        set_channel_level=lambda *args: changes.append(args),
+    )
+    module = NS(
+        get_log=lambda: logger,
+        Level=NS(ERROR="error", WARN="warn"),
+        SettingBehavior=NS(OVERRIDE="override", INHERIT="inherit"),
+    )
+    monkeypatch.setitem(sys.modules, "omni", NS(log=module))
+    monkeypatch.setitem(sys.modules, "omni.log", module)
+    with pytest.raises(RuntimeError):
+        with quiet_usd_import():
+            assert changes == [("omni.usd", "error", "override")]
+            raise RuntimeError("import failed")
+    assert changes[-1] == ("omni.usd", "warn", "inherit")

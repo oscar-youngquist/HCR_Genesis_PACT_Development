@@ -80,7 +80,6 @@ class GO2HardPACTCfg(LeggedRobotCfg):
             use_ema_grfs_buf = True
 
     class init_state(LeggedRobotCfg.init_state):
-        leg_joint_limits = [[-1.047, 1.047], [-0.663, 2.966], [-0.837, -2.721], [-1.047, 1.047], [-0.663, 2.966], [-0.837, -2.721], [-1.047, 1.047], [-0.663, 2.966], [-0.837, -2.721], [-1.047, 1.047], [-0.663, 2.966], [-0.837, -2.721]]
         pos = [0.0, 0.0, 0.44]
         default_joint_angles = {'FL_hip_joint': 0.1, 
                                 'RL_hip_joint': 0.1, 

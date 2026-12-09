@@ -13,9 +13,16 @@ Adaptations in this repository
 * optim/cma_es.py -> sysid/optim.py and ParameterSpace.decode in config.py:
   reuse the cmaes.CMA bounded [-1,1] search and affine physical decoding;
   time-averaged squared position error and batched candidate evaluation.
-  Remove anatomy/index slices, TensorBoard and giant trajectory buffers.
+  Replace anatomy/index slices with configured groups and giant trajectory
+  buffers with device-side streaming residuals. Restore PACE-style TensorBoard
+  score/parameter diagnostics, adding durable text and JSON progress.
+  Match the pinned environment defaults: population 4096, max_iteration 200,
+  sigma 0.5, epsilon 0.01 and optimizer seed 0. Relative-spread stopping is
+  separate from the stronger bootstrap evidence/convergence gate.
   Save the complete optimizer AND its RNG (upstream cmaes pickling discards it),
-  progress, candidate history, provenance and matching evaluated trajectories.
+  progress, candidate history and provenance each generation; export matching
+  evaluated-best trajectories at completion. Optional generation NPZ files
+  retain all sampled parameters and scores, never population trajectories.
   Never report the unevaluated optimizer mean as the best candidate.
 * utils/pace_actuator.py -> adapters/isaaclab.py and replay.py:
   adapt encoder-frame PD and command delay. Delay is timestamped seconds,

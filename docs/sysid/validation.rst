@@ -193,3 +193,62 @@ Documentation/evidence: ``docs/go2_sysid_phase1.rst``, this file and new
 revision remain byte-identical (all manifest hashes verified). The IsaacLab backend and training defaults are unchanged. The same physical
 parameters are shared across all controller/excitation conditions. Implementation hashes in that native check identify the version tested on
 2026-12-07; subsequent duration/allocation changes are covered separately above.
+
+
+PACE-scale fitting and startup warnings (2026-12-08)
+---------------------------------------------------
+
+The current fitting defaults are 4096 candidates, 200 maximum generations,
+sigma 0.5, epsilon 0.01 and seed 0. The population scores use device-resident
+streaming residual accumulation; the original timestamp replay remains the
+reference and produces the evaluated-best trajectory at completion. No physical
+fit was launched during this implementation. The earlier statement that no real
+recordings were available describes the earlier validation run: real recordings
+have since been imported/preflighted, but physical identification remains unrun.
+
+Focused host tests exercise streaming/reference agreement at irregular and large
+absolute timestamps, nonzero initial velocity, bias/delay, existing joint-order
+and two-joint contracts, exact optimizer resume, generation logs, optional full
+candidate saving, PACE defaults/stopping, and scoped USD warning cleanup. The
+host has no Torch/TensorBoard; explicit missing-TensorBoard warnings are expected
+there, while the native image supplies TensorBoard.
+
+A separate native cuda:0 capacity check successfully scored 4096 simultaneous
+Go2 articulations under all four gain/excitation conditions. It compared the first
+four candidates against full reference replay with nonzero initial velocity and
+position/velocity residuals. These were deliberately very short synthetic trials
+(0.04 s active, 0.02 s ramps), not a full-length performance benchmark or evidence
+of parameter recovery. Observed total device memory use includes other resident
+processes and must not be treated as the fitter's standalone memory requirement.
+The temporary report/log are ``/tmp/go2-pace-capacity-check.json`` and
+``/tmp/go2-pace-capacity-check.log``.
+
+The actual USD importer produced 14 dangling visual references. Repair is
+idempotent; a separate native USD inspection verified the generated physics layer
+remained byte-identical. The final native logs contain no unresolved-visual-
+reference omni.usd warnings. Importer/driver warnings and errors on other channels
+remain visible. Source-manifest hashes for every vendored PACE file, LICENSE and
+NOTICE were rechecked unchanged.
+
+Final result: **107 host tests passed**, with three expected missing-TensorBoard
+warnings; the final log/export assertions also passed in a focused rerun. Compile,
+shell syntax and whitespace checks passed. The full native four-condition smoke
+completed successfully with 20 synthetic trials in five sessions, fitting,
+bootstrap/condition refits, selection, frozen nominal/ensemble evaluation on final
+test, and six TensorBoard event files. Its four-candidate/two-generation main fit
+is a plumbing check, not a claim of recovered parameters or adequate uncertainty.
+The result correctly retains the full prior for insufficient evidence and marks
+physical validation false. Reproduce with::
+
+    ISAACLAB_SIF=/home/oyoungquist/isaaclab-apptainer-build/isaaclab-hcr-v2.sif \
+      bash scripts/run_sysid_isaaclab.sh smoke --device cuda:0 --population 4 \
+      --out /tmp/go2-pace-streaming-smoke-final
+
+Use a new output directory on another invocation. Final artifacts are in that
+directory, and the console log is ``/tmp/go2-pace-streaming-smoke-final.log``.
+``pace_streaming_synthetic_check.json`` preserves the capacity report, native
+summary, artifact hashes and evidence limitations. An earlier development attempt
+reached freeze but rejected final-test provenance because implementation files
+were being edited during the run; the final run used unchanged code throughout.
+No hardware motion, full real-data fit, RL training or training-default change was
+performed as part of these checks.

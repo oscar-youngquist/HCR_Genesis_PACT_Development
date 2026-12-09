@@ -24,7 +24,8 @@ def parser():
     )
     collect.add_argument("--robot-id", default="synthetic")
     collect.add_argument(
-        "--session", help="Explicit session ID (for sessions, also supply --session-index)"
+        "--session",
+        help="Explicit session ID (for sessions, also supply --session-index)",
     )
     collect.add_argument(
         "--trial",
@@ -68,17 +69,30 @@ def parser():
         s = sub.add_parser(name)
         s.add_argument("--out", required=True)
         s.add_argument("--device", default="cuda:0")
-        s.add_argument("--population", type=int, default=16)
+        s.add_argument(
+            "--population",
+            type=int,
+            default=4096 if name in ("fit", "bootstrap") else 16,
+        )
         if name in ("fit", "bootstrap", "freeze", "validate"):
             s.add_argument("--manifest", required=True)
             s.add_argument("--allow-incomplete", action="store_true")
         if name in ("fit", "bootstrap"):
-            s.add_argument("--generations", type=int, default=30)
+            s.add_argument("--generations", type=int, default=200)
             s.add_argument("--seed", type=int, default=0)
             s.add_argument("--resume", action="store_true")
         if name in ("fit", "bootstrap"):
             s.add_argument("--velocity-weight", type=float, default=0.0)
             s.add_argument("--velocity-scale", type=float, default=1.0)
+            s.add_argument("--sigma", type=float, default=0.5)
+            s.add_argument(
+                "--epsilon",
+                type=float,
+                default=0.01,
+                help="PACE relative score-spread stop; 0 disables",
+            )
+            s.add_argument("--no-tensorboard", action="store_true")
+            s.add_argument("--save-optimization-process", action="store_true")
         if name == "bootstrap":
             s.add_argument("--repeats", type=int, default=20)
         if name == "freeze":
@@ -154,6 +168,18 @@ def smoke(backend, c, out):
             np.testing.assert_allclose(repeated["q"], tr["q"], atol=2e-5, rtol=1e-5)
             np.testing.assert_allclose(repeated["dq"], tr["dq"], atol=2e-4, rtol=1e-4)
             np.testing.assert_allclose(repeated["dq"][0, 0], 0.03 * (i + 1), atol=1e-6)
+            if i == 0:
+                # Exercise device-resident online scoring against the established
+                # replay+metrics reference for all four excitation conditions.
+                from .replay import score_replay, metrics
+
+                candidates = np.stack([truth, space.nominal])
+                reference = metrics(r, replay(backend, c, r, candidates), 0.1, 2.0)
+                streamed = score_replay(backend, c, r, candidates, 0.1, 2.0)
+                for key in ("position_mse", "velocity_mse", "score"):
+                    np.testing.assert_allclose(
+                        streamed[key], reference[key], rtol=2e-3, atol=1e-6
+                    )
             r.meta.update(source="isaaclab-synthetic", synthetic_truth=truth.tolist())
             path = out / f"s{i}-{trial['trial_id']}.npz"
             r.save(path)
@@ -189,6 +215,7 @@ def smoke(backend, c, out):
             synthetic_truth=truth.tolist(),
             session_count=5,
             trial_count=len(paths),
+            streaming_scoring_verified=True,
             required_conditions=required_conditions(c),
             physics_dt=c["timing"]["physics_dt"],
             hardware_executed=False,
@@ -495,6 +522,10 @@ def main(argv=None):
                 args.velocity_weight,
                 args.velocity_scale,
                 allow_incomplete=args.allow_incomplete,
+                sigma=args.sigma,
+                epsilon=args.epsilon,
+                tensorboard=not args.no_tensorboard,
+                save_optimization_process=args.save_optimization_process,
             )
         elif args.action == "bootstrap":
             from .analysis import bootstrap
@@ -512,6 +543,10 @@ def main(argv=None):
                 args.velocity_weight,
                 args.velocity_scale,
                 allow_incomplete=args.allow_incomplete,
+                sigma=args.sigma,
+                epsilon=args.epsilon,
+                tensorboard=not args.no_tensorboard,
+                save_optimization_process=args.save_optimization_process,
             )
         elif args.action == "freeze":
             from .analysis import freeze

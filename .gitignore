@@ -49,6 +49,7 @@ dist/
 !/third_party/pace/SOURCE_MANIFEST.json
 !/docs/sysid/*.json
 # Collected recordings, replay arrays and optimizer checkpoints stay local.
+/sysid/data/
 /.venv-go2-sysid/
 /sysid_local/
 /sysid/**/*.npz
