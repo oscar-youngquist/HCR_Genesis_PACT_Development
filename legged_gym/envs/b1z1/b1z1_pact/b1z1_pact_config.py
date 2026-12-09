@@ -14,7 +14,7 @@ class B1Z1PACTCfg(LeggedRobotCfg):
         tracking_start = .50  # Unloaded tracking-quality score where ramps begin.
         tracking_end = .85  # Score where all three ramps reach their final values.
         sigma_initial = 1.0
-        sigma_final = .25
+        sigma_final = .50
         fk_initial = .025  # FK deadband [m per coordinate].
         fk_final = .010  # Use .005 for an explicit sensitivity experiment.
         targeted_fraction = .60  # Maximum targeted-episode probability; starts at 0.
