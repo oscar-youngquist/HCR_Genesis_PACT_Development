@@ -105,6 +105,66 @@ The default bounds are broad engineering priors, not measured Go2 uncertainty.
 Collection procedure
 --------------------
 
+The Go2 config sets ``physical_limits_source="urdf"``. Loading resolves physical
+limits by joint name directly from ``resources/robots/go2/urdf/go2.urdf``:
+
+* Hip position: [-1.0472, 1.0472] radians.
+* Front thigh position: [-1.5708, 3.4907] radians.
+* Rear thigh position: [-0.5236, 4.5379] radians.
+* Calf position: [-2.7227, -0.83776] radians.
+* Hip/thigh velocity: 30.1 rad/s; calf velocity: 15.7 rad/s.
+* Hip/thigh effort: 23.7 Nm; calf effort: 45.43 Nm.
+
+``q_min``, ``q_max``, ``velocity_limit``, ``motor_velocity_limit``, ``effort_limit``
+and ``ff_limit`` are resolved into the recording's immutable config. Explicit
+values disagreeing with the URDF are rejected, rather than silently overriding
+the physical contract. Limits are canonical model coordinates; the raw-motor
+sign/offset transform is not applied again. This replaces both the old 4 rad/s
+collection cap and the previously operator-supplied angle ranges. Startup,
+command position/slew, measured position/speed, feedforward torque ceilings,
+predicted PD+FF torque and replay motor limits use these same resolved values.
+The URDF and encoder mapping are unchanged. Joint bounds alone do not establish
+collision-free motion; fixture clearance must cover startup, return and release.
+
+Position excitation supports a per-joint ``excitation_center_offset`` (default
+zero), also available as protocol ``position.center_offset``. During excitation,
+the target is ``home + envelope * (center_offset + amplitude * sin(phase))`` for
+selected joints. The offset fades in/out with the same smooth envelope and is
+an experimental target offset, not an encoder-bias parameter. Startup and return
+are unchanged. Offset plus amplitude is checked against URDF limits; selected-out
+joints stay at home. Metadata retains both values, and offline replay uses the
+actual published commands. The offset is excluded from the immutable robot
+contract, like amplitude, allowing comparisons with earlier symmetric sessions.
+
+The default Go2 protocol uses hip amplitude 0.18 rad and calf amplitude 0.42 rad
+with zero offsets. Thigh amplitude is 0.405 rad with offsets -0.045 rad for front
+legs and +0.045 rad for rear legs. Thus front thighs range from 0.35 to 1.16 rad,
+and rear thighs from 0.44 to 1.25 rad at full envelope: the preferred excursion is
+0.45 rad, 25% larger than the previous 0.36 rad, while the opposite excursion stays
+0.36 rad. With the URDF's +Y thigh axis, this extends the front forward swing and
+rear backward swing. URDF FK at the ideal swing extremes predicts approximately
+12 mm and 20 mm additional foot height respectively, not measured hardware tracking.
+Frequencies, phases, duration and home pose are unchanged. Preview checks joint
+limits, not geometric clearance between limbs and the fixture.
+The default paired protocol retains its 0.5 Nm requested FF amplitude;
+its waveform slew settings are experiment design, not
+hardware limits. Single-trial ``--feedforward`` is a fraction of ``ff_limit`` and
+therefore now scales against the URDF effort ceiling. Watchdog timing, fixture
+rotation and startup tracking tolerances are separate operational checks, not
+URDF joint limits.
+
+Startup accepts a measured pose outside the chirp envelope if it is inside these
+hardware bounds. All joints move with a zero-feedforward, three-second quintic
+ramp to ``home``: hip 0, thigh 0.8, calf -1.5 radians on each leg (the nominal
+standing configuration, with the torso still fixed in air). After one second of
+settling, every measured joint must be within ``startup_position_tolerance_rad``
+(default 0.15 radians) of home before excitation starts. Otherwise the session
+aborts and sends passive stop. This check runs before each trial's excitation;
+startup/settling commands remain in the recording for timestamped replay.
+The existing return to the measured session starting pose and the chirp amplitudes
+are unchanged. Recordings made with the older bounds have a different compatibility
+contract and must not be silently combined with this configuration.
+
 1. Bolt/clamp the torso rigidly to a suitable fixture. A loose suspension that
    allows swinging invalidates fixed-base replay. Keep a physical power-cut
    available; software/DDS watchdogs cannot guarantee safety on OS/network failure.
@@ -118,7 +178,7 @@ Collection procedure
    varied bandwidth/amplitude, both motion directions, temperatures and voltages.
    Record repeated independent sessions. Every session must include all FOUR
    gain/excitation configurations below, with stabilizing PD active throughout.
-   Automatic session allocation supplies consecutive counterbalance indices.
+   Automatic session allocation supplies consecutive schedule indices.
    Single-trial collection remains a diagnostic tool,
    and cannot alone form a Stage-1 split.
 4. Preview with default dry-run, then IsaacLab. Commands use quintic startup,
@@ -141,6 +201,28 @@ Collection procedure
 
 The low-pass filter is an EMA updated only at command rate, initialized from
 measured q. Default alpha=1 matches the inspected deployment's lack of filtering.
+The Go2 watchdog allows 150 ms without fresh state, 250 ms without command
+production/publication, and 500 ms without logging progress. These are adjustable
+operational timeouts, not PACE-derived or hard-real-time guarantees. They tolerate
+more Jetson scheduling jitter than the previous 50/80/100 ms limits, at the cost of
+later stale-data/stall detection. Command updates remain nominally 20 ms and DDS
+publication 2 ms; widening a watchdog does not improve the achieved sample rate.
+The recording validator uses the same state/publication gap limits. Keep the
+recorded timing diagnostics when assessing data quality for offline fitting.
+
+Trajectory generation runs in the calling thread. DDS publication, disk logging
+and watchdog checks run in separate ``sysid-publisher``, ``sysid-journal`` and
+``sysid-watchdog`` threads; emergency shutdown is dispatched in ``sysid-stop``.
+The bounded logging queue avoids waiting for disk in the command path. These
+Python threads still share the GIL. Collection runs cyclic garbage collection
+before opening DDS, defers automatic cyclic GC during the active loop, and
+restores the caller's GC setting after shutdown on both success and failure.
+Reference counting remains active; cyclic garbage can accumulate until shutdown.
+This avoids long scans of growing recording buffers during motion but does not
+guarantee real-time scheduling. Gains/limits are resolved once per guard/processor
+and FF interpolation shares one time-grid lookup across joints; these changes
+preserve the existing numerical checks and trajectory specification.
+
 Desired velocity remains zero, even for a moving target (do not substitute the
 trajectory derivative). Publication repeats processed commands at its own rate.
 Safety rejection precedes serialization; float32 transport fields are read back
@@ -182,7 +264,20 @@ The session's initial measured q anchors startup and return targets continuously
 between trials; each replay still initializes from its own measured initial q/dq.
 
 Normal collection allocates ``--session`` and ``--session-index`` automatically.
-For indices 0,1,2,3,
+The default Go2 protocol now uses ``order="random"`` and ``order_seed=2302``.
+Each session shuffles the four gain/excitation combinations without replacement;
+every combination still appears exactly once per waveform block. A dedicated
+PCG64 generator is seeded through NumPy SeedSequence with ``[order_seed,
+session_index]``. Order is reproducible for a session, including previews and
+concurrent allocation; the final reserved index determines the actual order.
+Metadata records the method, seed, RNG, index, ordinal and complete condition
+order. This RNG is independent of the feedforward waveform seed and does not
+change gains, waveforms, or durations. Random orders can repeat by chance and do
+not guarantee balance across a short sequence of sessions. Keep the same protocol
+seed and dataset root to reproduce the sequence; no CLI changes are needed.
+
+For deterministic counterbalancing, use ``order="williams"`` and omit
+``order_seed`` in a protocol copy. For indices 0,1,2,3,
 the Williams design uses orders [0,1,3,2], [1,2,0,3], [2,3,1,0], [3,0,2,1], with
 conditions numbered by the protocol's profile order and position_only/position_ff.
 Across this four-session cycle, each condition occupies every ordinal position
@@ -260,7 +355,15 @@ not automatically rewrite or relabel legacy recordings.
 
 A bounded queue hands copied callback/publication packets to a daemon JSONL
 writer. Only that writer opens/writes/flushes/closes the journal; no disk operation
-holds the shared state/command lock. Queue overflow, write failure, blocked writes
+holds the shared state/command lock. The writer batches at most 64 packets with
+up to 10 ms of intentional batching latency (less for shorter configured timeouts),
+then serializes, writes and flushes once per batch. Original packet order and
+timestamps are preserved. The oldest unwritten packet remains watchdog-visible
+throughout all stages; batching does not reset its timeout. Timeout messages report
+queue depth, writer stage and progress, and successful NPZ metadata includes
+batch counts and maximum enqueue-to-flush age. A process crash can lose an
+unflushed batch; partial journals remain invalid for fitting.
+Queue overflow, write failure, blocked writes
 or drain timeout invalidate the entire session and latch stop. The watchdog dispatches stop
 independently of disk, trajectory production and DDS publication. Shutdown joins
 are bounded; a blocked OS/transport still requires the physical power cut.
@@ -534,7 +637,7 @@ counter/status ledger is ``DATASET_ROOT/SOURCE/robot_ROBOT-SLUG-SHA256/.sessions
 Keep the dataset root and ``--robot-id`` unchanged across repeated sessions of the
 same physical robot. Dry-run and IsaacLab datasets each have their own counters;
 neither advances the hardware index. Recordings retain session ID/index, the full
-Williams schedule and a reference to this ledger in their metadata.
+resolved condition schedule and a reference to this ledger in their metadata.
 
 The ledger records ``reserved``, ``completed`` or ``aborted`` for each invocation.
 An index is durably reserved before recording or transport begins and is never

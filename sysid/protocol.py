@@ -31,12 +31,15 @@ def trial_config(c, trial):
         "settle_s",
         "amplitude",
         "phase",
+        "center_offset",
     }
     if unknown:
         raise ValueError(f"Unknown position trial settings: {unknown}")
     for key, value in position.items():
-        if key in ("amplitude", "phase"):
-            result["excitation_amplitude" if key == "amplitude" else "phase"] = value
+        if key in ("amplitude", "phase", "center_offset"):
+            target = {"amplitude": "excitation_amplitude", "phase": "phase",
+                      "center_offset": "excitation_center_offset"}[key]
+            result[target] = value
         else:
             result["excitation"][key] = value
     return validate_config(result)
@@ -68,14 +71,28 @@ def expand_protocol(c, protocol, session_index=0, allow_incomplete=False):
         or any(p not in c["gain_profiles"] for p in profiles)
     ):
         raise ValueError("Invalid protocol gain profiles")
-    if protocol.get("order", "williams") != "williams":
-        raise ValueError("Supported counterbalancing order: williams")
+    method = protocol.get("order", "williams")
+    if method not in ("williams", "random"):
+        raise ValueError("Supported protocol orders: williams, random")
     if set(profiles) != set(c["gain_profiles"]) and not allow_incomplete:
         raise ValueError(
             "Incomplete protocol conditions; explicit --allow-incomplete required"
         )
     conditions = [(p, m) for p in profiles for m in MODES]
     order = counterbalanced_order(len(conditions), session_index)
+    schedule_extra = {}
+    if method == "random":
+        seed = protocol.get("order_seed")
+        if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
+            raise ValueError("Random protocol order requires a nonnegative integer order_seed")
+        # Use the reserved session index, not process/global RNG state. Preview,
+        # concurrent allocation and replay of the same session agree exactly.
+        entropy = [seed, session_index]
+        rng = np.random.Generator(np.random.PCG64(np.random.SeedSequence(entropy)))
+        order = rng.permutation(len(conditions)).tolist()
+        schedule_extra = dict(order_seed=seed, seed_entropy=entropy, rng="PCG64")
+    elif "order_seed" in protocol:
+        raise ValueError("order_seed is only used with random protocol order")
     result, ids = [], set()
     for pair in protocol["pairs"]:
         if set(pair) - {"id", "kind", "joints", "position", "feedforward", "condition"}:
@@ -99,10 +116,11 @@ def expand_protocol(c, protocol, session_index=0, allow_incomplete=False):
                 gain_profile=profile,
                 excitation_mode=mode,
                 schedule=dict(
-                    method="williams",
+                    method=method,
                     session_index=session_index,
                     ordinal=ordinal,
                     condition_order=[condition_key(*conditions[j]) for j in order],
+                    **schedule_extra,
                 ),
             )
             if mode == "position_only":

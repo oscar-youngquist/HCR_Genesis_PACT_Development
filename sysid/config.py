@@ -6,6 +6,7 @@ from pathlib import Path
 import hashlib
 from copy import deepcopy
 import json
+import xml.etree.ElementTree as ET
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -76,7 +77,60 @@ def permutation(source, target):
 
 
 def load_config(path=DEFAULT_CONFIG):
-    return validate_config(json.loads(Path(path).read_text()))
+    c = json.loads(Path(path).read_text())
+    if c.get("physical_limits_source") == "urdf":
+        for key, values in urdf_limits(c).items():
+            if key in c and not np.array_equal(c[key], values):
+                raise ValueError(f"{key} disagrees with URDF limits")
+            c[key] = values
+    return validate_config(c)
+
+
+def urdf_limits(c):
+    """Resolve physical limits by canonical joint name from the replay asset.
+
+    URDF angles are already in canonical model coordinates. sign/offset map raw
+    motor telemetry into that frame and must not be applied a second time here.
+    """
+    asset = Path(c["asset_path"])
+    if not asset.is_absolute():
+        asset = ROOT / asset
+    joints = {}
+    for joint in ET.parse(asset).getroot().findall("joint"):
+        name = joint.get("name")
+        if name in joints:
+            raise ValueError(f"Duplicate URDF joint: {name}")
+        joints[name] = joint
+    result = {k: [] for k in ("q_min", "q_max", "velocity_limit", "motor_velocity_limit", "effort_limit", "ff_limit")}
+    for name in c["joint_names"]:
+        joint = joints.get(name)
+        if joint is None or joint.get("type") != "revolute" or joint.find("limit") is None:
+            raise ValueError(f"URDF requires a bounded revolute joint: {name}")
+        try:
+            lo, hi, speed, effort = [float(joint.find("limit").attrib[k])
+                                     for k in ("lower", "upper", "velocity", "effort")]
+        except (KeyError, ValueError) as exc:
+            raise ValueError(f"Invalid URDF limits for {name}") from exc
+        if not np.isfinite([lo, hi, speed, effort]).all() or lo >= hi or speed <= 0 or effort <= 0:
+            raise ValueError(f"Invalid URDF limits for {name}")
+        for key, value in zip(result, (lo, hi, speed, speed, effort, effort)):
+            result[key].append(value)
+    return result
+
+
+def check_position(c, q, label="Position limit"):
+    """Check canonical encoder positions against hardware bounds, not chirp amplitude."""
+    q = np.asarray(q, dtype=float)
+    if q.shape != (len(c["joint_names"]),) or not np.isfinite(q).all():
+        raise ValueError(f"{label}: invalid joint positions")
+    lo, hi = np.asarray(c["q_min"]), np.asarray(c["q_max"])
+    bad = np.flatnonzero((q < lo) | (q > hi))
+    if len(bad):
+        detail = "; ".join(
+            f"{c['joint_names'][i]}={q[i]:.6f} rad outside [{lo[i]:.6f}, {hi[i]:.6f}]"
+            for i in bad
+        )
+        raise ValueError(f"{label}: {detail}")
 
 
 def validate_config(c):
@@ -86,6 +140,13 @@ def validate_config(c):
     n = len(names)
     if not n or len(set(names)) != n:
         raise ValueError("Empty or duplicate joints")
+    source = c.get("physical_limits_source", "configured")
+    if source not in ("configured", "urdf"):
+        raise ValueError("Unknown physical_limits_source")
+    if source == "urdf":
+        for key, values in urdf_limits(c).items():
+            if key not in c or not np.array_equal(c[key], values):
+                raise ValueError(f"{key} disagrees with URDF limits")
     for key in (
         "motor_ids",
         "sign",
@@ -110,13 +171,21 @@ def validate_config(c):
         raise ValueError("Only +/-1 sign conventions are supported")
     lo, hi, home = (np.array(c[k]) for k in ("q_min", "q_max", "home"))
     amp = np.array(c["excitation_amplitude"])
+    center_offset = np.asarray(c.get("excitation_center_offset", [0.0] * n), dtype=float)
+    if center_offset.shape != (n,) or not np.isfinite(center_offset).all():
+        raise ValueError(f"excitation_center_offset must contain {n} finite values")
     if (
         np.any(lo >= hi)
-        or np.any(home - amp < lo)
-        or np.any(home + amp > hi)
+        or np.any(home < lo)
+        or np.any(home > hi)
+        or np.any(home + center_offset - amp < lo)
+        or np.any(home + center_offset + amp > hi)
         or np.any(amp < 0)
     ):
-        raise ValueError("Excitation leaves configured position envelope")
+        raise ValueError("Excitation leaves configured position envelope (hardware limits)")
+    tolerance = c.get("startup_position_tolerance_rad", 0.15)
+    if not np.isscalar(tolerance) or not np.isfinite(tolerance) or tolerance <= 0:
+        raise ValueError("startup_position_tolerance_rad must be finite and positive")
     for k in ("velocity_limit", "motor_velocity_limit", "effort_limit"):
         if np.any(np.array(c[k]) <= 0):
             raise ValueError(f"{k} must be positive")

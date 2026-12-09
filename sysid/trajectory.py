@@ -5,7 +5,7 @@
 """PACE linear-chirp phase adapted without robot-specific topology."""
 from copy import deepcopy
 import numpy as np
-from .config import gains, gain_profile
+from .config import gains, gain_profile, check_position
 
 
 def smooth(u):
@@ -21,6 +21,9 @@ class Excitation:
         selected = trial.get("joints", selected)
         kind = trial.get("kind", kind)
         self.c, self.initial, self.kind = c, np.asarray(initial), kind
+        self.center_offset = np.asarray(
+            c.get("excitation_center_offset", [0.0] * len(c["joint_names"])), dtype=float
+        )
         self.selected = c["joint_names"] if selected is None else selected
         if not self.selected or not set(self.selected) <= set(c["joint_names"]):
             raise ValueError("Unknown/empty selected joints")
@@ -81,7 +84,8 @@ class Excitation:
             kind=kind,
             joints=list(self.selected),
             position=dict(
-                c["excitation"], amplitude=c["excitation_amplitude"], phase=c["phase"]
+                c["excitation"], amplitude=c["excitation_amplitude"], phase=c["phase"],
+                center_offset=self.center_offset.tolist(),
             ),
             feedforward=ff,
             initial_q=self.initial.tolist(),
@@ -138,6 +142,34 @@ class Excitation:
                 "Trajectory exceeds velocity limits; reduce amplitude/frequency"
             )
 
+    def bind_initial(self, initial):
+        """Bind live startup/return endpoints without rebuilding waveform tables."""
+        check_position(self.c, initial, "Initial hardware position limit")
+        initial = np.asarray(initial, dtype=float)
+        # A quintic monotone ramp stays between its endpoints. Its analytic
+        # peak speed is 1.875 * distance / duration, for both startup and return.
+        if np.any(
+            1.875 * np.abs(np.asarray(self.c["home"]) - initial)
+            / self.c["excitation"]["ramp_s"] > self.c["velocity_limit"]
+        ):
+            raise ValueError("Measured startup/return exceeds velocity limit")
+        self.initial = initial.copy()
+        self.spec["initial_q"] = initial.tolist()
+
+    def check_startup(self, measured_q):
+        """Do not begin excitation unless every joint reached the nominal stance."""
+        check_position(self.c, measured_q, "Startup hardware position limit")
+        error = np.abs(np.asarray(measured_q) - self.c["home"])
+        tolerance = self.c.get("startup_position_tolerance_rad", 0.15)
+        bad = np.flatnonzero(error > tolerance)
+        if len(bad):
+            detail = "; ".join(
+                f"{self.c['joint_names'][i]} error={error[i]:.6f} rad" for i in bad
+            )
+            raise ValueError(
+                f"Nominal stance not reached (tolerance {tolerance} rad): {detail}"
+            )
+
     def at(self, t):
         c, e = self.c, self.c["excitation"]
         home = np.array(c["home"])
@@ -161,15 +193,17 @@ class Excitation:
             (duration - u) / min(ramp, duration / 2)
         )
         wave = np.sin(phase) * envelope * self.mask
+        # All joints share the same FF time grid: locate the interval once.
+        # This is the same piecewise-linear interpolation as np.interp per joint.
+        index = min(max(int(np.searchsorted(self.ff_times, u, side="right")) - 1, 0),
+                    len(self.ff_times) - 2)
+        fraction = min(max((u - self.ff_times[index]) /
+                           (self.ff_times[index + 1] - self.ff_times[index]), 0.0), 1.0)
+        ff = self.ff_values[index] + fraction * (self.ff_values[index + 1] - self.ff_values[index])
         return (
-            home + np.array(c["excitation_amplitude"]) * wave,
-            np.array(
-                [
-                    np.interp(u, self.ff_times, self.ff_values[:, j])
-                    for j in range(len(home))
-                ]
-            )
-            * self.mask,
+            home + np.array(c["excitation_amplitude"]) * wave
+            + self.center_offset * envelope * self.mask,
+            ff * self.mask,
         )
 
 
@@ -178,14 +212,14 @@ class CommandProcessor:
 
     def __init__(self, c, initial):
         self.c, self.last = c, np.array(initial, dtype=float)
+        self.gains = gains(c)
 
     def update(self, q, ff):
         c = self.c
         q = c["filter_alpha"] * np.array(q) + (1 - c["filter_alpha"]) * self.last
         if not np.isfinite(q).all() or not np.isfinite(ff).all():
             raise ValueError("Nonfinite command")
-        if np.any(q < c["q_min"]) or np.any(q > c["q_max"]):
-            raise ValueError("Position limit")
+        check_position(c, q)
         if np.any(
             np.abs(q - self.last)
             > np.array(c["velocity_limit"]) * c["timing"]["command_dt"] + 1e-8
@@ -197,7 +231,7 @@ class CommandProcessor:
         return dict(
             q_des=q,
             dq_des=np.zeros_like(q),
-            kp=gains(c)["kp"],
-            kd=gains(c)["kd"],
+            kp=self.gains["kp"].copy(),
+            kd=self.gains["kd"].copy(),
             tau_ff=np.array(ff),
         )

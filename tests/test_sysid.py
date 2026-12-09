@@ -30,6 +30,7 @@ from sysid.analysis import sample_ensemble, sensitivity
 def cfg():
     # Artificial two-joint contract; no additional physical robot is implemented.
     c = load_config()
+    c.pop("physical_limits_source")  # This fixture is not the Go2 URDF.
     old = c["joint_names"]
     c["joint_names"] = ["axis_z", "axis_a"]
     for key, value in list(c.items()):
@@ -38,6 +39,9 @@ def cfg():
     c["motor_ids"] = [5, 2]
     c["sign"] = [-1, 1]
     c["phase"] = [0, 1]
+    c["excitation_center_offset"] = [0.0, 0.0]
+    c["velocity_limit"] = [4.0, 4.0]
+    c["ff_limit"] = [1.0, 1.0]
     c["excitation"].update(duration=0.12, ramp_s=0.12, settle_s=0.0, f0=0.1, f1=0.5)
     c["excitation_amplitude"] = [0.005, 0.005]
     for key, spec in c["parameters"].items():
@@ -97,6 +101,61 @@ def test_non12_parameter_groups(cfg):
     assert p["armature"].shape == (1, 2)
     assert permutation(["axis_a", "axis_z"], cfg["joint_names"]) == [1, 0]
     np.testing.assert_allclose(s.decode(s.encode(s.nominal)), s.nominal)
+
+
+def test_go2_hardware_limits_and_nominal_startup():
+    c = load_config()
+    np.testing.assert_array_equal(c["q_min"], [-1.0472, -1.5708, -2.7227] * 2 + [-1.0472, -0.5236, -2.7227] * 2)
+    np.testing.assert_array_equal(c["q_max"], [1.0472, 3.4907, -0.83776] * 2 + [1.0472, 4.5379, -0.83776] * 2)
+    initial = np.asarray(c["home"]).copy()
+    initial[9] = -0.574655  # Recorded rear-left hip: outside old collection box.
+    trajectory = Excitation(c, c["home"], selected=["FR_thigh_joint"])
+    trajectory.bind_initial(initial)
+    processor = CommandProcessor(c, initial)
+    end = c["excitation"]["ramp_s"] + c["excitation"]["settle_s"]
+    for t in np.arange(0, end + 1e-9, c["timing"]["command_dt"]):
+        q, ff = trajectory.at(t)
+        cmd = processor.update(q, ff)
+        assert not np.any(ff)
+        SafetyGuard(c).check(t, dict(t=t, q=q, dq=np.zeros(12)), t, cmd)
+    np.testing.assert_allclose(q, c["home"])
+    trajectory.check_startup(q)
+    with pytest.raises(ValueError, match="Nominal stance not reached.*RL_hip_joint"):
+        trajectory.check_startup(initial)
+    np.testing.assert_allclose(trajectory.at(trajectory.duration)[0], initial)
+    for j, name in enumerate(c["joint_names"]):
+        for key, delta in (("q_min", -1e-5), ("q_max", 1e-5)):
+            invalid = np.asarray(c["home"]).copy()
+            invalid[j] = c[key][j] + delta
+            with pytest.raises(ValueError, match=name):
+                trajectory.bind_initial(invalid)
+            with pytest.raises(ValueError, match=name):
+                CommandProcessor(c, invalid).update(invalid, np.zeros(12))
+            cmd = CommandProcessor(c, c["home"]).update(c["home"], np.zeros(12))
+            with pytest.raises(RuntimeError, match=name):
+                SafetyGuard(c).check(0, dict(t=0, q=invalid, dq=np.zeros(12)), 0, cmd)
+
+
+def test_vectorized_feedforward_matches_per_joint_interpolation():
+    c = load_config()
+    trajectory = Excitation(c, c["home"], feedforward=0.5)
+    start = c["excitation"]["ramp_s"] + c["excitation"]["settle_s"]
+    samples = np.r_[trajectory.ff_times, np.random.default_rng(42).uniform(
+        0, c["excitation"]["duration"], 100)]
+    for u in samples:
+        _, actual = trajectory.at(start + u)
+        expected = [np.interp(u, trajectory.ff_times, trajectory.ff_values[:, j])
+                    for j in range(len(c["joint_names"]))]
+        np.testing.assert_allclose(actual, expected, atol=1e-14, rtol=1e-12)
+
+
+def test_cached_command_gains_do_not_alias_returned_packets(cfg):
+    processor = CommandProcessor(cfg, cfg["home"])
+    first = processor.update(cfg["home"], [0, 0])
+    first["kp"][:] = 0
+    first["kd"][:] = 0
+    second = processor.update(cfg["home"], [0, 0])
+    assert np.all(second["kp"] > 0) and np.all(second["kd"] > 0)
 
 
 @pytest.mark.parametrize(
@@ -378,6 +437,24 @@ def test_hardware_authorization(tmp_path):
         hardware_authorization(True, "serial", True, "eth0", tmp_path / "stop")
 
 
+@pytest.mark.parametrize(
+    "state_age,command_age,error",
+    [(0.10, 0.10, None), (0.14, 0.24, None),
+     (0.151, 0.10, "state"), (0.10, 0.251, "command"),
+     (-0.001, 0.10, "state"), (0.10, -0.001, "command")],
+)
+def test_go2_widened_watchdog_boundaries(state_age, command_age, error):
+    c = load_config()
+    command = CommandProcessor(c, c["home"]).update(c["home"], np.zeros(12))
+    state = dict(t=1.0 - state_age, q=c["home"], dq=np.zeros(12))
+    guard = SafetyGuard(c)
+    if error:
+        with pytest.raises(RuntimeError, match=f"{error} timestamp: age=.*limit="):
+            guard.check(1.0, state, 1.0 - command_age, command)
+    else:
+        guard.check(1.0, state, 1.0 - command_age, command)
+
+
 def test_cma_resume_and_evaluated_pair(cfg, record, tmp_path):
     pytest.importorskip("cmaes")
     from sysid.optim import fit
@@ -607,7 +684,7 @@ def test_fixture_motion_guard(cfg):
         g.check(1.01, state, 1.0, cmd)
 
 
-def test_go2_configuration_matches_nominal_urdf():
+def test_go2_excitation_and_motor_configuration_match_nominal_urdf():
     import xml.etree.ElementTree as ET
     from sysid.config import ROOT
 
@@ -621,14 +698,20 @@ def test_go2_configuration_matches_nominal_urdf():
     assert set(c["joint_names"]) == set(joints)
     for i, name in enumerate(c["joint_names"]):
         limit = joints[name].attrib
+        # Hardware ranges are supplied independently of the nominal simulation
+        # asset. Require the planned chirp, not the full hardware ROM, to fit it.
         assert (
             float(limit["lower"])
-            <= c["q_min"][i]
-            < c["q_max"][i]
+            <= c["home"][i] + c["excitation_center_offset"][i] - c["excitation_amplitude"][i]
+            < c["home"][i] + c["excitation_center_offset"][i] + c["excitation_amplitude"][i]
             <= float(limit["upper"])
         )
         assert c["motor_velocity_limit"][i] == float(limit["velocity"])
+        assert c["velocity_limit"][i] == float(limit["velocity"])
         assert c["effort_limit"][i] == float(limit["effort"])
+        assert c["ff_limit"][i] == float(limit["effort"])
+        assert c["q_min"][i] == float(limit["lower"])
+        assert c["q_max"][i] == float(limit["upper"])
 
 
 def test_simulator_cli_exception_cannot_exit_zero(tmp_path):
@@ -1000,10 +1083,20 @@ def test_paired_cli_preview_and_default_dry_run(cfg, tmp_path, monkeypatch):
 
 
 def test_async_journal_success_preserves_actual_packets(tmp_path):
+    import threading
     from sysid.collection import AsyncJournal
 
     failures = []
-    logger = AsyncJournal(tmp_path / "stream.jsonl", failures.append, timeout=1.0)
+    caller = threading.get_ident()
+
+    def opener():
+        assert threading.get_ident() != caller
+        assert threading.current_thread().name == "sysid-journal"
+        return (tmp_path / "stream.jsonl").open("x")
+
+    logger = AsyncJournal(
+        tmp_path / "stream.jsonl", failures.append, timeout=1.0, opener=opener
+    )
     packet = dict(
         t=1.1234,
         seq=17,
@@ -1025,11 +1118,88 @@ def test_async_journal_success_preserves_actual_packets(tmp_path):
     assert saved == dict(type="command", **original)
 
 
+def test_async_journal_batches_preserve_order_and_drain_partial_batch(tmp_path):
+    import threading
+    from sysid.collection import AsyncJournal
+
+    ready = threading.Event()
+    chunks, flushes, failures = [], [], []
+
+    class Sink:
+        def __enter__(self):
+            assert ready.wait(2)
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def write(self, text):
+            chunks.append(text)
+
+        def flush(self):
+            flushes.append(1)
+
+    journal = AsyncJournal(tmp_path / "unused", failures.append, timeout=1, opener=Sink)
+    for i in range(130):
+        assert journal.submit("command", dict(seq=i, q_des=[float(i)]))
+    ready.set()
+    assert journal.close()
+    rows = [json.loads(line) for line in "".join(chunks).splitlines()]
+    assert [r["seq"] for r in rows] == list(range(130))
+    assert [r["seq"] for r in journal.commands] == list(range(130))
+    assert journal.packets_written == 130
+    assert 1 < journal.max_batch_packets <= 64
+    assert len(flushes) == journal.batches_written < 130
+    assert not failures
+
+
+def test_async_journal_blocked_batch_flush_remains_watched(tmp_path):
+    import threading
+    import time
+    from sysid.collection import AsyncJournal
+
+    entered, release = threading.Event(), threading.Event()
+    failures = []
+
+    class Sink:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def write(self, text):
+            pass
+
+        def flush(self):
+            entered.set()
+            release.wait(2)
+
+    journal = AsyncJournal(tmp_path / "unused", failures.append, timeout=0.03, opener=Sink)
+    try:
+        assert journal.submit("command", dict(seq=0))
+        assert entered.wait(1)
+        time.sleep(0.04)
+        assert not journal.check()
+        assert "stage=flush" in failures[0]
+        assert "queued=0" in failures[0]
+        assert "written=0" in failures[0]
+    finally:
+        release.set()
+        journal.close()
+        journal.thread.join(1)
+    assert journal.failed.is_set()
+
+
 def test_collection_success_with_fake_serialized_transport(cfg, tmp_path, monkeypatch):
+    import gc
     import threading
     import time
     import sysid.adapters as adapters
     from sysid.collection import collect_hardware
+
+    caller = threading.get_ident()
+    gc_before = gc.isenabled()
 
     class Fake:
         def __init__(self, c, interface, on_state, on_stop=None):
@@ -1058,6 +1228,9 @@ def test_collection_success_with_fake_serialized_transport(cfg, tmp_path, monkey
             self.thread.start()
 
         def publish(self, cmd):
+            assert threading.get_ident() != caller
+            assert threading.current_thread().name == "sysid-publisher"
+            assert not gc.isenabled()
             return dict(
                 t=time.monotonic(),
                 write_end_t=time.monotonic(),
@@ -1084,6 +1257,7 @@ def test_collection_success_with_fake_serialized_transport(cfg, tmp_path, monkey
         feedforward=0.1,
     )
     np.testing.assert_array_equal(record.arrays["dq"][0], [0.1, -0.1])
+    assert gc.isenabled() == gc_before
     np.testing.assert_array_equal(record.arrays["q"][0], cfg["home"])
     assert record.arrays["temperature"][0].tolist() == [25, 26]
     assert record.meta["excitation_mode"] == "position_ff"
@@ -1314,8 +1488,9 @@ def test_default_cli_session_runs_four_conditions(tmp_path):
     assert all(r.meta["source"] == "dry-run-kinematic" for r in records)
 
 
+@pytest.mark.parametrize("startup_offset, follows", [(0.0, True), (0.08, True), (0.08, False)])
 def test_four_trial_hardware_orchestration_keeps_pd_active_with_fake(
-    cfg, tmp_path, monkeypatch
+    cfg, tmp_path, monkeypatch, startup_offset, follows
 ):
     """Exercise the hardware orchestration with an in-memory transport only."""
     import threading, time
@@ -1324,12 +1499,14 @@ def test_four_trial_hardware_orchestration_keeps_pd_active_with_fake(
     from sysid.protocol import expand_protocol
 
     instances = []
+    cfg["startup_position_tolerance_rad"] = 0.01
 
     class Fake:
         def __init__(self, c, interface, on_state, on_stop=None):
             self.estop = False
             self.stop_count = 0
             self.packets = []
+            self.q = np.asarray(c["home"]) + startup_offset
             self.done = threading.Event()
             self.diagnostics = dict(missed_publication_slots=0)
             instances.append(self)
@@ -1341,7 +1518,7 @@ def test_four_trial_hardware_orchestration_keeps_pd_active_with_fake(
                         dict(
                             t=time.monotonic(),
                             seq=seq,
-                            q=c["home"],
+                            q=self.q.tolist(),
                             dq=[0.0, 0.0],
                             base_quaternion_wxyz=[1, 0, 0, 0],
                         )
@@ -1361,6 +1538,8 @@ def test_four_trial_hardware_orchestration_keeps_pd_active_with_fake(
                 **{k: v.tolist() for k, v in cmd.items()},
             )
             self.packets.append(packet)
+            if follows:
+                self.q = np.asarray(cmd["q_des"]).copy()
             return packet
 
         def stop(self):
@@ -1394,6 +1573,16 @@ def test_four_trial_hardware_orchestration_keeps_pd_active_with_fake(
             )
         )
     tc, meta, spec, out = jobs[0]
+    if not follows:
+        with pytest.raises(RuntimeError, match="Nominal stance not reached"):
+            collect_hardware(
+                tc, meta, out, "fake", tmp_path / "estop",
+                enabled=True, fixture_confirmed=True, trial=spec, session_trials=jobs,
+            )
+        assert instances[0].stop_count == 1
+        assert not list(tmp_path.glob("*.npz"))
+        assert all(not np.any(p["tau_ff"]) for p in instances[0].packets)
+        return
     rs = collect_hardware(
         tc,
         meta,
