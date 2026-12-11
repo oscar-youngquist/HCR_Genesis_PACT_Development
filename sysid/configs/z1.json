@@ -1,0 +1,75 @@
+{
+  "version": 1,
+  "model_version": "z1-fixed-base-fixed-gripper-v1",
+  "robot_type": "Z1",
+  "asset_path": "sysid/assets/z1_fixed.urdf",
+  "joint_names": ["z1_waist", "z1_shoulder", "z1_elbow", "z1_wrist_angle", "z1_forearm_roll", "z1_wrist_rotate"],
+  "motor_ids": [0, 1, 2, 3, 4, 5],
+  "sign": [1, 1, 1, 1, 1, 1],
+  "offset": [0, 0, 0, 0, 0, 0],
+  "home": [0, 1.48, -0.63, -0.84, 0, 1.57],
+  "excitation_amplitude": [0.05, 0.05, 0.05, 0.05, 0.05, 0.05],
+  "excitation_center_offset": [0, 0, 0, 0, 0, 0],
+  "phase": [0, 1.0471975512, 2.0943951024, 3.1415926536, 4.1887902048, 5.2359877560],
+  "physical_limits_source": "urdf",
+  "units": {"q": "rad", "dq": "rad/s", "effort": "N m", "time": "s"},
+  "fixed_base": {"position": [0, 0, 1], "quaternion_wxyz": [1, 0, 0, 0]},
+  "timing": {"physics_dt": 0.002, "command_dt": 0.02, "publish_dt": 0.002, "state_timeout": 0.15, "command_timeout": 0.25},
+  "filter_alpha": 1,
+  "desired_velocity": "zero",
+  "excitation": {"f0": 0.1, "f1": 1, "duration": 18, "ramp_s": 3, "settle_s": 2},
+  "transport": {
+    "kind": "unitree_z1_controller_sdk",
+    "adapter": "z1_sdk_udp",
+    "sdk_revision": "f1af2b42f2a39a5010946e049ad3fe324e2e6f06",
+    "controller_revision": "639bb773bd11b0e8495faf40eadc9e8eb8bc8400",
+    "gain_units": "legacy_25.6_0.0128",
+    "target_ip": "127.0.0.1",
+    "target_port": 8071,
+    "local_port": 8072,
+    "startup_timeout_s": 3,
+    "temperature_limit_c": 70,
+    "gripper_position": 0,
+    "gripper_tolerance_rad": 0.03,
+    "gripper_kp": 40,
+    "gripper_kd": 0.8
+  },
+  "parameters": {
+    "armature": {"unit": "kg m^2", "groups": [
+      {"name": "waist", "joints": ["z1_waist"], "bounds": [0, 0.08], "nominal": 0},
+      {"name": "shoulder", "joints": ["z1_shoulder"], "bounds": [0, 0.08], "nominal": 0},
+      {"name": "elbow", "joints": ["z1_elbow"], "bounds": [0, 0.08], "nominal": 0},
+      {"name": "wrist_angle", "joints": ["z1_wrist_angle"], "bounds": [0, 0.08], "nominal": 0},
+      {"name": "forearm_roll", "joints": ["z1_forearm_roll"], "bounds": [0, 0.08], "nominal": 0},
+      {"name": "wrist_rotate", "joints": ["z1_wrist_rotate"], "bounds": [0, 0.08], "nominal": 0}
+    ]},
+    "damping": {"unit": "N m s/rad", "groups": [
+      {"name": "waist", "joints": ["z1_waist"], "bounds": [0, 2], "nominal": 0},
+      {"name": "shoulder", "joints": ["z1_shoulder"], "bounds": [0, 2], "nominal": 0},
+      {"name": "elbow", "joints": ["z1_elbow"], "bounds": [0, 2], "nominal": 0},
+      {"name": "wrist_angle", "joints": ["z1_wrist_angle"], "bounds": [0, 2], "nominal": 0},
+      {"name": "forearm_roll", "joints": ["z1_forearm_roll"], "bounds": [0, 2], "nominal": 0},
+      {"name": "wrist_rotate", "joints": ["z1_wrist_rotate"], "bounds": [0, 2], "nominal": 0}
+    ]},
+    "friction": {"unit": "N m", "groups": [
+      {"name": "waist", "joints": ["z1_waist"], "bounds": [0, 2], "nominal": 0},
+      {"name": "shoulder", "joints": ["z1_shoulder"], "bounds": [0, 2], "nominal": 0},
+      {"name": "elbow", "joints": ["z1_elbow"], "bounds": [0, 2], "nominal": 0},
+      {"name": "wrist_angle", "joints": ["z1_wrist_angle"], "bounds": [0, 2], "nominal": 0},
+      {"name": "forearm_roll", "joints": ["z1_forearm_roll"], "bounds": [0, 2], "nominal": 0},
+      {"name": "wrist_rotate", "joints": ["z1_wrist_rotate"], "bounds": [0, 2], "nominal": 0}
+    ]},
+    "delay": {"unit": "s", "groups": [
+      {"name": "all", "joints": ["z1_waist", "z1_shoulder", "z1_elbow", "z1_wrist_angle", "z1_forearm_roll", "z1_wrist_rotate"], "bounds": [0, 0.04], "nominal": 0}
+    ]}
+  },
+  "mode_weights": {"position_only": 1, "position_ff": 1},
+  "gain_profiles": {"deployment": {"kp": [40, 60, 40, 40, 40, 40], "kd": [0.8, 1.4, 0.8, 0.8, 0.8, 0.8]}},
+  "default_gain_profile": "deployment",
+  "deployment_gain_profile": "deployment",
+  "gain_profile_weights": {"deployment": 1},
+  "default_protocol": "sysid/configs/z1_paired.json",
+  "startup_position_tolerance_rad": 0.15,
+  "logging": {"queue_capacity": 2048, "write_timeout_s": 0.5, "drain_timeout_s": 2},
+  "convergence": {"window": 10, "minimum_generations": 30, "relative_improvement": 0.001}
+}

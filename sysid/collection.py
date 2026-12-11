@@ -717,14 +717,24 @@ def record_packets(c, meta, states, commands, journal_path, diagnostics):
         "temperature",
         "voltage",
         "tau_est",
+        "fsm_state",
+        "gripper_q",
+        "gripper_dq",
+        "gripper_tau_est",
     ):
         if states and all(key in s for s in states):
             a[key] = np.array([s[key] for s in states])
     if len(states) < 2:
         raise RuntimeError("Insufficient state history; journal retained")
+    orientation = states[0].get("base_quaternion_wxyz")
+    if orientation is None and c["transport"]["adapter"] != "z1_sdk_udp":
+        raise RuntimeError("Missing measured fixture orientation")
     meta = dict(
         meta,
-        fixed_base_quaternion_wxyz=states[0]["base_quaternion_wxyz"],
+        # Z1 SDK has no base IMU. Keep fixture geometry explicit, not fabricated telemetry.
+        fixed_base_quaternion_wxyz=(orientation if orientation is not None
+                                   else c["fixed_base"]["quaternion_wxyz"]),
+        fixture_orientation_source="measured" if orientation is not None else "configured_unmeasured",
         journal=str(journal_path),
         transport_diagnostics=diagnostics,
         published_ff_integral_Nm_s=np.sum(

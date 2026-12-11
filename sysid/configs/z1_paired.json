@@ -1,0 +1,10 @@
+{
+  "version": 2,
+  "pairs": [{"id": "coordinated", "kind": "chirp", "feedforward": {
+    "amplitude": 0.5, "f0": 0.7, "f1": 1.5, "phase": 0.4,
+    "seed": 2301, "slew_limit": 3
+  }}],
+  "gain_profiles": ["deployment"],
+  "order": "random",
+  "order_seed": 2302
+}

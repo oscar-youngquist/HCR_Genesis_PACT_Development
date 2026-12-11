@@ -152,15 +152,11 @@ Z1 extension boundary
 The session, waveform, recording and optimizer code is joint-count independent;
 parameter groups and known gains may be per joint. B1 UDP deliberately rejects
 Z1/B1Z1 or partial B1 motor mappings. It must never send arm commands into spare
-B1 motor slots. Z1 hardware collection is NOT implemented in this port.
-
-Before adding it: verify the Z1 SDK's q/dq/tau and gain semantics, gripper units,
-joint signs/offsets and stop behavior; choose fixed-base arm-only or mounted
-B1Z1 identification; explicitly specify unexcited joint holding and all measured
-joints; use the corrected Z1 asset/frame conventions and verify inertia/limits.
-The current replay backend requires every articulation joint in the contract;
-selective excitation is supported, silently omitting an attached arm is not.
-No fabricated Z1 gains, motor IDs, transport, or fitted parameters are supplied.
+B1 motor slots. Z1 now has a separate controller-SDK adapter and fixed-base
+arm model, with two 30-second trials. See ``docs/z1_sysid.rst`` for configuration,
+gain-unit conventions, hardware precautions, fitting and validation status.
+Mobile B1Z1 identification is not implemented; do not pool separate B1 and Z1
+sessions or assume that an attached/moving arm is absent from B1 dynamics.
 
 Validation
 ----------
