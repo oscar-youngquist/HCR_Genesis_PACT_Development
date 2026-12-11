@@ -1,0 +1,27 @@
+{
+  "deployment_root": "/home/oyoungquist/Research/LearningWBIC/go2sim2sim",
+  "revision": "Unavailable: inspected deployment directory has no Git metadata; exact file hashes below",
+  "files": {
+    "go2_deploy/include/robot_controller.hpp": "e894c4620fccb4977833b62c9496d4660694f971a3b1e19e01023ceb0ccabd03",
+    "go2_deploy/include/robot_interface.hpp": "1a953becdf354050d154898313f6906f7fb3a6a1321fc5f1e3fb31ad3a5f35dc",
+    "go2_deploy/include/user_controller.hpp": "ca8d0375f1f7fbbeeec060fdebb2db7a6de9f0a7485ca61f5fc8712626142e44",
+    "go2_deploy/params/simple_rl_config.yaml": "c22ac5d20d96a7fe72e171bf20ccb9b97901e3dc6e9618dce84fac77d2ce315a"
+  },
+  "contract": {
+    "command_update_hz": 50,
+    "publication_hz": 500,
+    "state_hz": 500,
+    "kp": 20,
+    "kd": 0.5,
+    "desired_velocity": "zero",
+    "filter": "none",
+    "motor_order": "FR FL RR RL; hip thigh calf",
+    "transport": "Unitree SDK2 DDS LowCmd/LowState with CRC",
+    "topics": [
+      "rt/lowcmd",
+      "rt/lowstate"
+    ],
+    "motor_mode": 1
+  },
+  "other_reviewed": "Genesis_Development/go2_rl_gym/deploy/deploy_real uses SDK2 Python but publishes in its 50 Hz policy loop; the C++ transport contract is selected here. HCR deployments/nov29 is a policy/controller handoff, not a live DDS transport."
+}

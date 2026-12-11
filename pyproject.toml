@@ -18,6 +18,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+sysid = ["numpy>=1.24", "cmaes==0.12.0", "matplotlib>=3.7", "tensorboard>=2.14"]
 isaacgym = [
     "torch==2.4.1+cu121",
     'torchvision==0.19.1+cu121',
@@ -48,4 +49,15 @@ isaaclab = [
 ]
 
 [tool.setuptools]
-packages = ['rsl_rl', 'resources', 'legged_gym']
+packages = ['rsl_rl', 'resources', 'legged_gym', 'sysid', 'sysid.adapters']
+
+[tool.setuptools.package-data]
+sysid = ['configs/*.json']
+
+[tool.setuptools.data-files]
+"share/hcr-sysid/pace" = [
+    "third_party/pace/LICENSE",
+    "third_party/pace/NOTICE",
+    "third_party/pace/README.rst",
+    "third_party/pace/SOURCE_MANIFEST.json",
+]

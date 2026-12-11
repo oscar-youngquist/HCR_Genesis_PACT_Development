@@ -1,0 +1,361 @@
+{
+  "version": 1,
+  "model_version": "b1-fixed-torso-v1",
+  "robot_type": "B1",
+  "asset_path": "resources/robots/b1/urdf/b1_genesis.urdf",
+  "joint_names": [
+    "FR_hip_joint",
+    "FR_thigh_joint",
+    "FR_calf_joint",
+    "FL_hip_joint",
+    "FL_thigh_joint",
+    "FL_calf_joint",
+    "RR_hip_joint",
+    "RR_thigh_joint",
+    "RR_calf_joint",
+    "RL_hip_joint",
+    "RL_thigh_joint",
+    "RL_calf_joint"
+  ],
+  "motor_ids": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11
+  ],
+  "sign": [
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1
+  ],
+  "offset": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+  ],
+  "home": [
+    -0.15,
+    0.67,
+    -1.32,
+    0.15,
+    0.67,
+    -1.32,
+    -0.15,
+    0.9,
+    -1.32,
+    0.15,
+    0.9,
+    -1.32
+  ],
+  "excitation_amplitude": [
+    0.05,
+    0.12,
+    0.12,
+    0.05,
+    0.12,
+    0.12,
+    0.05,
+    0.12,
+    0.12,
+    0.05,
+    0.12,
+    0.12
+  ],
+  "phase": [
+    0,
+    0,
+    0,
+    1.57,
+    1.57,
+    1.57,
+    3.14,
+    3.14,
+    3.14,
+    4.71,
+    4.71,
+    4.71
+  ],
+  "units": {
+    "q": "rad",
+    "dq": "rad/s",
+    "effort": "N m",
+    "time": "s"
+  },
+  "fixed_base": {
+    "position": [
+      0,
+      0,
+      1
+    ],
+    "quaternion_wxyz": [
+      1,
+      0,
+      0,
+      0
+    ]
+  },
+  "timing": {
+    "physics_dt": 0.002,
+    "command_dt": 0.02,
+    "publish_dt": 0.002,
+    "state_timeout": 0.15,
+    "command_timeout": 0.25
+  },
+  "filter_alpha": 1,
+  "desired_velocity": "zero",
+  "excitation": {
+    "f0": 0.1,
+    "f1": 1,
+    "duration": 18,
+    "ramp_s": 3,
+    "settle_s": 2
+  },
+  "transport": {
+    "kind": "unitree_legged_sdk",
+    "adapter": "b1_sdk",
+    "sdk_release": "v3.8.3",
+    "target_ip": "192.168.123.10",
+    "target_port": 8007,
+    "local_port": 8080,
+    "motor_mode": 10,
+    "estop_button_mask": 8
+  },
+  "parameters": {
+    "armature": {
+      "unit": "kg m^2",
+      "groups": [
+        {
+          "name": "hip",
+          "joints": [
+            "FR_hip_joint",
+            "FL_hip_joint",
+            "RR_hip_joint",
+            "RL_hip_joint"
+          ],
+          "bounds": [
+            0,
+            0.08
+          ],
+          "nominal": 0
+        },
+        {
+          "name": "thigh",
+          "joints": [
+            "FR_thigh_joint",
+            "FL_thigh_joint",
+            "RR_thigh_joint",
+            "RL_thigh_joint"
+          ],
+          "bounds": [
+            0,
+            0.08
+          ],
+          "nominal": 0
+        },
+        {
+          "name": "calf",
+          "joints": [
+            "FR_calf_joint",
+            "FL_calf_joint",
+            "RR_calf_joint",
+            "RL_calf_joint"
+          ],
+          "bounds": [
+            0,
+            0.08
+          ],
+          "nominal": 0
+        }
+      ]
+    },
+    "damping": {
+      "unit": "N m s/rad",
+      "groups": [
+        {
+          "name": "hip",
+          "joints": [
+            "FR_hip_joint",
+            "FL_hip_joint",
+            "RR_hip_joint",
+            "RL_hip_joint"
+          ],
+          "bounds": [
+            0,
+            2
+          ],
+          "nominal": 0
+        },
+        {
+          "name": "thigh",
+          "joints": [
+            "FR_thigh_joint",
+            "FL_thigh_joint",
+            "RR_thigh_joint",
+            "RL_thigh_joint"
+          ],
+          "bounds": [
+            0,
+            2
+          ],
+          "nominal": 0
+        },
+        {
+          "name": "calf",
+          "joints": [
+            "FR_calf_joint",
+            "FL_calf_joint",
+            "RR_calf_joint",
+            "RL_calf_joint"
+          ],
+          "bounds": [
+            0,
+            2
+          ],
+          "nominal": 0
+        }
+      ]
+    },
+    "friction": {
+      "unit": "N m",
+      "groups": [
+        {
+          "name": "hip",
+          "joints": [
+            "FR_hip_joint",
+            "FL_hip_joint",
+            "RR_hip_joint",
+            "RL_hip_joint"
+          ],
+          "bounds": [
+            0,
+            2
+          ],
+          "nominal": 0
+        },
+        {
+          "name": "thigh",
+          "joints": [
+            "FR_thigh_joint",
+            "FL_thigh_joint",
+            "RR_thigh_joint",
+            "RL_thigh_joint"
+          ],
+          "bounds": [
+            0,
+            2
+          ],
+          "nominal": 0
+        },
+        {
+          "name": "calf",
+          "joints": [
+            "FR_calf_joint",
+            "FL_calf_joint",
+            "RR_calf_joint",
+            "RL_calf_joint"
+          ],
+          "bounds": [
+            0,
+            2
+          ],
+          "nominal": 0
+        }
+      ]
+    },
+    "delay": {
+      "unit": "s",
+      "groups": [
+        {
+          "name": "all",
+          "joints": [
+            "FR_hip_joint",
+            "FR_thigh_joint",
+            "FR_calf_joint",
+            "FL_hip_joint",
+            "FL_thigh_joint",
+            "FL_calf_joint",
+            "RR_hip_joint",
+            "RR_thigh_joint",
+            "RR_calf_joint",
+            "RL_hip_joint",
+            "RL_thigh_joint",
+            "RL_calf_joint"
+          ],
+          "bounds": [
+            0,
+            0.04
+          ],
+          "nominal": 0
+        }
+      ]
+    }
+  },
+  "mode_weights": {
+    "position_only": 1,
+    "position_ff": 1
+  },
+  "logging": {
+    "queue_capacity": 2048,
+    "write_timeout_s": 0.5,
+    "drain_timeout_s": 2
+  },
+  "convergence": {
+    "window": 10,
+    "minimum_generations": 30,
+    "relative_improvement": 0.001
+  },
+  "gain_profiles": {
+    "pact_100": {
+      "kp": 100,
+      "kd": 5
+    }
+  },
+  "default_gain_profile": "pact_100",
+  "deployment_gain_profile": "pact_100",
+  "gain_profile_weights": {
+    "pact_100": 1
+  },
+  "default_protocol": "sysid/configs/b1_paired.json",
+  "startup_position_tolerance_rad": 0.15,
+  "physical_limits_source": "urdf",
+  "excitation_center_offset": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+  ]
+}

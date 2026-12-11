@@ -1,0 +1,78 @@
+{
+  "status": "passed_offline_and_mocked_sdk",
+  "destination": "/home/oyoungquist/Research/Genesis_Development/HCR_legged_manip",
+  "branch": "b1z1_sys_id",
+  "tested_base_revision": "e4fe894e0759888fba76f5cc85b9f4b5de2dab39",
+  "python": "3.11.16",
+  "numpy": "2.4.6",
+  "cmaes": "0.12.0",
+  "tests": {
+    "tests": 160,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 0
+  },
+  "test_command": "PYTHONPATH=.:/tmp/hcr-sysid-deps /home/oyoungquist/.conda/envs/lr_lab_cupiqp/bin/python -m pytest -q -p no:cacheprovider tests/test_b1_sysid.py tests/test_sysid.py tests/test_sysid_sessions.py",
+  "shell_syntax": "passed: bash -n scripts/run_sysid_isaaclab.sh",
+  "python38_syntax": "passed for all sysid Python modules (not a B1 SDK binary import)",
+  "config_sha256": "f898b279905577bd1236bbb0c2fc54cd666c0247e9655b602009f7f86c6a9544",
+  "asset_sha256": "a4c5c1fa4c0c437f006ab4ef6c267f42e501e81423ee6b5a031723cb3619866b",
+  "dry_run": {
+    "preview_reserved_index": false,
+    "completed_sessions": 1,
+    "trial_count": 2,
+    "trials": [
+      {
+        "trial_id": "coordinated-pact_100-position_ff",
+        "source": "dry-run-kinematic",
+        "state_samples": 15001,
+        "command_samples": 15023,
+        "joint_count": 12,
+        "duration_s": 30.044,
+        "scheduled_duration_s": 30.0,
+        "excitation_duration_s": 18.0,
+        "sha256": "1807eab888c587a6d58746351ec4158acfd51401b0fac7ff691cd5a6b945af16",
+        "ff_peak_nm": 0.3507951384635267
+      },
+      {
+        "trial_id": "coordinated-pact_100-position_only",
+        "source": "dry-run-kinematic",
+        "state_samples": 15001,
+        "command_samples": 15023,
+        "joint_count": 12,
+        "duration_s": 30.044,
+        "scheduled_duration_s": 30.0,
+        "excitation_duration_s": 18.0,
+        "sha256": "98a4e989ec546814d9bf492bf782849759bc5f1b5912a58a62a08791f3c4754b",
+        "ff_peak_nm": 0.0
+      }
+    ],
+    "output": "/tmp/b1-sysid-two-condition-validation"
+  },
+  "hardware_executed": false,
+  "simulator_executed": false,
+  "training_changed": false,
+  "hardware_status": "Pending: no connected B1/fixture; SDK API inspected, transport tested with mocks only.",
+  "simulator_status": "Pending: both local GPUs occupied; no running jobs interrupted.",
+  "z1_status": "Future extension only: no Z1 hardware adapter or validated configuration.",
+  "initial_failures_resolved": [
+    "NumPy 2.4 removes trapz: local trapezoid compatibility import added.",
+    "Fitting tests need cmaes: reused existing /tmp/hcr-sysid-deps, no installed environment modified."
+  ],
+  "reproduce_preview": "python legged_gym/scripts/sysid/run_b1_sysid.py collect --preview --robot-id B1_SERIAL --out analysis/b1_sysid",
+  "reproduce_dry_run": "python legged_gym/scripts/sysid/run_b1_sysid.py collect --mode dry-run --robot-id B1_SERIAL --out analysis/b1_sysid",
+  "default_session": {
+    "gain_profile": "pact_100",
+    "kp": 100,
+    "kd": 5,
+    "conditions": [
+      "position_only",
+      "position_ff"
+    ],
+    "scheduled_seconds_per_trial": 30,
+    "scheduled_seconds_per_session": 60,
+    "excitation_seconds_per_trial": 18,
+    "transitions_and_settling_seconds_per_trial": 12,
+    "delay_history_preroll_excluded": true
+  }
+}

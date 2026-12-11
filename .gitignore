@@ -84,3 +84,10 @@ build
 *debug*
 resources/terrains/*.stl
 !docs/b1z1_pact_training_optimization_results.json
+
+# System-ID contracts/provenance are source; raw robot sessions are not.
+!sysid/configs/*.json
+!sysid/b1_port_provenance.json
+!third_party/pace/SOURCE_MANIFEST.json
+!docs/sysid/*.json
+/sysid/data/

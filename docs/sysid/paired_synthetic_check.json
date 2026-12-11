@@ -1,0 +1,478 @@
+{
+  "artifact_directory": "/tmp/hcr-sysid-paired-check",
+  "artifact_hashes": {
+    "config.json": "683f2d0d0ca90cc6bea2f9517fdefbd3f82078f5ff9973f64bc9699004f1fc64",
+    "export.json": "c38ab8b3ed303d0d0156f587369f16483444b6b562538663363248bc49c31e1b",
+    "final_test.json": "df783f1cabdaf9da71cc8a8be2c159062bdd5328f5eace4a0d8f47c7a4061621",
+    "model.json": "7fef6e473483f2f45e313612de59b9e97edc12f2e579a54fececf8b0f9bcf680",
+    "replay-ff.npz": "7eaf07499301297a55419378bc2949da80dcdf40b69a4630c64458ea1de25b95",
+    "smoke.json": "1ccd693816706b33c27e30d374f5389273c4f06fea1ac9dcea37f752b3f76fec",
+    "split.json": "eafb00b61f5723160247da7af6073277efa67e75d3f435fa13838d5a9bc76570"
+  },
+  "base_commit": "882e713",
+  "convergence": {
+    "assessed_converged": false,
+    "criteria": {
+      "minimum_generations": 30,
+      "relative_improvement": 0.001,
+      "window": 10
+    },
+    "generations": 2,
+    "optimizer_stop": false,
+    "recent_relative_improvement": null,
+    "status": "optimizer error unresolved; do not interpret refit spread as experimental uncertainty"
+  },
+  "final_test_ensemble_models_tested": 1,
+  "final_test_results": [
+    {
+      "condition": "phase-2",
+      "excitation_mode": "position_only",
+      "identified": {
+        "position_rmse": [
+          0.003873628835778435,
+          0.0005773307407661032,
+          0.00022742696379250455,
+          0.0038742974183255765,
+          0.0005671624828125698,
+          0.0015090521206268695,
+          0.0038738479644606382,
+          0.0005784525710667923,
+          0.00022742696379250455,
+          0.003818306590938305,
+          0.0007695708038250764,
+          0.00019401174427805987
+        ],
+        "timing_mismatch_s": [
+          0.012000000000000004,
+          0.022,
+          null,
+          0.013999999999999999,
+          0.022,
+          -0.034,
+          0.012000000000000004,
+          0.022,
+          null,
+          0.013999999999999999,
+          0.012000000000000004,
+          null
+        ],
+        "velocity_rmse": [
+          0.032721008826941504,
+          0.011180696482774897,
+          0.004126994635625531,
+          0.03833251041983306,
+          0.01075757273389839,
+          0.013969680619902291,
+          0.03272103528378652,
+          0.011193693936735439,
+          0.004126996448195332,
+          0.03839080993470344,
+          0.015780738306765508,
+          0.0035966766464968526
+        ]
+      },
+      "joint_names": [
+        "FR_hip_joint",
+        "FR_thigh_joint",
+        "FR_calf_joint",
+        "FL_hip_joint",
+        "FL_thigh_joint",
+        "FL_calf_joint",
+        "RR_hip_joint",
+        "RR_thigh_joint",
+        "RR_calf_joint",
+        "RL_hip_joint",
+        "RL_thigh_joint",
+        "RL_calf_joint"
+      ],
+      "nominal": {
+        "position_rmse": [
+          0.013172674126779119,
+          0.013441855138421329,
+          0.008300545731291846,
+          0.013696560939707248,
+          0.013085819884361539,
+          0.00942986959963226,
+          0.013055242483788131,
+          0.01370978206920612,
+          0.007913758203601592,
+          0.014323903858930606,
+          0.013106901745868139,
+          0.006947146357694446
+        ],
+        "timing_mismatch_s": [
+          0.013999999999999999,
+          0.04,
+          null,
+          0.012000000000000004,
+          0.04,
+          -0.003999999999999997,
+          0.013999999999999999,
+          0.04,
+          null,
+          0.012000000000000004,
+          0.030000000000000006,
+          null
+        ],
+        "velocity_rmse": [
+          0.1879816149473913,
+          0.11751437479028745,
+          0.06422465589289734,
+          0.21974760254477796,
+          0.1617440544064368,
+          0.09114967267361572,
+          0.18862416180405378,
+          0.11554761450085277,
+          0.06336253736834398,
+          0.19710553644720424,
+          0.12865189907089217,
+          0.089173173880029
+        ]
+      },
+      "session_id": "s2",
+      "source": "isaaclab-synthetic",
+      "trial_id": "position_only"
+    },
+    {
+      "condition": "phase-2",
+      "excitation_mode": "position_ff",
+      "identified": {
+        "position_rmse": [
+          0.003872911750342228,
+          0.0006985624379407575,
+          0.00022742696379250455,
+          0.003877061788812824,
+          0.0005671467888560075,
+          0.0024288553072516392,
+          0.003874757551599766,
+          0.0005988321965374729,
+          0.00022742696379250455,
+          0.0038077792284726595,
+          0.0006920246689904977,
+          0.00019401174427805987
+        ],
+        "timing_mismatch_s": [
+          0.012000000000000004,
+          0.016,
+          null,
+          0.013999999999999999,
+          0.022,
+          0.04,
+          0.012000000000000004,
+          0.016,
+          null,
+          0.013999999999999999,
+          0.012000000000000004,
+          null
+        ],
+        "velocity_rmse": [
+          0.03272100882661568,
+          0.011824439841164474,
+          0.004126994635625725,
+          0.03833274010638501,
+          0.010671100349970769,
+          0.022682914957597583,
+          0.03272103528372357,
+          0.011530480457186217,
+          0.004126996448195479,
+          0.03851040432721078,
+          0.015243771835063254,
+          0.0035966766464951886
+        ]
+      },
+      "joint_names": [
+        "FR_hip_joint",
+        "FR_thigh_joint",
+        "FR_calf_joint",
+        "FL_hip_joint",
+        "FL_thigh_joint",
+        "FL_calf_joint",
+        "RR_hip_joint",
+        "RR_thigh_joint",
+        "RR_calf_joint",
+        "RL_hip_joint",
+        "RL_thigh_joint",
+        "RL_calf_joint"
+      ],
+      "nominal": {
+        "position_rmse": [
+          0.013397021720549367,
+          0.013250432612500371,
+          0.008387774388597457,
+          0.013607279220980548,
+          0.01324428295731679,
+          0.008920667182198656,
+          0.013307866458363383,
+          0.013336862587027728,
+          0.007999351031280648,
+          0.014424281474630365,
+          0.013414953550579527,
+          0.007048896482001845
+        ],
+        "timing_mismatch_s": [
+          0.013999999999999999,
+          0.04,
+          null,
+          0.012000000000000004,
+          0.04,
+          -0.008,
+          0.013999999999999999,
+          0.04,
+          null,
+          0.012000000000000004,
+          0.026000000000000002,
+          null
+        ],
+        "velocity_rmse": [
+          0.20358484918967415,
+          0.12051693060617019,
+          0.08595778156717275,
+          0.21511827852862436,
+          0.17556111910368413,
+          0.10057375509770591,
+          0.20464620948840803,
+          0.1160758155700871,
+          0.07101697837779496,
+          0.20712066953155409,
+          0.13309392264983436,
+          0.10375603962875968
+        ]
+      },
+      "session_id": "s2",
+      "source": "isaaclab-synthetic",
+      "trial_id": "position_ff"
+    }
+  ],
+  "focused_tests": {
+    "command": "PYTHONPATH=/tmp/hcr-sysid-deps:. python -m pytest -q tests/test_sysid.py",
+    "passed": 70
+  },
+  "fresh_replay_exit_status": 0,
+  "frozen_ensemble_hash": "ee0402c30fc10fd9d0bd972c9cc87d5719123a168b3a5bf84ea8afd24790f843",
+  "headless_exit_status": 0,
+  "implementation_hashes": {
+    "sysid/__init__.py": "ba7d54ac01194bb10069a8c12647b1378d3862885701bbd8e7881fdba20faadc",
+    "sysid/__main__.py": "6d8b7d7846a845059d7a3107143f11131f63c5511d669b44085b15ec5e3d2279",
+    "sysid/adapters/__init__.py": "df9a984135d2fce6a198279833a47040db70aa75f31df3727d084f748a81831e",
+    "sysid/adapters/go2_transport.py": "b453e713a63105fffc5f41e69d848d1897b6b4656ee76b54df789875af271588",
+    "sysid/adapters/isaaclab.py": "cf9c76454258c6a166f0201071bb12ec89420fe02929c5935037909b74ed8709",
+    "sysid/analysis.py": "096cc87d0646e9d504b9e08cef6327d4dff58c3f1b6bb32568d6879c217efe0c",
+    "sysid/cli.py": "bdcb4c5f13ea6f9c8b045c2114b514d8559e1b9d3c91657af804794aec1d5d62",
+    "sysid/collection.py": "4d6efda113a284071fed91caab9aa71e4572175381088513f3b5229a9ee06959",
+    "sysid/config.py": "e62b837eb30add46074b51a5a6984791892afa96c5a4e375249412a4d8e21283",
+    "sysid/data.py": "4aafe109ea2935c123a647c29698c0b0b243b95f15aa6983f7603e9e580a1331",
+    "sysid/optim.py": "acf88fde0f07239693c6fec70a7a4e36d42563e818ff185e6fdde5fc50bab88b",
+    "sysid/plot.py": "f96eaf3cba6fdd7f0ba911e2e8d94719c0c42ca75ec4b0569ae33699abc71f4b",
+    "sysid/protocol.py": "0e80a94951be56509c08e7d90f5451ead5c082d67c9c166c6ad4ea5ce60c1286",
+    "sysid/replay.py": "2401bafe3fcde96577d77838f4fa5952006dd26a8c4d256d8f6c52249538e7ee",
+    "sysid/training_example.py": "26a0c0776ecd56cc5e7610a436f95f4d75c8b5bc70efc7180c5c5bed8513396d",
+    "sysid/trajectory.py": "4cb2f52e8e45e4633df86f8ee912b10045f506ffe41d63f071e1b7b9ba1adc1e"
+  },
+  "manifest_hash": "abe9ac2c49ca990aa135eec9bee11d2dcb1134edd2683316c0fada16baf2ab29",
+  "model_hash": "02c992c128f6c4449a711dffd70dba7d32914194cf2aad0fcc2bd6c015f28ecb",
+  "plots_generated": 12,
+  "predictive_diagnostics": [
+    {
+      "condition": "phase-2",
+      "dq": {
+        "empirical_90pct_range_mean_width": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "observed_sample_coverage": [
+          0.004524886877828055,
+          0.004524886877828055,
+          0.004524886877828055,
+          0.004524886877828055,
+          0.004524886877828055,
+          0.004524886877828055,
+          0.004524886877828055,
+          0.004524886877828055,
+          0.004524886877828055,
+          0.004524886877828055,
+          0.004524886877828055,
+          0.004524886877828055
+        ]
+      },
+      "excitation_mode": "position_only",
+      "q": {
+        "empirical_90pct_range_mean_width": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "observed_sample_coverage": [
+          0.004524886877828055,
+          0.004524886877828055,
+          0.004524886877828055,
+          0.004524886877828055,
+          0.004524886877828055,
+          0.004524886877828055,
+          0.004524886877828055,
+          0.004524886877828055,
+          0.004524886877828055,
+          0.004524886877828055,
+          0.004524886877828055,
+          0.004524886877828055
+        ]
+      },
+      "session_id": "s2",
+      "trial_id": "position_only"
+    },
+    {
+      "condition": "phase-2",
+      "dq": {
+        "empirical_90pct_range_mean_width": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "observed_sample_coverage": [
+          0.004524886877828055,
+          0.004524886877828055,
+          0.004524886877828055,
+          0.004524886877828055,
+          0.004524886877828055,
+          0.004524886877828055,
+          0.004524886877828055,
+          0.004524886877828055,
+          0.004524886877828055,
+          0.004524886877828055,
+          0.004524886877828055,
+          0.004524886877828055
+        ]
+      },
+      "excitation_mode": "position_ff",
+      "q": {
+        "empirical_90pct_range_mean_width": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "observed_sample_coverage": [
+          0.004524886877828055,
+          0.004524886877828055,
+          0.004524886877828055,
+          0.004524886877828055,
+          0.00904977375565611,
+          0.004524886877828055,
+          0.004524886877828055,
+          0.004524886877828055,
+          0.004524886877828055,
+          0.004524886877828055,
+          0.004524886877828055,
+          0.004524886877828055
+        ]
+      },
+      "session_id": "s2",
+      "trial_id": "position_ff"
+    }
+  ],
+  "replay_log_sha256": "8c989aa0acbdf91b7d9e86864c8594f55c5d4dba18565e518c8543a9f0b9946b",
+  "replay_max_absolute_difference": {
+    "dq": 0.0,
+    "q": 0.0
+  },
+  "retained_models": 1,
+  "selection": {
+    "absolute_tolerance": 1e-05,
+    "fit_limit": 9.011090848796627e-05,
+    "fit_score": 6.408872679037302e-05,
+    "relative_tolerance": 0.25,
+    "retained_fit_scores": [
+      6.408872679037302e-05
+    ],
+    "retained_validation_scores": [
+      6.658876953236206e-05
+    ],
+    "score": 6.658876953236206e-05,
+    "validation_limit": 9.323596191545258e-05
+  },
+  "smoke": {
+    "api_audit": {
+      "imported_total_mass_kg": [
+        16.086999893188477,
+        16.086999893188477,
+        16.086999893188477,
+        16.086999893188477
+      ],
+      "nominal_total_mass_kg": 16.087,
+      "write_joint_armature_to_sim": "(armature: 'torch.Tensor | float', joint_ids: 'Sequence[int] | slice | None' = None, env_ids: 'Sequence[int] | None' = None)",
+      "write_joint_damping_to_sim": "(damping: 'torch.Tensor | float', joint_ids: 'Sequence[int] | slice | None' = None, env_ids: 'Sequence[int] | None' = None)",
+      "write_joint_dynamic_friction_coefficient_to_sim": "(joint_dynamic_friction_coeff: 'torch.Tensor | float', joint_ids: 'Sequence[int] | slice | None' = None, env_ids: 'Sequence[int] | None' = None)",
+      "write_joint_friction_coefficient_to_sim": "(joint_friction_coeff: 'torch.Tensor | float', joint_dynamic_friction_coeff: 'torch.Tensor | float | None' = None, joint_viscous_friction_coeff: 'torch.Tensor | float | None' = None, joint_ids: 'Sequence[int] | slice | None' = None, env_ids: 'Sequence[int] | None' = None)",
+      "write_joint_stiffness_to_sim": "(stiffness: 'torch.Tensor | float', joint_ids: 'Sequence[int] | slice | None' = None, env_ids: 'Sequence[int] | None' = None)",
+      "write_joint_viscous_friction_coefficient_to_sim": "(joint_viscous_friction_coeff: 'torch.Tensor | float', joint_ids: 'Sequence[int] | slice | None' = None, env_ids: 'Sequence[int] | None' = None)"
+    },
+    "hardware_executed": false,
+    "modes": [
+      "position_only",
+      "position_ff"
+    ],
+    "physics_dt": 0.002,
+    "rl_executed": false,
+    "session_count": 5,
+    "status": "PASS: synthetic IsaacLab only",
+    "synthetic_truth": [
+      0.012000000000000002,
+      0.012000000000000002,
+      0.012000000000000002,
+      0.30000000000000004,
+      0.30000000000000004,
+      0.30000000000000004,
+      0.006000000000000001,
+      0.30000000000000004,
+      0.30000000000000004,
+      0.30000000000000004
+    ],
+    "trial_count": 10
+  },
+  "smoke_log_sha256": "01f3bbfeabb9152227feaffdb493c51698fd5406366b35cd69be227d3d6fd4b5",
+  "status": "PASS: synthetic software checks only; no hardware validation",
+  "uncertainty_status": "insufficient evidence; retain full configured prior, ensemble may under-cover",
+  "versions": {
+    "cmaes": "0.12.0",
+    "isaaclab": "0.54.2",
+    "isaacsim": "5.1.0.0",
+    "numpy": "1.26.0",
+    "torch": "2.7.0+cu128"
+  },
+  "weak_rank": 2
+}
