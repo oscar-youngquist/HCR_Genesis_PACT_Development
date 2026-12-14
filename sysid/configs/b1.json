@@ -128,7 +128,6 @@
     "command_timeout": 0.25
   },
   "simulation": {"position_iterations": 4, "velocity_iterations": 0, "scene_max_position_iterations": 4, "scene_max_velocity_iterations": 0, "scene_min_position_iterations": 1, "scene_min_velocity_iterations": 0, "solver_type": 1},
-  "controller": {"effort_envelope": "constant", "effort_limit_scale": 1.1},
   "filter_alpha": 1,
   "desired_velocity": "zero",
   "excitation": {

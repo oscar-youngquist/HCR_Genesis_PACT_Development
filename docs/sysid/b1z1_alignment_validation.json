@@ -3,7 +3,7 @@
   "source_worktree": "HCR_HardPact",
   "source_base_revision": "75537b68",
   "source_includes_uncommitted_sysid_changes": true,
-  "scope": "B1/Z1 system-ID; training unchanged",
+  "scope": "Historical alignment validation before removal of the PACT fixed torque clamp; training unchanged",
   "timing_seconds": {"command": 0.02, "host_publication": 0.005, "fitting_physics": 0.005, "training_physics": 0.005},
   "solver": {"type": "TGS", "articulation_iterations": [4, 0], "scene_maxima": [4, 0]},
   "cpu_tests": {"passed": 194, "failed": 0, "duration_seconds": 19.28},

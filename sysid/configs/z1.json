@@ -16,7 +16,6 @@
   "fixed_base": {"position": [0, 0, 1], "quaternion_wxyz": [1, 0, 0, 0]},
   "timing": {"physics_dt": 0.005, "command_dt": 0.02, "publish_dt": 0.005, "state_timeout": 0.15, "command_timeout": 0.25},
   "simulation": {"position_iterations": 4, "velocity_iterations": 0, "scene_max_position_iterations": 4, "scene_max_velocity_iterations": 0, "scene_min_position_iterations": 1, "scene_min_velocity_iterations": 0, "solver_type": 1},
-  "controller": {"effort_envelope": "constant", "effort_limit_scale": 1.1},
   "filter_alpha": 1,
   "desired_velocity": "zero",
   "excitation": {"f0": 0.1, "f1": 1, "duration": 18, "ramp_s": 3, "settle_s": 2},

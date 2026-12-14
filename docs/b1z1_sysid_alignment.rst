@@ -21,8 +21,9 @@ New B1 and Z1 defaults
   minima 1/0, matching the B1Z1 IsaacLab adapter.
 * B1 Kp/Kd: 100/5 for all twelve joints.
 * Z1 Kp: [40,60,40,40,40,40]; Kd: [0.8,1.4,0.8,0.8,0.8,0.8].
-* Replay requested-effort saturation: constant +/-1.1 times URDF effort limits,
-  matching the explicit PACT torque clamp rather than Go2's DC speed envelope.
+* Replay requested-effort saturation: the Go2/PACE speed-dependent DC envelope.
+  The temporary PACT constant-clamp override and 1.1 multiplier were removed
+  at user request. Timing, solver settings and gains remain as listed above.
 
 Production training remains untouched. The collection protocol retains both
 30-second deployment-gain trials, signed/name-mapped SI commands, zero desired
@@ -48,6 +49,10 @@ must not be substituted into an old dataset or optimizer checkpoint: existing
 hash/source checks reject that mismatch. Use its saved configuration to inspect
 legacy data; no checks were bypassed to migrate an old fit.
 
+Configurations containing the removed ``controller`` override fail explicitly;
+do not remove that field from existing recordings/fits to bypass compatibility.
+Use their source revision for reproduction. New configs use the DC envelope.
+
 The backend checks live authored timestep, TGS/PGS type, scene caps, and every
 articulation's requested/effective iteration counts. These are configuration
 readbacks, not measurements of iterations inside PhysX. Synthetic records retain
@@ -64,7 +69,8 @@ and legacy friction parameterization are not silently replaced by fitted native
 SI viscous/Coulomb friction. No B1/Z1 physical fit is available to justify that
 change. Training randomization, motor strength and branch-weight randomization
 are intentionally absent from the known deployment-gain identification trials.
-Alignment concerns nominal command/timing/solver settings, not identical mechanics
+Alignment concerns nominal command/timing/solver settings, not identical torque
+saturation or mechanics
 or a claim that firmware saturates like the training simulator.
 
 Validation and reproduction

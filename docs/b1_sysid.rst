@@ -42,9 +42,9 @@ Target updates are 50 Hz; publication and fitting physics are 200 Hz, matching
 B1Z1 PACT's 20 ms control interval and four 5 ms physics substeps. Desired
 velocity is zero and filtering is identity. Initial armature/damping/friction
 search bounds are inherited configurable PACE-port priors, NOT identified B1
-parameters. New replay uses PACT's constant requested-effort clamp at 1.1 times
-the URDF effort limit, not Go2's DC torque-speed model; agreement with physical
-B1 motor firmware remains to be measured. See ``docs/b1z1_sysid_alignment.rst``.
+parameters. Replay uses the Go2/PACE speed-dependent DC torque envelope, without
+PACT's constant 1.1-times-effort override. Agreement with physical B1 motor
+firmware remains to be measured. See ``docs/b1z1_sysid_alignment.rst``.
 Fit a separate model
 for each physical robot identity; do not pool Go2 and B1 sessions.
 

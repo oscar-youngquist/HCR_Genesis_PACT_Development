@@ -61,9 +61,8 @@ def apply_parameters(robot, joint_ids, p, sim_major, *, env_ids=None, clear_stif
     )
 
 
-def pd_effort(q, dq, command, bias, effort_limit, velocity_limit,
-              envelope="dc_motor", effort_limit_scale=1.0):
-    """Encoder-frame PD with the explicitly selected training effort envelope.
+def pd_effort(q, dq, command, bias, effort_limit, velocity_limit):
+    """Encoder-frame PD with the Go2/PACE speed-dependent effort envelope.
 
     Works on numpy arrays or torch tensors; saturation happens before native
     passive losses, matching IsaacLab DCMotor. kp/kd come from published packets.
@@ -73,12 +72,6 @@ def pd_effort(q, dq, command, bias, effort_limit, velocity_limit,
         + command["kd"] * (command["dq_des"] - dq)
         + command["tau_ff"]
     )
-    effort_limit = effort_limit * effort_limit_scale
-    if envelope == "constant":
-        return (np.clip(torque, -effort_limit, effort_limit) if isinstance(q, np.ndarray)
-                else torque.maximum(-effort_limit).minimum(effort_limit))
-    if envelope != "dc_motor":
-        raise ValueError(f"Unknown effort envelope: {envelope}")
     # Equivalent to DCMotor._clip_effort: positive/negative envelope asymmetry
     # allows braking while preventing motoring beyond no-load speed.
     if isinstance(q, np.ndarray):
@@ -446,8 +439,6 @@ class IsaacLabBackend:
             pad_device(bias),
             self.limit,
             self.speed,
-            envelope=self.c.get("controller", {}).get("effort_envelope", "dc_motor"),
-            effort_limit_scale=self.c.get("controller", {}).get("effort_limit_scale", 1.0),
         )
         self.robot.set_joint_effort_target(effort, joint_ids=self.ids)
         self.scene.write_data_to_sim()

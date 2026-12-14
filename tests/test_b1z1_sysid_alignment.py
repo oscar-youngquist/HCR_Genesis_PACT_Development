@@ -48,7 +48,6 @@ def test_legacy_contract_is_not_reinterpreted():
     c = load_config(ROOT / "sysid/configs/b1.json")
     old = deepcopy(c)
     old.pop("simulation")
-    old.pop("controller")
     old["timing"].update(physics_dt=.002, publish_dt=.002)
     assert settings_from_config(old) == SimulationOverrides(.002)
     assert compatibility(old) != compatibility(c)
@@ -63,18 +62,25 @@ def test_invalid_solver_contract_rejected(bad):
         validate_config(c)
 
 
-def test_pact_constant_effort_clip_numpy_torch():
+def test_pace_speed_dependent_effort_numpy_torch():
     import torch
-    q, dq = np.zeros((1, 2)), np.array([[20., -20.]])
+    q, dq = np.zeros((1, 2)), np.array([[10., -10.]])
     cmd = dict(kp=np.ones((1, 2))*100, kd=np.zeros((1, 2)),
                q_des=np.array([[1., -1.]]), dq_des=q, tau_ff=q)
     limit, speed = np.array([10., 10.]), np.array([20., 20.])
-    expected = np.array([[11., -11.]])
-    np.testing.assert_array_equal(pd_effort(q, dq, cmd, q, limit, speed, "constant", 1.1), expected)
+    expected = np.array([[5., -5.]])
+    np.testing.assert_array_equal(pd_effort(q, dq, cmd, q, limit, speed), expected)
     actual = pd_effort(torch.tensor(q), torch.tensor(dq), {k: torch.tensor(v) for k, v in cmd.items()},
-                       torch.tensor(q), torch.tensor(limit), torch.tensor(speed), "constant", 1.1)
+                       torch.tensor(q), torch.tensor(limit), torch.tensor(speed))
     np.testing.assert_array_equal(actual.numpy(), expected)
-    assert not np.array_equal(pd_effort(q, dq, cmd, q, limit, speed), expected)
+    np.testing.assert_array_equal(pd_effort(q, -dq, cmd, q, limit, speed), [[10., -10.]])
+
+
+def test_fixed_clamp_contract_not_silently_reinterpreted():
+    c = load_config(ROOT / "sysid/configs/b1.json")
+    c["controller"] = dict(effort_envelope="constant", effort_limit_scale=1.1)
+    with pytest.raises(ValueError, match="Do not reinterpret"):
+        validate_config(c)
 
 
 def test_partial_native_writer_preserves_independent_spring():
