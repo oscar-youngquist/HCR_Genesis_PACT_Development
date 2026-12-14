@@ -49,9 +49,11 @@ def short_config(c):
     return c
 
 
-def test_z1_default_si_gains_and_two_thirty_second_trials(z1):
+def test_z1_default_gains_and_twenty_seconds_full_excitation(z1):
     assert z1["joint_names"] == list(JOINTS)
-    np.testing.assert_equal(z1["excitation_amplitude"], [.08, .08, .08, .05, .05, .05])
+    assert z1["excitation"]["f0"] == .1
+    assert z1["excitation"]["f1"] == 1.0
+    np.testing.assert_equal(z1["excitation_amplitude"], [.40, .30, .30, .12, .12, .12])
     np.testing.assert_equal(gains(z1)["kp"], [40, 60, 40, 40, 40, 40])
     np.testing.assert_equal(gains(z1)["kd"], [.8, 1.4, .8, .8, .8, .8])
     protocol = json.loads((ROOT / z1["default_protocol"]).read_text())
@@ -59,7 +61,14 @@ def test_z1_default_si_gains_and_two_thirty_second_trials(z1):
     assert len(trials) == 2
     assert {s["excitation_mode"] for _, s in trials} == {"position_only", "position_ff"}
     paths = [Excitation(c, c["home"], trial=s) for c, s in trials]
-    assert all(p.duration == 30 for p in paths)
+    assert all(p.duration == 29.5 for p in paths)
+    assert z1["excitation"]["duration"] - 2 * z1["excitation"]["ramp_s"] == 20
+    # Throughout the plateau the position envelope is exactly one.
+    for t in np.arange(4.5, 24.51, .1):
+        u = t - 2.5
+        phase = 2*np.pi*(.1*u + .9*u*u/(2*24)) + np.array(z1["phase"])
+        expected = np.array(z1["home"]) + np.array(z1["excitation_amplitude"])*np.sin(phase)
+        np.testing.assert_allclose(paths[0].at(t)[0], expected, atol=1e-12)
     assert paths[0].spec["position"] == paths[1].spec["position"]
     for p in paths:
         assert np.any(p.ff_values) == (p.spec["excitation_mode"] == "position_ff")
@@ -287,4 +296,4 @@ def test_entrypoint_preview(z1, tmp_path):
                     "collect", "--preview", "--out", str(tmp_path)], check=True, capture_output=True)
     preview = json.loads((tmp_path / "preview.json").read_text())
     assert len(preview) == 2
-    assert all(p["duration_s"] == pytest.approx(30.05) for p in preview)
+    assert all(p["duration_s"] == pytest.approx(29.55) for p in preview)

@@ -8,7 +8,7 @@
   "sign": [1, 1, 1, 1, 1, 1],
   "offset": [0, 0, 0, 0, 0, 0],
   "home": [0, 1.48, -0.63, -0.84, 0, 1.57],
-  "excitation_amplitude": [0.08, 0.08, 0.08, 0.05, 0.05, 0.05],
+  "excitation_amplitude": [0.40, 0.30, 0.30, 0.12, 0.12, 0.12],
   "excitation_center_offset": [0, 0, 0, 0, 0, 0],
   "phase": [0, 1.0471975512, 2.0943951024, 3.1415926536, 4.1887902048, 5.2359877560],
   "physical_limits_source": "urdf",
@@ -18,7 +18,7 @@
   "simulation": {"position_iterations": 4, "velocity_iterations": 0, "scene_max_position_iterations": 4, "scene_max_velocity_iterations": 0, "scene_min_position_iterations": 1, "scene_min_velocity_iterations": 0, "solver_type": 1},
   "filter_alpha": 1,
   "desired_velocity": "zero",
-  "excitation": {"f0": 0.1, "f1": 1, "duration": 18, "ramp_s": 3, "settle_s": 2},
+  "excitation": {"f0": 0.1, "f1": 1, "duration": 24, "ramp_s": 2, "settle_s": 0.5},
   "transport": {
     "kind": "unitree_z1_controller_sdk",
     "adapter": "z1_sdk_udp",

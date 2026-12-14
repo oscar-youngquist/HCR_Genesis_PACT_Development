@@ -53,19 +53,18 @@ def test_z1_preview_uses_actual_paired_commands():
     spec.loader.exec_module(preview)
     c = load_config(ROOT / "sysid/configs/z1.json")
     a, pre, duration, trials = preview.command_preview(c)
-    assert duration == 30 and pre == .05
+    assert duration == 29.5 and pre == .05
     assert len(trials) == 2 and a["q_des"].shape[1] == 6
     assert np.isfinite(a["q_des"]).all()
     assert np.all(a["q_des"] >= c["q_min"])
     assert np.all(a["q_des"] <= c["q_max"])
     assert np.all(np.ptp(a["q_des"], axis=0) > .09)
-    # Only the first three joint excursions change relative to the earlier preview.
+    # Increased excursions retain the original frequency/phase and home return.
     old = dict(c, excitation_amplitude=[.05] * 6)
     previous = preview.command_preview(old)[0]["q_des"]
     home = np.array(c["home"])
-    np.testing.assert_allclose(a["q_des"][:, :3] - home[:3],
-                               1.6 * (previous[:, :3] - home[:3]), atol=1e-14)
-    np.testing.assert_array_equal(a["q_des"][:, 3:], previous[:, 3:])
+    np.testing.assert_allclose(a["q_des"] - home,
+                               (np.array(c["excitation_amplitude"]) / .05) * (previous - home), atol=1e-14)
     np.testing.assert_allclose(a["q_des"][[0, -1]], np.tile(c["home"], (2, 1)))
     with pytest.raises(ValueError, match="only to B1"):
         preview.preview_config(c, .24)

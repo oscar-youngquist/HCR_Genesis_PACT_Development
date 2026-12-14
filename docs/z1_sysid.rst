@@ -13,8 +13,9 @@ Preview the actual paired position-command sequence without hardware::
     python legged_gym/scripts/sysid/preview_z1_sysid.py --fps 15 \
       --out analysis/z1_sysid_motion_preview
 
-This CPU-only, 30-second kinematic video uses the Z1 asset and configured
-six-joint excursions (waist/shoulder/elbow +/-0.08 rad, wrists +/-0.05 rad). Both conditions share position
+This CPU-only, 29.5-second kinematic video uses the Z1 asset and configured
+six-joint excursions (waist +/-0.40 rad, shoulder/elbow +/-0.30 rad,
+wrists +/-0.12 rad). Both conditions share position
 targets; feedforward-induced deviations are not simulated. The arm base and
 gripper are fixed. This is not a dynamics or hardware safety validation.
 Optional dependencies match the B1 preview: pybullet 3.2.7, trimesh/pycollada,
@@ -26,9 +27,10 @@ and ``z1_paired.json``. Each session contains exactly two trials:
 * Deployment PD gains with position excitation and zero feedforward torque.
 * Identical gains/position excitation plus independent feedforward perturbations.
 
-Each trial is **30 seconds including ramps and settling**: 18 seconds active
-excitation, two 3-second ramps, and three 2-second holds. Total scheduled time
-is 60 seconds. Delay prehistory adds 50 ms per dry-run trial and at least 60 ms
+Each trial is **29.5 seconds including ramps and settling**: a 24-second chirp
+(2-second amplitude fade-in, 20 seconds full amplitude, 2-second fade-out),
+two separate 2-second startup/return ramps, and three 0.5-second holds.
+Total scheduled session time is 59 seconds. Delay prehistory adds 50 ms per dry-run trial and at least 60 ms
 per hardware trial; handshake/cleanup add wall time. The existing ledger
 randomizes order reproducibly and retains failed/aborted sessions.
 
@@ -42,8 +44,15 @@ Known deployment gains snapshot local PACT arm settings:
 Kp=[40,60,40,40,40,40] N m/rad; Kd=[0.8,1.4,0.8,0.8,0.8,0.8] N m s/rad.
 Gripper gains are 40/0.8. No learned policy or inverse-dynamics FF is loaded.
 Home=[0,1.48,-0.63,-0.84,0,1.57] rad. Chirp amplitudes are
-[0.08,0.08,0.08,0.05,0.05,0.05] rad at 0.1--1 Hz. The increased first-three-joint
-excursions apply to both collection conditions; gains and timing are unchanged.
+[0.40,0.30,0.30,0.12,0.12,0.12] rad at the original 0.1--1.0 Hz.
+Waist rotates about vertical (side-to-side); shoulder rotates about its local
+y axis (up/down). Only waist excursion was increased for wider lateral motion.
+The larger motion ranges approach Go2's angular excursions without equating
+arm and leg mechanics. Excursions apply to both collection conditions; gains,
+command/publication rates and feedforward frequency/amplitude settings are
+unchanged. The feedforward waveform shares the longer active window and is
+regenerated with its existing slew/zero-integral checks. Joint-limit checks alone do not
+establish fixture/self-collision clearance or torque-driven tracking safety.
 The FF chirp is bounded by 0.5 N m and 3 N m/s slew; zero-integral/slew
 processing may reduce its peak. Inspect processed extrema in the preview.
 These settings have not been commissioned on physical hardware.

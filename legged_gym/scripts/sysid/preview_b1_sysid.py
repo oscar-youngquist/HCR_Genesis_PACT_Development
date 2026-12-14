@@ -168,7 +168,7 @@ def main(default_config="b1.json"):
                     draw.text((24, 46), support + " Commanded-target playback, NOT a dynamics or safety validation.", fill="#454545", font=small)
                     draw.text((24, 94), "Three-quarter view", fill="#202020", font=small)
                     draw.text((664, 94), "Side view" if is_arm else "Front view", fill="#202020", font=small)
-                    draw.text((24, 624), f"{t:05.2f} / {duration:.0f} s     {phase(c, t)}", fill="#1c2630", font=font)
+                    draw.text((24, 624), f"{t:05.2f} / {duration:g} s     {phase(c, t)}", fill="#1c2630", font=font)
                     amplitudes = ", ".join(f"{name.split('_')[1]} +/-{amp:.2f}" for name, amp in zip(c["joint_names"][:3], c["excitation_amplitude"][:3]))
                     label = f"Excursion (rad): {amplitudes} | cyan: front legs | orange: rear legs"
                     if is_arm:
