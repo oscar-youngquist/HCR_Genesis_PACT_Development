@@ -38,17 +38,20 @@ feedforward chirp peaks at 0.5 N m and has a 3 N m/s slew limit. Preview reports
 actual processed extrema and duration. These are initial, unvalidated fixture
 settings: inspect fixture clearance and use a small single-joint trial first.
 
-Target updates are 50 Hz; publication and nominal physics are 500 Hz. Desired
+Target updates are 50 Hz; publication and fitting physics are 200 Hz, matching
+B1Z1 PACT's 20 ms control interval and four 5 ms physics substeps. Desired
 velocity is zero and filtering is identity. Initial armature/damping/friction
 search bounds are inherited configurable PACE-port priors, NOT identified B1
-parameters. Saturation uses the existing DC torque-speed model; its agreement
-with physical B1 motor firmware remains to be measured. Fit a separate model
+parameters. New replay uses PACT's constant requested-effort clamp at 1.1 times
+the URDF effort limit, not Go2's DC torque-speed model; agreement with physical
+B1 motor firmware remains to be measured. See ``docs/b1z1_sysid_alignment.rst``.
+Fit a separate model
 for each physical robot identity; do not pool Go2 and B1 sessions.
 
 Each default session has two trials: deployment gains with position excitation
 alone, and the same gains/position excitation with feedforward perturbations.
 Total scheduled duration is 60 s. Delay-history pre-roll adds approximately
-44 ms per dry-run trial and at least 60 ms per hardware trial; initialization,
+50 ms per dry-run trial and at least 60 ms per hardware trial; initialization,
 inter-trial scheduling, and cleanup add wall time. Matched trials share position
 and FF waveform definitions.
 Order uses the existing deterministic seed plus reserved session index. The
@@ -81,6 +84,28 @@ subcommand; override protocol explicitly with ``collect --protocol FILE``.
 
 B1 hardware collection
 ----------------------
+
+For a CPU-rendered, fixed-torso preview of the prescribed joint positions::
+
+    python legged_gym/scripts/sysid/preview_b1_sysid.py \
+      --out analysis/b1_sysid_motion_preview
+
+Optional preview dependencies are pybullet 3.2.7, trimesh/pycollada, Pillow,
+imageio and imageio-ffmpeg. The MP4 shows the complete 30-second motion at real
+time, using the actual processed position targets shared by both conditions.
+It starts at configured home, not a measured hardware startup pose. This is
+kinematic visualization, not simulated PD/FF dynamics, collision certification,
+or evidence that hardware will track the targets. It uses no GPU or hardware.
+Metadata and compressed joint targets accompany the video.
+
+For twice the calf excursion (0.24 rad rather than 0.12 rad), with unchanged
+hip/thigh targets and collection defaults, use a separate preview output::
+
+    python legged_gym/scripts/sysid/preview_b1_sysid.py --fps 15 \
+      --calf-amplitude 0.24 --out analysis/b1_sysid_motion_preview_calf_024
+
+This override is checked against configured joint limits and recorded in the
+preview metadata; it does not update the hardware collection configuration.
 
 Use Unitree's B1-only SDK v3.8.3, inspected at
 ``bf3af88f0cb3e61a39a968578ab1a4e78a240b62``:

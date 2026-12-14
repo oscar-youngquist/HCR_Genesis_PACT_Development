@@ -51,6 +51,7 @@ def short_config(c):
 
 def test_z1_default_si_gains_and_two_thirty_second_trials(z1):
     assert z1["joint_names"] == list(JOINTS)
+    np.testing.assert_equal(z1["excitation_amplitude"], [.08, .08, .08, .05, .05, .05])
     np.testing.assert_equal(gains(z1)["kp"], [40, 60, 40, 40, 40, 40])
     np.testing.assert_equal(gains(z1)["kd"], [.8, 1.4, .8, .8, .8, .8])
     protocol = json.loads((ROOT / z1["default_protocol"]).read_text())
@@ -286,4 +287,4 @@ def test_entrypoint_preview(z1, tmp_path):
                     "collect", "--preview", "--out", str(tmp_path)], check=True, capture_output=True)
     preview = json.loads((tmp_path / "preview.json").read_text())
     assert len(preview) == 2
-    assert all(p["duration_s"] == pytest.approx(30.044) for p in preview)
+    assert all(p["duration_s"] == pytest.approx(30.05) for p in preview)

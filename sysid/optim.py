@@ -176,6 +176,11 @@ def fit(
     coverage = require_coverage(c, [r.meta for r in recordings], allow_incomplete)
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
+    # Persist native numerical readbacks separately from fitted physical values.
+    # Resume still checks the complete immutable config/source fingerprint below.
+    if hasattr(backend, "audit"):
+        from .data import write_json
+        write_json(out / "backend_audit.json", backend.audit)
     path = out / "checkpoint.pkl"
     space = ParameterSpace(c)
     settings = dict(

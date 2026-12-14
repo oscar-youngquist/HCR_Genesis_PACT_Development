@@ -1,0 +1,17 @@
+{
+  "target_base_revision": "0ae8db24a6a2b64e3ec78ad699f425600b950085",
+  "source_worktree": "HCR_HardPact",
+  "source_base_revision": "75537b68",
+  "source_includes_uncommitted_sysid_changes": true,
+  "scope": "B1/Z1 system-ID; training unchanged",
+  "timing_seconds": {"command": 0.02, "host_publication": 0.005, "fitting_physics": 0.005, "training_physics": 0.005},
+  "solver": {"type": "TGS", "articulation_iterations": [4, 0], "scene_maxima": [4, 0]},
+  "cpu_tests": {"passed": 194, "failed": 0, "duration_seconds": 19.28},
+  "cli_dry_runs": {"robots": ["B1", "Z1"], "trials_per_robot": 2, "published_samples_per_trial": 6011, "verified_publication_spacing_seconds": 0.005, "output_root": "/tmp/b1z1-sysid-alignment"},
+  "native_solver_checks": "mocked readbacks only; native simulator not run because both GPUs had active workloads",
+  "hardware_checks": "not run; no robot commands sent",
+  "real_data_fitting": "not run",
+  "firmware_servo_rate_verified": false,
+  "training_files_modified": false,
+  "legacy_compatibility": "original saved configs retained; no hash/contract bypass"
+}

@@ -134,6 +134,17 @@ def check_position(c, q, label="Position limit"):
 
 
 def validate_config(c):
+    from .simulation_settings import settings_from_config
+
+    settings_from_config(c)
+    controller = c.get("controller", {})
+    if set(controller) - {"effort_envelope", "effort_limit_scale"}:
+        raise ValueError("Unknown controller settings")
+    if controller.get("effort_envelope", "dc_motor") not in {"dc_motor", "constant"}:
+        raise ValueError("Unknown effort envelope")
+    scale = controller.get("effort_limit_scale", 1.0)
+    if not np.isscalar(scale) or not np.isfinite(scale) or scale <= 0:
+        raise ValueError("effort_limit_scale must be finite and positive")
     if c["version"] != 1:
         raise ValueError("Unsupported configuration version")
     names = c["joint_names"]

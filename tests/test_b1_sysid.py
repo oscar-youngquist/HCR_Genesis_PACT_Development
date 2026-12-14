@@ -190,9 +190,10 @@ def test_b1_sdk_packet_roundtrip_stop_and_no_default_state(b1, sdk):
         before = len(states)
         t._state(state)
         assert len(states) == before
-        state.tick = 6000
+        publication_us = round(b1["timing"]["publish_dt"] * 1e6)
+        state.tick += 2 * publication_us
         t._state(state)
-        assert t.diagnostics["source_tick_gap_us"] == 2000
+        assert t.diagnostics["source_tick_gap_us"] == publication_us
         # Remote stop must be handled even on a duplicate tick.
         state.wirelessRemote[2] = 8
         t._state(state)

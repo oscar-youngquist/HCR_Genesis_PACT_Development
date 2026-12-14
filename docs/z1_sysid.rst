@@ -4,6 +4,22 @@ Z1 collection and PACE fitting
 Default session
 ---------------
 
+Collection and fitting now match PACT's 20 ms command updates and 5 ms
+publication/physics steps. Solver, torque, legacy-recording and firmware caveats
+are documented in ``docs/b1z1_sysid_alignment.rst``.
+
+Preview the actual paired position-command sequence without hardware::
+
+    python legged_gym/scripts/sysid/preview_z1_sysid.py --fps 15 \
+      --out analysis/z1_sysid_motion_preview
+
+This CPU-only, 30-second kinematic video uses the Z1 asset and configured
+six-joint excursions (waist/shoulder/elbow +/-0.08 rad, wrists +/-0.05 rad). Both conditions share position
+targets; feedforward-induced deviations are not simulated. The arm base and
+gripper are fixed. This is not a dynamics or hardware safety validation.
+Optional dependencies match the B1 preview: pybullet 3.2.7, trimesh/pycollada,
+Pillow, imageio and imageio-ffmpeg. Joint targets and provenance accompany the MP4.
+
 ``legged_gym/scripts/sysid/run_z1_sysid.py`` selects ``sysid/configs/z1.json``
 and ``z1_paired.json``. Each session contains exactly two trials:
 
@@ -12,7 +28,7 @@ and ``z1_paired.json``. Each session contains exactly two trials:
 
 Each trial is **30 seconds including ramps and settling**: 18 seconds active
 excitation, two 3-second ramps, and three 2-second holds. Total scheduled time
-is 60 seconds. Delay prehistory adds 44 ms per dry-run trial and at least 60 ms
+is 60 seconds. Delay prehistory adds 50 ms per dry-run trial and at least 60 ms
 per hardware trial; handshake/cleanup add wall time. The existing ledger
 randomizes order reproducibly and retains failed/aborted sessions.
 
@@ -25,7 +41,9 @@ inertial contract. These are NOT spare B1 motor slots.
 Known deployment gains snapshot local PACT arm settings:
 Kp=[40,60,40,40,40,40] N m/rad; Kd=[0.8,1.4,0.8,0.8,0.8,0.8] N m s/rad.
 Gripper gains are 40/0.8. No learned policy or inverse-dynamics FF is loaded.
-Home=[0,1.48,-0.63,-0.84,0,1.57] rad, chirp amplitude=0.05 rad at 0.1--1 Hz.
+Home=[0,1.48,-0.63,-0.84,0,1.57] rad. Chirp amplitudes are
+[0.08,0.08,0.08,0.05,0.05,0.05] rad at 0.1--1 Hz. The increased first-three-joint
+excursions apply to both collection conditions; gains and timing are unchanged.
 The FF chirp is bounded by 0.5 N m and 3 N m/s slew; zero-integral/slew
 processing may reduce its peak. Inspect processed extrema in the preview.
 These settings have not been commissioned on physical hardware.
@@ -71,7 +89,7 @@ disconnections, nonfinite telemetry and overtemperature latch a stop.
 
 The SDK has no firmware timestamp/sequence counter. Host datagram receipt is
 not motor execution time. The pinned controller's motor loop runs at 250 Hz
-and SDK exchange at 500 Hz; motor samples can repeat. Receive timeouts never
+and SDK exchange at 200 Hz; motor samples can repeat. Receive timeouts never
 generate fresh samples, but a controller forwarding stale motor data cannot
 be fully detected. There is no arm IMU: fixture orientation is configured and
 explicitly marked ``configured_unmeasured``, not fabricated sensor data.

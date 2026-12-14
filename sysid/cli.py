@@ -410,6 +410,7 @@ def collect(args, c):
                 tr = replay(backend, c, r, [ParameterSpace(c).nominal])
                 r.arrays.update(q=tr["q"][0], dq=tr["dq"][0])
                 r.meta["source"] = "isaaclab-synthetic"
+                r.meta["backend_audit"] = backend.audit
                 r.validate(c).save(path)
         if reservation:
             reservation.finish("completed")
