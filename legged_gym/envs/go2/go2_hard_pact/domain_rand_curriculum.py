@@ -57,7 +57,7 @@ def go2_pact_domain_rand_schema(cfg) -> Mapping[str, DomainRandFeature]:
                  "persistent_vertical_force_min_n", "persistent_vertical_force_max_n"):
         if float(getattr(d, name)) < 0:
             raise ValueError(name + " must be a nonnegative force magnitude")
-    return {
+    schema = {
         "ground_friction": DomainRandFeature("ground_friction", tuple(d.friction_range), tuple(d.friction_range), "fixed", enabled("randomize_friction"), "reset", "coefficient"),
         "added_base_mass": DomainRandFeature("added_base_mass", (float(d.added_mass_min), float(d.min_added_mass_max)), (float(d.added_mass_min), float(d.max_added_mass_max)), "mass_com", enabled("randomize_base_mass"), "reset", "kg"),
         "base_com_x": DomainRandFeature("base_com_x", (-float(d.com_displacement_x_min), float(d.com_displacement_x_min)), (-float(d.com_displacement_x_max), float(d.com_displacement_x_max)), "mass_com", enabled("randomize_com_displacement"), "reset", "m"),
@@ -79,6 +79,36 @@ def go2_pact_domain_rand_schema(cfg) -> Mapping[str, DomainRandFeature]:
         "persistent_torque": DomainRandFeature("persistent_torque", (-float(d.persistent_torque_min_nm), float(d.persistent_torque_min_nm)), (-float(d.persistent_torque_max_nm), float(d.persistent_torque_max_nm)), "disturbance", enabled("persistent_disturbance"), "runtime", "N*m"),
         "persistent_yaw_torque": DomainRandFeature("persistent_yaw_torque", (-yaw_initial, yaw_initial), (-yaw_final, yaw_final), "disturbance", enabled("persistent_disturbance"), "runtime", "N*m"),
     }
+
+    profile = getattr(d, 'joint_dynamics_profile', None)
+    if profile is not None:
+        from legged_gym.simulator.joint_dynamics_profile import validate_profile, bounds, PARAMETERS
+        validate_profile(profile)
+        width_start = profile.get('relative_width_start', profile['relative_width'])
+        width_end = profile['relative_width']
+        schema['joint_relative_width'] = DomainRandFeature(
+            'joint_relative_width', (width_start, width_start), (width_end, width_end),
+            'joint_dynamics', True, 'reset', 'ratio')
+        for parameter in PARAMETERS:
+            name = 'armature' if parameter == 'armature' else 'joint_' + parameter
+            initial = bounds(profile, parameter, width=width_start)
+            final = bounds(profile, parameter, width=width_end)
+            # Interpolating these affine bounds is exactly equivalent to
+            # gradually expanding width around an unchanged physical nominal.
+            envelope = lambda limits: (min(b[0] for b in limits), max(b[1] for b in limits))
+            old = schema[name]
+            schema[name] = DomainRandFeature(name, envelope(initial), envelope(final),
+                                            'joint_dynamics', old.enabled, 'reset', old.unit)
+            for family, lo, hi, nominal in zip(profile['families'], initial, final,
+                                               profile['nominal'][parameter]):
+                key = name + ':' + family
+                if not old.enabled:
+                    lo = hi = (nominal, nominal)
+                schema[key] = DomainRandFeature(key, lo, hi, 'joint_dynamics', True, 'reset', old.unit)
+        limits = tuple(profile['stiffness_range'])
+        schema['joint_stiffness'] = DomainRandFeature('joint_stiffness', limits, limits, 'fixed',
+                                                      enabled('randomize_joint_stiffness'), 'reset', 'N*m/rad')
+    return schema
 
 
 class PostInterventionDisturbanceGate:
@@ -304,6 +334,7 @@ class HardPACTDomainRandCurriculum:
     def state_dict(self):
         return {
             "reference_policy_version": 2,
+            "joint_dynamics_profile": deepcopy(getattr(self.cfg.domain_rand, 'joint_dynamics_profile', None)),
             "progress": dict(self.progress), "phase_index": self.phase_index,
             "last_iteration": self.last_iteration,
             "last_step_iteration": self.last_step_iteration,
@@ -317,6 +348,8 @@ class HardPACTDomainRandCurriculum:
         }
 
     def load_state_dict(self, state):
+        if state.get('joint_dynamics_profile') != getattr(self.cfg.domain_rand, 'joint_dynamics_profile', None):
+            raise ValueError('Joint dynamics profile differs: legacy scalar and SysID family checkpoints cannot resume interchangeably')
         if 'enabled_phases' in state and tuple(state['enabled_phases']) != self.enabled_phases:
             raise ValueError('Incompatible domain curriculum phase configuration')
         self.progress = {k: float(v) for k, v in state["progress"].items()}
@@ -353,6 +386,12 @@ class HardPACTDomainRandCurriculum:
     def report(self, capabilities: Mapping[str, bool]):
         effective = self.effective_ranges()
         capabilities = dict(capabilities)
+        for name in self.schema:
+            if ':' in name:
+                capabilities[name] = capabilities.get(name.split(':')[0], False)
+        if 'joint_relative_width' in self.schema:
+            capabilities['joint_relative_width'] = all(capabilities.get(k, False)
+                for k in ('armature', 'joint_friction', 'joint_damping'))
         capabilities.setdefault("persistent_vertical_force", capabilities.get("persistent_force", False))
         capabilities.setdefault("persistent_yaw_torque", capabilities.get("persistent_torque", False))
         return {

@@ -166,6 +166,28 @@ class GO2HardPACTCfg(LeggedRobotCfg):
         randomize_motor_strength = True
         motor_strength_range = [0.9, 1.1]
 
+        # IsaacLab selectors copy this profile; edit the physical settings here.
+        # The existing joint_dynamics curriculum interpolates relative width
+        # from relative_width_start to relative_width. When that curriculum is
+        # disabled, disabled_curriculum_use_final_bounds selects the endpoint.
+        # Legacy backends retain the scalar ranges below.
+        sysid_joint_dynamics_profile = {
+            'name': 'sysid_family_v1',
+            'families': ['hip', 'thigh', 'calf'],
+            'joint_patterns': {'hip': '.*_hip_joint', 'thigh': '.*_thigh_joint', 'calf': '.*_calf_joint'},
+            'relative_width_start': 0.0,  # Start at the identified nominal.
+            'relative_width': 0.20,  # Final +/-20% engineering margin, NOT a confidence interval.
+            # Full precision of the frozen evaluated vector; not an optimizer mean.
+            'nominal': {
+                'armature': [1.1944672355657105e-7, 0.006884024589329942, 0.02413908457006231],
+                'friction': [0.25441252752190824, 0.16358004030951478, 0.5733834694149633],
+                'damping': [0.10448624091940006, 0.2435103027929455, 0.2393720950324767],
+            },
+            'units': {'armature': 'kg m^2', 'friction': 'N m', 'damping': 'N m s/rad'},
+            'stiffness_range': [0.0, 0.005],
+            'stiffness_reference_rad': 0.0,
+        }
+
         randomize_joint_armature = True
         joint_armature_range = [0.0, 0.015]
 
@@ -526,9 +548,9 @@ class GO2HardPACTCfgPPO(LeggedRobotCfgPPO):
 
         # pretrained_path = '../../rsl_rl/modules/pretrained_checkpoints/go2_hard_pact/Sep08_hard_pact_start_model_5000_pos_std_mean_torque.pt'
         pretrained_path = ''
-        cenet_explicit_layers = [128, 128]
-        grf_decoder_layers = [128, 128]
-        wrench_decoder_layers = [128, 128]
+        cenet_explicit_layers = [128, 128, 64, 32]
+        grf_decoder_layers = [128, 128, 64, 32]
+        wrench_decoder_layers = [128, 128, 64, 32]
 
     class algorithm(LeggedRobotCfgPPO.algorithm):
         learning_rate = 0.0003

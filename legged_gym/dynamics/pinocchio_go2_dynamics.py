@@ -162,9 +162,18 @@ class PinocchioGo2Dynamics:
                     parameters.get(parameter_name), q_pin, batch, 12
                 ), batch,
             )
+        reference = self.default_joint_position
+        if "joint_stiffness_reference" in parameters:
+            # SysID's additional spring has one configured reference, shared
+            # across environments. Legacy/deployment contexts omit this key;
+            # explicitly restore their original reference on every call.
+            supplied = parameters["joint_stiffness_reference"]
+            if not torch.all(supplied == supplied[0]):
+                raise ValueError("Pinocchio passive spring reference must be shared across environments")
+            reference = supplied[0].expand_as(reference)
         np.copyto(
             self.manager.shared.default_joint_position,
-            self.default_joint_position.detach().cpu().numpy(),
+            reference.detach().cpu().numpy(),
         )
         self.manager.shared.scale_rotational_inertia[0] = float(
             self.scale_rotational_inertia

@@ -512,7 +512,10 @@ class BardGo2Dynamics:
         )
         joint = (
             friction * torch.tanh(v_joint / 0.01)
-            + stiffness * (q_joint - self.default_joint_position)
+            # Only realized SysID transition contexts provide this override.
+            # Absent it, existing deployment/QP and legacy semantics are exact.
+            + stiffness * (q_joint - parameters.get(
+                "joint_stiffness_reference", self.default_joint_position))
             + damping * v_joint
         )
         return torch.cat((context.q_bard.new_zeros(batch, 6), joint), dim=-1)

@@ -202,6 +202,15 @@ class OnPolicyRunnerPACT:
                                        reconstruction_indices=reconstruction_indices,
                                        device=self.device, **self.alg_cfg)
         
+        profile = getattr(self.env.cfg.domain_rand, 'joint_dynamics_profile', None)
+        if self.is_hard_pact and profile is not None:
+            # Raw transition fields are compact family values. Only the optional
+            # realized-physics (BARD) cache expands them to canonical joint order;
+            # deployment/QP mechanics and objectives remain unchanged.
+            self.alg.actual_joint_parameter_family_indices = (
+                self.env.simulator._joint_family_indices.to(self.device))
+            self.alg.actual_joint_stiffness_reference = profile['stiffness_reference_rad']
+
         self.num_steps_per_env = self.cfg["num_steps_per_env"]
         self.save_interval = self.cfg["save_interval"]
 
@@ -735,6 +744,17 @@ class OnPolicyRunnerPACT:
         metadata['checkpoint_provenance'] = getattr(self, '_checkpoint_provenance',
                                                    self.policy_cfg.get('pretrained_path') or None)
         metadata['config'] = self.train_cfg
+        # The transition tensors retain SI family values. Publish their order,
+        # units, nominal and critic encoding alongside the ordinary run config.
+        profile = getattr(self.env.cfg.domain_rand, 'joint_dynamics_profile', None)
+        if profile is not None:
+            from legged_gym.simulator.joint_dynamics_profile import bounds, PARAMETERS
+            metadata['joint_dynamics_profile'] = profile
+            metadata['joint_dynamics_resolved_bounds'] = {
+                p: dict(zip(profile['families'], bounds(profile, p))) for p in PARAMETERS}
+            metadata['joint_dynamics_transition_layout'] = {
+                'joint_' + p: list(profile['families']) for p in PARAMETERS}
+
         with open(os.path.join(self.log_dir, 'hard_pact_run_metadata.json'), 'w') as stream:
             json.dump(metadata, stream, indent=2, sort_keys=True, default=str)
 

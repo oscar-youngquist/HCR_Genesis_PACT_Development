@@ -26,7 +26,7 @@ def held_commands(recording, t, delay):
 def replay(backend, c, recording, parameters):
     r = recording.canonical(c)
     p = ParameterSpace(c).expand(parameters)
-    a, dt = r.arrays, c["timing"]["physics_dt"]
+    a, dt = r.arrays, getattr(backend, "physics_dt", c["timing"]["physics_dt"])
     backend.reset(
         p,
         a["q"][0] + p["bias"],
@@ -123,7 +123,7 @@ def score_replay(
         np.broadcast_to(a["dq"][0], p["bias"].shape),
         r.meta["fixed_base_quaternion_wxyz"],
     )
-    dt = c["timing"]["physics_dt"]
+    dt = getattr(backend, "physics_dt", c["timing"]["physics_dt"])
     start, end = a["state_t"][[0, -1]]
     # Check once on the host before the device lookup: a negative tensor index
     # would otherwise wrap to the final command instead of rejecting missing history.
@@ -174,12 +174,16 @@ def score_replay(
             q, dq = (convert(x) for x in state())
         # Each measured sample is scored once, using the same interpolated
         # encoder-frame trajectory as replay()+metrics(), including endpoints.
-        stop = np.searchsorted(observation, t, side="right")
+        # ceil() covers the recording mathematically, but start + n*dt can
+        # round one ULP below the final measurement (e.g. 0.044 + 72*0.005).
+        # np.interp in full replay clamps that endpoint; streaming must do the
+        # same rather than silently dropping it or failing an otherwise valid run.
+        stop = len(observation) if i == len(times) - 1 else np.searchsorted(observation, t, side="right")
         while cursor < stop:
             alpha = (
                 0.0
                 if not i
-                else (observation[cursor] - times[i - 1]) / (t - times[i - 1])
+                else min(1.0, max(0.0, (observation[cursor] - times[i - 1]) / (t - times[i - 1])))
             )
             qi = q if not i else prev_q + alpha * (q - prev_q)
             vi = dq if not i else prev_dq + alpha * (dq - prev_dq)

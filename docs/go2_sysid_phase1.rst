@@ -912,3 +912,19 @@ IMU frame matches the configured torso frame; equal static/dynamic friction is a
 restricted model; URDF inertias are assumed nominal, not identified; quantized
 delay can be weakly identifiable; ensemble coverage is not guaranteed; final-test
 protocol discipline is partly organizational; no ground-contact fidelity claim.
+
+Controlled replay at HardPACT numerical settings
+------------------------------------------------
+
+See ``docs/go2_sysid_offline_physics.rst`` for the fixed-vector 2/5 ms by 8/4 versus
+4/0 solver experiment, its provenance controls, phase-specific diagnostics and
+reproducible commands. This offline comparison does not modify training defaults
+or rerun CMA-ES.
+
+SysID-centered HardPACT training profile
+----------------------------------------
+
+The selectable Go2 joint-family profile, native physical mappings, engineering
++/-20% bounds, critic/checkpoint schema and no-training smoke commands are
+specified in ``docs/go2_sysid_training_randomization.rst``. These margins are
+not experimentally validated confidence intervals.

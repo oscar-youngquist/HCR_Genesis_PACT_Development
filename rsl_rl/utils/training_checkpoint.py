@@ -243,6 +243,13 @@ def validate(runner, data, operation='resume', *, learning_rate=None):
     if state['version'] != VERSION: raise ValueError('Unsupported training checkpoint version')
     current = contract(runner); saved = state['contract']
     if adapter(runner) == 'hard_pact':
+        # Family-normalized critic inputs have different semantics even when
+        # their widths match. Never silently transplant a scalar/other-profile
+        # critic or optimizer; actor architecture itself is unchanged.
+        def joint_profile(contract):
+            return contract.get('environment', {}).get('settings', {}).get('domain_rand', {}).get('joint_dynamics_profile')
+        if joint_profile(saved) != joint_profile(current):
+            raise ValueError('Incompatible joint dynamics profile/critic normalization; select the legacy profile for legacy checkpoints or start a new run')
         from rsl_rl.algorithms.hard_pact_intervention_curriculum import legacy_extra_strength_contract
         saved = legacy_extra_strength_contract(saved,current)
         from rsl_rl.algorithms.hard_pact_recovery_budget import legacy_recovery_contract

@@ -175,7 +175,7 @@ task_registry.register("go2_hard_pact_pos", Go2HardPACTPos, GO2HardPACTPosCfg(),
 for _hard_variant in HARD_PACT_VARIANTS:
     for _hard_backend in HARD_PACT_BACKENDS:
         _env_cfg, _ppo_cfg = make_hard_pact_variant_configs(
-            _hard_variant, _hard_backend
+            _hard_variant, _hard_backend, joint_profile="sysid"
         )
         task_registry.register(
             f"go2_hard_pact_{_hard_variant}_{_hard_backend}",
@@ -183,7 +183,7 @@ for _hard_variant in HARD_PACT_VARIANTS:
         )
 for _hard_backend in HARD_PACT_BACKENDS:
     # Normal backend tasks inherit editable config, unlike the explicit full ablation.
-    _env_cfg, _ppo_cfg = make_hard_pact_backend_configs(_hard_backend)
+    _env_cfg, _ppo_cfg = make_hard_pact_backend_configs(_hard_backend, joint_profile="sysid")
     task_registry.register(
         f"go2_hard_pact_{_hard_backend}",
         Go2HardPACT, _env_cfg(), _ppo_cfg(),

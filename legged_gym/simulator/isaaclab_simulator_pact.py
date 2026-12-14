@@ -713,10 +713,14 @@ class IsaacLabSimulator_PACT(IsaacLabSimulator):
         return self._reset_cadence
 
     def set_reset_randomization_ranges(self, ranges):
+        # Publish effective width even with cadence disabled (every-reset mode).
+        # This is also the restore path for checkpointed curriculum progress.
+        if getattr(self, '_joint_profile', None) is not None:
+            self._joint_profile_width = ranges['joint_relative_width'][0]
         cadence = self._reset_sampling_cadence()
         if cadence is None:
             return
-        cadence.update_ranges({
+        cadence_ranges = {
             "friction": ranges["ground_friction"],
             "base_mass": ranges["added_base_mass"],
             "com_displacement": sum((tuple(ranges["base_com_"+axis]) for axis in "xyz"),()),
@@ -726,7 +730,16 @@ class IsaacLabSimulator_PACT(IsaacLabSimulator):
             "joint_stiffness": ranges["joint_stiffness"],
             "pd_gain": tuple(ranges["kp_scale"])+tuple(ranges["kd_scale"]),
             "motor_strength": ranges["motor_strength"],
-        })
+        }
+        profile = getattr(self, '_joint_profile', None)
+        if profile is not None:
+            # Track every family boundary, not just the outer envelope: changing
+            # a middle family's bounds must also invalidate its held samples.
+            for parameter in ('armature', 'friction', 'damping'):
+                key = 'armature' if parameter == 'armature' else 'joint_' + parameter
+                cadence_ranges['joint_' + parameter] = tuple(
+                    bound for family in profile['families'] for bound in ranges[key + ':' + family])
+        cadence.update_ranges(cadence_ranges)
 
     def _reset_sample_ids(self, name, env_ids):
         cadence = self._reset_sampling_cadence()
@@ -744,6 +757,32 @@ class IsaacLabSimulator_PACT(IsaacLabSimulator):
 
     def _init_domain_params(self):
         super()._init_domain_params()
+        self._joint_profile = getattr(self._cfg.domain_rand, 'joint_dynamics_profile', None)
+        if self._joint_profile is not None:
+            from .joint_dynamics_profile import family_indices, PARAMETERS
+            from isaaclab.utils.version import get_isaac_sim_version
+            from .joint_dynamics_profile import initial_width
+            self._joint_profile_width = initial_width(self._joint_profile, self._cfg.domain_rand)
+            self._joint_profile_sim_major = get_isaac_sim_version().major
+            names = [self._robot.joint_names[i] for i in self._dof_indices]
+            self._joint_family_indices = torch.tensor(
+                family_indices(self._joint_profile, names), device=self._device)
+            # Explicit motor models own PD and saturation. A second implicit
+            # actuator would overwrite the native passive spring target.
+            if self._robot._has_implicit_actuators:
+                raise RuntimeError('SysID joint profile requires explicit effort actuators')
+            for actuator in self._robot.actuators.values():
+                if torch.any(actuator.stiffness != 0) or torch.any(actuator.damping != 0):
+                    raise RuntimeError('SysID joint profile requires zero actuator-internal PD')
+            for parameter in PARAMETERS:
+                nominal = torch.tensor(self._joint_profile['nominal'][parameter], device=self._device)
+                setattr(self, '_joint_' + parameter, nominal.repeat(self._num_envs, 1))
+            # Start with no implicit drive spring, including when the additional
+            # stiffness perturbation is disabled. Subsequent physical writes
+            # deliberately preserve the separately installed spring.
+            self._robot.write_joint_stiffness_to_sim(0., joint_ids=self._dof_indices)
+            # Disabled randomization means identified nominal, not URDF defaults.
+            self._apply_joint_profile(torch.arange(self._num_envs, device=self._device))
         self._robot_mass = float(self._robot.data.default_mass[0].sum().item())
         self._rand_wrench_vels = torch.zeros(
             self._num_envs, 3, device=self._device
@@ -797,7 +836,40 @@ class IsaacLabSimulator_PACT(IsaacLabSimulator):
              self._cfg.domain_rand.com_pos_y_range,
              self._cfg.domain_rand.com_pos_z_range) = original
 
+    def _apply_joint_profile(self, env_ids):
+        """Use exactly the replay native mapping, preserving the separate spring."""
+        from sysid.adapters.isaaclab import apply_parameters
+        from .joint_dynamics_profile import PARAMETERS
+        values = {name: getattr(self, '_joint_' + name)[env_ids][:, self._joint_family_indices]
+                  for name in PARAMETERS}
+        apply_parameters(self._robot, self._dof_indices, values, self._joint_profile_sim_major,
+                         env_ids=env_ids, clear_stiffness=False)
+
+    def _sample_joint_profile(self, parameter, env_ids):
+        from .joint_dynamics_profile import sample
+        if len(env_ids):
+            env_ids = env_ids.to(device=self._device)
+            getattr(self, '_joint_' + parameter)[env_ids] = sample(
+                self._joint_profile, parameter, len(env_ids), self._device,
+                width=getattr(self, '_joint_profile_width', self._joint_profile['relative_width']))
+            self._apply_joint_profile(env_ids)
+
+    def _randomize_joint_armature(self, env_ids):
+        if getattr(self, '_joint_profile', None) is not None:
+            return self._sample_joint_profile('armature', env_ids)
+        return super()._randomize_joint_armature(env_ids)
+
+    def joint_dynamics_critic_values(self):
+        """Nine normalized family values; raw SI transition buffers are unchanged."""
+        from .joint_dynamics_profile import PARAMETERS, normalized
+        if self._joint_profile is None:
+            return tuple(getattr(self, '_joint_' + p) for p in PARAMETERS)
+        return tuple(normalized(getattr(self, '_joint_' + p), self._joint_profile, p)
+                     for p in PARAMETERS)
+
     def _randomize_joint_friction(self, env_ids):
+        if getattr(self, '_joint_profile', None) is not None:
+            return self._sample_joint_profile('friction', env_ids)
         original = self._cfg.domain_rand.joint_friction_range
         self._cfg.domain_rand.joint_friction_range = getattr(
             self, "joint_friction_bound_current", original
@@ -808,6 +880,8 @@ class IsaacLabSimulator_PACT(IsaacLabSimulator):
             self._cfg.domain_rand.joint_friction_range = original
 
     def _randomize_joint_damping(self, env_ids):
+        if getattr(self, '_joint_profile', None) is not None:
+            return self._sample_joint_profile('damping', env_ids)
         original = self._cfg.domain_rand.joint_damping_range
         self._cfg.domain_rand.joint_damping_range = getattr(
             self, "joint_damping_bound_current", original
@@ -824,6 +898,16 @@ class IsaacLabSimulator_PACT(IsaacLabSimulator):
             self, "joint_stiffness_bound_current",
             self._cfg.domain_rand.joint_stiffness_range_start,
         )
+        if getattr(self, '_joint_profile', None) is not None:
+            bounds = self._joint_profile['stiffness_range']
+            # Explicit actuator write_data_to_sim submits only efforts. Install
+            # the PhysX position target ourselves: spring torque = k*(q_ref-q),
+            # q_ref=0 rad by default, NOT the moving PD action or default pose.
+            # Native elasticity acts in parallel with the saturated motor effort.
+            targets = torch.full_like(self._robot.data.joint_pos,
+                                      self._joint_profile['stiffness_reference_rad'])
+            self._robot.root_physx_view.set_dof_position_targets(
+                targets, env_ids.to(device=self._device, dtype=torch.int32))
         stiffness = torch.rand((len(env_ids), 1), device=self._device)
         stiffness = stiffness * (bounds[1] - bounds[0]) + bounds[0]
         self._joint_stiffness[env_ids] = stiffness

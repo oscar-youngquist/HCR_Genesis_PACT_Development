@@ -12,7 +12,7 @@ from legged_gym.envs.go2.go2_hard_pact_pos.go2_hard_pact_pos_config import (
 )
 
 
-def make_hard_pact_variant_configs(variant_id: str | None, backend: str):
+def make_hard_pact_variant_configs(variant_id: str | None, backend: str, *, joint_profile="legacy"):
     """Backend adaptation plus optional flag-only ablation, like B1Z1 PACT.
 
     None retains the source configuration; named variants explicitly override
@@ -20,6 +20,8 @@ def make_hard_pact_variant_configs(variant_id: str | None, backend: str):
     """
     if variant_id is not None and variant_id not in HARD_PACT_VARIANTS:
         raise ValueError(variant_id)
+    if joint_profile not in ('sysid', 'legacy'):
+        raise ValueError('joint_profile must be sysid or legacy')
     features = resolve_hard_pact_features(variant_id) if variant_id is not None else None
 
     class EnvCfg(GO2HardPACTCfg):
@@ -28,6 +30,16 @@ def make_hard_pact_variant_configs(variant_id: str | None, backend: str):
         store_legacy_history = False
 
         if backend == "isaaclab":
+            # The registry opts HardPACT experiments into SysID explicitly.
+            # Generic factory callers (e.g. BR/MULE) retain legacy behavior.
+            if joint_profile == "sysid":
+                class domain_rand(GO2HardPACTCfg.domain_rand):
+                    joint_dynamics_profile = deepcopy(GO2HardPACTCfg.domain_rand.sysid_joint_dynamics_profile)
+
+                class env(GO2HardPACTCfg.env):
+                    num_privileged_obs = GO2HardPACTCfg.env.num_privileged_obs + (
+                        len(GO2HardPACTCfg.domain_rand.sysid_joint_dynamics_profile['nominal']) * (len(GO2HardPACTCfg.domain_rand.sysid_joint_dynamics_profile['families']) - 1))
+
             class sim(GO2HardPACTCfg.sim):
                 use_pact_adapter = True
 
@@ -61,15 +73,15 @@ def make_hard_pact_variant_configs(variant_id: str | None, backend: str):
     return EnvCfg, PPOCfg
 
 
-def make_hard_pact_backend_configs(backend: str):
+def make_hard_pact_backend_configs(backend: str, *, joint_profile="legacy"):
     """Normal training task: backend identity only, no ablation overrides."""
-    return make_hard_pact_variant_configs(None, backend)
+    return make_hard_pact_variant_configs(None, backend, joint_profile=joint_profile)
 
 
-def make_rss_hard_pact_configs(variant):
+def make_rss_hard_pact_configs(variant, *, joint_profile="sysid"):
     """RSS changes only features; never inherit the Pos pretraining schedule."""
     features = RSS_HARD_PACT_ABLATIONS[variant]
-    BaseEnv, BasePPO = make_hard_pact_backend_configs("isaaclab")
+    BaseEnv, BasePPO = make_hard_pact_backend_configs("isaaclab", joint_profile=joint_profile)
     # Config classes contain inherited mutable lists/dicts. Own these per RSS
     # selector so CLI/curriculum overrides cannot leak into siblings or legacy.
     def isolated(base):

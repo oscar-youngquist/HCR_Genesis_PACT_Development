@@ -1001,6 +1001,16 @@ class PPO_HardPACT:
         mass_com_wrench_world=None, need_qp=False,
     ):
         """Evaluate detached backend mechanics once in bounded chunks."""
+        family_indices = getattr(self, 'actual_joint_parameter_family_indices', None)
+        if kind == 'actual' and family_indices is not None:
+            # Representation conversion only: the optional realized-physics
+            # losses consume per-joint SI values, while transition logs retain
+            # three compact family values. Never change deployment/QP inputs.
+            parameters = dict(parameters)
+            for name in ('joint_armature', 'joint_friction', 'joint_damping'):
+                parameters[name] = parameters[name].index_select(-1, family_indices)
+            parameters['joint_stiffness_reference'] = q.new_full(
+                (len(q), 1), self.actual_joint_stiffness_reference)
         names = ["mass_matrix", "bias", "foot_jacobians", "base_jacobian"]
         if need_qp:
             names.append("foot_acceleration_bias")

@@ -389,9 +389,13 @@ class Go2PACT(BaseTask):
             (self.simulator._kp_scale - self.kp_scale_offset),               # num_actions
             (self.simulator._kd_scale - self.kd_scale_offset),               # num_actions
             self.simulator._motor_strength,                                  # num_actions
-            self.simulator._joint_armature,                                  # 1
-            self.simulator._joint_friction,                                  # 1
-            self.simulator._joint_damping,                                   # 1
+            # The opt-in IsaacLab profile supplies nominal-relative family
+            # coordinates. Legacy tasks retain their three raw scalar values.
+            *(self.simulator.joint_dynamics_critic_values()
+              if hasattr(self.simulator, 'joint_dynamics_critic_values') else (
+                  self.simulator._joint_armature,
+                  self.simulator._joint_friction,
+                  self.simulator._joint_damping))
             ), dim=-1)                                                       # 50
 
         critic_obs = torch.cat(

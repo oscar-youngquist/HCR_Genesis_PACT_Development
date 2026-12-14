@@ -69,7 +69,7 @@ def test_adapter_sampler_calls_and_legacy_fast_path(interval):
 
 
 def test_defaults_empty_reset_rng_and_invalid_settings():
-    assert GO2HardPACTCfg.domain_rand.reset_resample_episodes==100
+    assert GO2HardPACTCfg.domain_rand.reset_resample_episodes==25  # Existing HardPACT cadence; Pos remains 100.
     assert GO2HardPACTPosCfg.domain_rand.reset_resample_episodes==100
     c=ResetRandomizationCadence(2,'cpu',100)
     before=torch.random.get_rng_state()
