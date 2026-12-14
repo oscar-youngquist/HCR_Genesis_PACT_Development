@@ -847,7 +847,7 @@ class GO2HardPACTCfgPPO(LeggedRobotCfgPPO):
         policy_class_name = 'ActorCritic_HardPACT'
         algorithm_class_name = 'PPO_HardPACT'
         num_steps_per_env = 24
-        max_iterations = 16000  # Total absolute PPO budget, not additional updates on resume.
+        max_iterations = 30000  # Total absolute PPO budget, not additional updates on resume.
         grf_dim = 12
         run_name = 'hardpact_50hz_noboot'
         experiment_name = 'go2_pact_rough'

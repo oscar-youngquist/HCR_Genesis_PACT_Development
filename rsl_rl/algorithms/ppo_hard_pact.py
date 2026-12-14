@@ -3042,12 +3042,15 @@ class PPO_HardPACT:
                 # QP consumes the shared policy probability unchanged.
                 contact_probability=(sample_contact_probability if differentiate_qp else sample_contact_probability.detach()),
                 # Exact rollout tau_safe,K-1 reproduces the sampled rate box.
-                previous_torque=qp_batch.get(
-                    "sampled_qp_previous_torque",
-                    qp_batch.get(
-                        "previous_executed_torque",
-                        qp_batch["interval_executed_torque"],
-                    ),
+                # Select lazily: RSS without PINNs intentionally omits the
+                # interval-average label. dict.get defaults are eager and would
+                # read that missing label even when the sampled snapshot exists.
+                previous_torque=(
+                    qp_batch["sampled_qp_previous_torque"]
+                    if "sampled_qp_previous_torque" in qp_batch else
+                    qp_batch["previous_executed_torque"]
+                    if "previous_executed_torque" in qp_batch else
+                    qp_batch["interval_executed_torque"]
                 ),
                 # Sampled joint state defines hard one-step q/qdot boxes.
                 joint_position=sample_q[:, 7:], joint_velocity=sample_v[:, 6:],

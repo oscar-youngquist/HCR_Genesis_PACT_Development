@@ -274,7 +274,10 @@ class StochasticActionReplayTests(unittest.TestCase):
     def test_first_plus_random_replay_holds_initial_grf_conditioning_but_refreshes_sampled_pd(self):
         self._check_sampled_substep_nominal_and_grf("first_plus_random_substep")
 
-    def _check_sampled_substep_nominal_and_grf(self, mode):
+    def test_qp_replay_without_pinn_labels_uses_control_snapshot_fallback(self):
+        self._check_sampled_substep_nominal_and_grf("every_substep", sampled_previous=False)
+
+    def _check_sampled_substep_nominal_and_grf(self, mode, sampled_previous=True):
         algorithm = make_algorithm(action_clip=1.0)
         observation, _, mean, _, transition = self.replay_inputs(algorithm)
         replay = algorithm._replay_action_path(
@@ -292,9 +295,16 @@ class StochasticActionReplayTests(unittest.TestCase):
             "control_torque_limits": torch.full((3, 12), 2.),
             "control_dt": torch.full((3, 1), .02),
             "equivalent_mass_com_wrench_world": torch.zeros(3, 6),
-            "interval_executed_torque": torch.zeros(3, 12),
+            "previous_executed_torque": torch.full((3, 12), .7),
             "pre_q": torch.zeros(3, 19), "pre_v": torch.zeros(3, 18),
         })
+        # Match full RSS storage with both PINNs disabled: no interval-average
+        # actuation label. The sampled rate-box center must take precedence.
+        assert "interval_executed_torque" not in transition
+        expected_previous = transition["previous_executed_torque"]
+        if sampled_previous:
+            expected_previous = torch.full((3, 12), .2)
+            transition["sampled_qp_previous_torque"] = expected_previous
         transition["pre_q"][:, 6] = 1.
         transition["sampled_qp_q"] = transition["pre_q"].clone()
         transition["sampled_qp_q"][:, 7:] = sampled_q
@@ -335,6 +345,9 @@ class StochasticActionReplayTests(unittest.TestCase):
                 feedforward_torque=replay["feedforward_torque"], fb_func=feedback,
                 qp_rows=torch.arange(3), compute_pinn=False,
                 policy_features=(latent, explicit))
+        torch.testing.assert_close(
+            algorithm.hard_pact_qp.solve.call_args.kwargs["previous_torque"],
+            expected_previous, rtol=0, atol=0)
         replayed = algorithm.hard_pact_qp.solve.call_args.kwargs["tau_nom"]
         torch.testing.assert_close(replayed, rollout, rtol=0, atol=0)
         qp_forces = algorithm.hard_pact_qp.solve.call_args.kwargs["force_pred_world"]
