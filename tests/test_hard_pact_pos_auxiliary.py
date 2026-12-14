@@ -150,6 +150,8 @@ def test_hard_pact_pos_auxiliary_trains_both_physics_heads_and_logs_parts():
     result = algorithm._compute_vae_loss(
         history, grf_target, privileged_target, explicit_target, valid,
         executed_torque, wrench_target, wrench_active,
+        current_nominal_torque=torch.randn_like(executed_torque),
+        interval_swing_mask=torch.ones(history.shape[0], 4, dtype=torch.bool),
     )
     total, metrics = result[0], result[-1]
     total.backward()

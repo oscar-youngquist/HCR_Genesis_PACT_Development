@@ -248,6 +248,7 @@ class GRFIntegrationTests(unittest.TestCase):
         task.cfg = GO2HardPACTCfg()
         task.simulator = sim
         task.grf_processor = processor
+        task._pending_action_replay_transition = {}
         task._pre_sim_step = lambda actions: actions
         task.post_physics_step = lambda: None
         task.obs_buf = torch.zeros(1, task.cfg.env.num_observations)

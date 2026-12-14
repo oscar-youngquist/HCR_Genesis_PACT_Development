@@ -874,7 +874,7 @@ class PPO_HardPACT:
         self.transition.hard_pact = infos.get("hard_pact_transition")
         if self.compact_no_qp and self.transition.hard_pact is not None:
             required = {
-                "previous_executed_torque", "total_external_wrench_label_yaw_normalized",
+                "previous_executed_torque", "nominal_torque", "interval_swing_mask", "total_external_wrench_label_yaw_normalized",
                 "sustained_wrench_active_mask", "push_event_mask", "reset_mask",
                 "timeout_mask", "teleport_mask", "physics_valid_mask",
             }
@@ -1301,8 +1301,8 @@ class PPO_HardPACT:
 
             # Owned PCGrad computes PPO VJPs only for actor/critic parameters.
             # Keep the live features/action graph for the shared QP, so its
-            # encoder VJP can also follow torque conditioning without another
-            # policy evaluation or a different latent-noise draw.
+            # encoder VJP follows the latent without another policy evaluation
+            # or a different noise draw; decoder torque snapshots are detached.
             ppo_loss, surrogate_loss, value_loss, current_actions, policy_features = self._compute_rl_loss(obs_batch, obs_hist_batch, actions_batch,
                                                                                           critic_obs_batch, old_sigma_batch, old_mu_batch,
                                                                                           old_actions_log_prob_batch,
@@ -1314,7 +1314,8 @@ class PPO_HardPACT:
 
             # Rebuild the same stochastic action path under the current
             # policy, then select the source chosen by the rollout's exact
-            # delay. This is the only nominal torque used by HardPACT physics.
+            # delay. This live nominal drives QP actuation; GRF conditioning
+            # instead uses the stored initial-state interval snapshot.
             replay = None if self.compact_coupled_ppo else self._replay_action_path(
                 current_actions, obs_batch,
                 self.storage.current_hard_pact_batch,
@@ -1608,6 +1609,7 @@ class PPO_HardPACT:
                                 obs_batch[diagnostic_indices], obs_hist_batch[diagnostic_indices],
                                 obs_target[diagnostic_indices],
                                 self.storage.current_hard_pact_batch["previous_executed_torque"][diagnostic_indices],
+                                self.storage.current_hard_pact_batch["nominal_torque"][diagnostic_indices],
                             )
                             latent_ablation_ran = True
                 self.encoder_pcgrad.zero_grad()
@@ -2282,7 +2284,7 @@ class PPO_HardPACT:
 
     def _compute_auxiliary_decoder_loss(
         self, sample, explicit, nominal_torque, privileged_target, grf_target,
-        wrench_target, valid, active_mask, neutral_mask,
+        wrench_target, valid, active_mask, neutral_mask, current_nominal_torque, interval_swing_mask, swing_valid_mask,
     ):
         """Train all three decoders on the encoder phase's valid, fixed inputs.
 
@@ -2296,7 +2298,7 @@ class PPO_HardPACT:
         )
         reconstruction = self.decoder(torch.cat((sample.detach(), explicit.detach()), dim=-1))
         heads = self.actor_critic.physics_heads(
-            sample.detach(), explicit.detach(), nominal_torque.detach()
+            sample.detach(), explicit.detach(), nominal_torque.detach(), current_nominal_torque.detach()
         )
         privileged = self._masked_mse(reconstruction, privileged_target.detach(), valid)
         grf = normalized_grf_huber_loss(heads.grf_normalized, grf_target.detach(), valid, axis_weights=self.grf_axis_loss_weights)
@@ -2323,7 +2325,8 @@ class PPO_HardPACT:
             # Only the decoder phase includes this extra objective. Its
             # dedicated forward detaches every input, including z and torque.
             swing_loss, statistics = physics.swing_grf_auxiliary(
-                sample, explicit, nominal_torque, heads.grf_normalized, valid,
+                sample, explicit, nominal_torque, heads.grf_normalized, valid.bool() & swing_valid_mask.bool(),
+                current_nominal_torque, interval_swing_mask,
             )
             result["loss"] = result["loss"] + swing_loss
             result["grf_swing_consistency_loss"] = swing_loss
@@ -2342,8 +2345,7 @@ class PPO_HardPACT:
         heads share ``z = mu + exp(logvar/2) eps``.  The explicit estimate is
         the third encoder branch ``e = D_e(h)`` beside ``mu(h)`` and
         ``logvar(h)``. The physics heads stop gradients through ``e`` while
-        retaining gradients through ``z`` (and nominal torque for the GRF
-        head). Runtime inference remains deterministic on ``mu``.
+        retaining gradients through ``z``. Both torque snapshots are detached. Runtime inference remains deterministic on ``mu``.
         """
         # Match HardPACTPos: invalid transitions must not enter a decoder or
         # any loss arithmetic. This also makes the VAE sample stream invariant
@@ -2372,7 +2374,9 @@ class PPO_HardPACT:
         estimator = self.actor_critic.explicit_estimator(features)
         explicit = estimator.explicit_for_policy
         reconstruction = self.decoder(torch.cat((sample, explicit), dim=-1))
-        heads = self.actor_critic.physics_heads(sample, explicit, nominal_torque)
+        current_nominal_torque = transition["nominal_torque"].detach()[rows]
+        interval_swing_mask = transition["interval_swing_mask"].detach()[rows]
+        heads = self.actor_critic.physics_heads(sample, explicit, nominal_torque, current_nominal_torque)
 
         privileged = self._masked_mse(
             reconstruction, privileged_target.detach(), valid
@@ -2442,6 +2446,9 @@ class PPO_HardPACT:
             metrics["decoder_inputs"] = {
                 "sample": sample.detach(), "explicit": explicit.detach(),
                 "nominal_torque": nominal_torque.detach(),
+                "current_nominal_torque": current_nominal_torque,
+                "interval_swing_mask": interval_swing_mask,
+                "swing_valid_mask": transition["physics_valid_mask"].detach()[rows],
                 "privileged_target": privileged_target,
                 "grf_target": grf_target, "wrench_target": wrench_target,
                 "valid": valid, "active_mask": active_mask,
@@ -2755,7 +2762,8 @@ class PPO_HardPACT:
             # but neither may reach the actor through torque conditioning.
             # The explicit estimate is separately detached inside the head.
             grf_normalized = self.actor_critic.physics_estimator.predict_grf(
-                latent, explicit, batch['previous_executed_torque'].detach()
+                latent, explicit, batch['previous_executed_torque'].detach(),
+                batch['nominal_torque'].detach()
             ).reshape(-1, 4, 3)
             return _yaw_local_to_world(
                 self.actor_critic.physics_estimator.grf_to_physical(
@@ -2954,7 +2962,7 @@ class PPO_HardPACT:
             sampled_nominal, grf_nominal = replay_qp_torques(
                 qp_desired_position,qp_feedforward,qp_batch,fb_func)
             sample_grf_normalized = self.actor_critic.physics_estimator.predict_grf(
-                qp_latent, qp_explicit, grf_nominal
+                qp_latent, qp_explicit, grf_nominal, qp_batch["nominal_torque"].detach()
             ).reshape(-1, 4, 3)
             # Reconstruct physical Newtons exactly once, then rotate from the
             # normalized decoder's yaw-local frame into sampled J_f's world frame.

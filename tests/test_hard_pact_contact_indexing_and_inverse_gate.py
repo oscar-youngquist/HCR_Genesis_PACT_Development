@@ -106,6 +106,9 @@ def _run_owned_update(qp_mode,device):
     q[..., 7:] = torch.tensor([0., .8, -1.5] * 4)
     fields = {
         "previous_executed_torque": zeros(12)+.15,
+        "nominal_torque": zeros(12)+.3,
+        "interval_swing_mask": zeros(4).bool(),
+        "physics_valid_mask": torch.ones_like(zeros(1),dtype=torch.bool),
         "pre_q": q, "pre_v": zeros(18), "post_v": zeros(18),
         "control_dt": torch.full((2, 4, 1), .02),
         # Rows represent bounded non-QP, successful-QP, and fallback commands;
@@ -156,7 +159,7 @@ def _run_owned_update(qp_mode,device):
             getattr(storage, name)[t].copy_(value)
     storage.advantages.normal_()
     storage.grf_targets[..., 2::3] = .3
-    assert not storage.wb_contact_forces.any()  # The real Isaac Lab failure condition.
+    assert storage.wb_contact_forces is None or not storage.wb_contact_forces.any()  # The real Isaac Lab failure condition.
     measured, gradients = [], []
     from rsl_rl.algorithms.hard_pact_bard import (
         corrected_bard_inverse_dynamics_loss, differentiable_bard_rollout_loss,
@@ -204,11 +207,11 @@ def _run_owned_update(qp_mode,device):
         replayed_nominal.append(result["nominal_torque"].detach().clone())
         return result
 
-    def checked_grf(latent, explicit, torque):
+    def checked_grf(latent, explicit, torque, current):
         # Both PINNs share the first nominal-conditioned prediction; later
         # calls belong to the independent auxiliary update phases.
         grf_torques.append((torque.detach().clone(), torque.requires_grad))
-        return predict_grf(latent, explicit, torque)
+        return predict_grf(latent, explicit, torque, current)
 
     def checked_loss(**kwargs):
         assert "mass_com_wrench_world" not in kwargs

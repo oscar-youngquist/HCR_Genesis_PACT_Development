@@ -211,7 +211,7 @@ class CorrectedInverseLossTests(unittest.TestCase):
         latent = torch.randn(2, 16, requires_grad=True)
         explicit = torch.randn(2, 11, requires_grad=True)
         torque = torch.randn(2, 12, requires_grad=True)
-        prediction = heads(latent, explicit, torque)
+        prediction = heads(latent, explicit, torque, torch.zeros_like(torque))
         data = self.inputs(2)
         data["required_generalized_force"].normal_()
         data["interval_grf_world"] = heads.grf_to_physical(
@@ -960,7 +960,7 @@ class RolloutEndToEndGradientTests(unittest.TestCase):
         # A compact differentiable stand-in for the legacy action/PD mapping;
         # both policy heads contribute to the torque sent through the solve.
         control_torque = position_action + torque_action
-        heads = actor.physics_heads(latent, explicit, control_torque)
+        heads = actor.physics_heads(latent, explicit, control_torque, torch.zeros_like(control_torque))
         result = differentiable_bard_rollout_loss(
             context=context,
             control_torque=control_torque,

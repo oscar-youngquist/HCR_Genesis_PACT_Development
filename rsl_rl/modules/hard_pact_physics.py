@@ -694,7 +694,7 @@ class DeploymentPhysicsHeads(nn.Module):
         self.explicit_dim = int(explicit_dim)
         self.grf_swing = GRFSwingConfig() if grf_swing is None else grf_swing
         self.grf_head = _physics_head(
-            latent_dim + explicit_dim + 12, grf_hidden_layers, 12
+            latent_dim + explicit_dim + 24, grf_hidden_layers, 12
         )
         self.wrench_head = _physics_head(
             latent_dim + explicit_dim + 12, wrench_hidden_layers, 6
@@ -713,7 +713,7 @@ class DeploymentPhysicsHeads(nn.Module):
         # Semantic guard also covers raw model/weights-only loads, not just
         # full training envelopes. Old point-wrench heads are not interchangeable.
         self.register_buffer('wrench_origin_semantics', torch.tensor(3, dtype=torch.int64))
-        self.register_buffer('physics_input_semantics', torch.tensor(2, dtype=torch.int64))
+        self.register_buffer('physics_input_semantics', torch.tensor(3, dtype=torch.int64))
         if height_label_mode not in ('center_weighted','uniform') or not math.isfinite(height_label_sigma_m) or height_label_sigma_m<=0:
             raise ValueError('Invalid height label mode/sigma')
         self.register_buffer('height_label_semantics',torch.tensor(
@@ -733,8 +733,8 @@ class DeploymentPhysicsHeads(nn.Module):
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         semantics=state_dict.get(prefix+'physics_input_semantics')
-        if semantics is None or semantics.numel()!=1 or int(semantics)!=2:
-            raise RuntimeError('Incompatible physics inputs: expected v2 previous-executed-total-torque conditioning; legacy nominal-torque heads require explicit retraining/migration')
+        if semantics is None or semantics.numel()!=1 or int(semantics)!=3:
+            raise RuntimeError('Incompatible physics inputs: expected v3 previous-executed plus current pre-QP torque; use explicit migrate_grf_v2_state_dict for v2 weights (fresh optimizer required)')
         height=state_dict.get(prefix+'height_label_semantics')
         if height is None or not torch.equal(height.to(self.height_label_semantics),self.height_label_semantics):
             raise RuntimeError('Incompatible explicit height label semantics/mode/sigma; explicit retraining/migration required')
@@ -743,11 +743,13 @@ class DeploymentPhysicsHeads(nn.Module):
             raise RuntimeError('Incompatible HardPACT wrench origin: expected v3 applied wrench about base-link origin; old application-point heads require explicit retraining/migration, not a silent load')
         return super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
-    def forward(self, latent_sample, explicit, nominal_torque):
+    def forward(self, latent_sample, explicit, nominal_torque, current_nominal_torque):
         """Evaluate both heads from the reparameterized training sample.
 
         The historical ``nominal_torque`` argument name now denotes the
         previous completed substep's total executed torque in physical Nm.
+        ``current_nominal_torque`` is the held, bounded k=0 PD+FF torque; it
+        extends only the GRF head, leaving wrench conditioning unchanged.
 
         ``explicit`` conditions the predictions by value only.  Detaching it
         at each decoder boundary prevents either physics loss from optimizing
@@ -761,16 +763,17 @@ class DeploymentPhysicsHeads(nn.Module):
             )
         if nominal_torque.shape[-1] != 12:
             raise ValueError("previous executed total torque must be 12-D")
-        grf = self.predict_grf(latent_sample, explicit, nominal_torque)
+        grf = self.predict_grf(latent_sample, explicit, nominal_torque, current_nominal_torque)
         wrench = self.predict_wrench(latent_sample, explicit, nominal_torque)
         return PhysicsHeadOutput(
             grf, wrench,
         )
 
-    def predict_grf(self, latent_sample, explicit, nominal_torque):
+    def predict_grf(self, latent_sample, explicit, nominal_torque, current_nominal_torque):
         """Control-rate prediction; torque is the detached causal execution snapshot.
 
-        Argument name retained for source compatibility, not nominal-action semantics.
+        The previous torque and initial-state, delay-selected nominal torque are
+        held across the interval. Neither input carries an actor gradient.
         """
         if (latent_sample.shape[-1] != self.latent_dim
                 or explicit.shape[-1] != self.explicit_dim):
@@ -779,9 +782,12 @@ class DeploymentPhysicsHeads(nn.Module):
             )
         if nominal_torque.shape[-1] != 12:
             raise ValueError("previous executed total torque must be 12-D")
+        if current_nominal_torque.shape[-1] != 12:
+            raise ValueError("current initial-state pre-QP torque must be 12-D")
         stopped_explicit = explicit.detach()
         return self.grf_head(
-            torch.cat((latent_sample, stopped_explicit, nominal_torque.detach()), dim=-1)
+            torch.cat((latent_sample, stopped_explicit, nominal_torque.detach(),
+                       current_nominal_torque.detach()), dim=-1)
         )
 
     def grf_to_physical(self, prediction_normalized):
@@ -796,12 +802,14 @@ class DeploymentPhysicsHeads(nn.Module):
             self.grf_to_physical(prediction_normalized), contact_probability, self.grf_swing,
         )
 
-    def swing_grf_auxiliary(self, latent, explicit, nominal_torque, raw_normalized, valid):
+    def swing_grf_auxiliary(self, latent, explicit, nominal_torque, raw_normalized, valid, current_nominal_torque, interval_swing_mask):
         """A separate graph that can reach *only* this GRF decoder's weights.
 
-        All shared features and the torque action are detached before this
+        All shared features and both torque snapshots are detached before this
         forward. Existing supervised/PINN graphs remain untouched. Do not use
         the gated force as a training prediction: physical zero is the target.
+        ``interval_swing_mask`` is measured privileged supervision only;
+        ``valid`` excludes reset/timeout/teleport/push-invalid transitions.
         """
         cfg = self.grf_swing
         if not cfg.active:
@@ -811,12 +819,13 @@ class DeploymentPhysicsHeads(nn.Module):
         if cfg.loss_weight > 0.0:
             raw_normalized = self.predict_grf(
                 latent.detach()[rows], explicit, nominal_torque.detach()[rows],
+                current_nominal_torque.detach()[rows],
             )
         else:
             # Gate-only diagnostics reuse the existing raw prediction.
             raw_normalized = raw_normalized.detach()[rows]
         physical = self.grf_to_physical(raw_normalized).reshape(-1, 4, 3)
-        swing = explicit[:, 3:7] < cfg.threshold
+        swing = interval_swing_mask.detach()[rows].bool()
         # Select before loss arithmetic: inactive/invalid NaN rows cannot
         # contaminate the zero-swing result or its gradients.
         selected = physical[swing]
@@ -830,7 +839,8 @@ class DeploymentPhysicsHeads(nn.Module):
                 "swing_count": count,
                 "foot_count": count.new_tensor(swing.numel()),
                 "raw_norm_sum": norm_sum,
-                "removed_norm_sum": norm_sum if cfg.enabled else norm_sum.new_zeros(()),
+                "removed_norm_sum": (physical.detach()[explicit[:, 3:7] < cfg.threshold].norm(dim=-1).sum()
+                                     if cfg.enabled else norm_sum.new_zeros(())),
                 "squared_sum": squared_sum.detach(),
             }
         return loss, statistics
@@ -859,3 +869,25 @@ class DeploymentPhysicsHeads(nn.Module):
         return sanitize_and_clip_wrench_for_qp(
             self.wrench_to_physical(prediction_normalized), self.wrench_qp_clip
         )
+
+
+def migrate_grf_v2_state_dict(state_dict):
+    """Explicit weights-only v2 -> v3 migration; never migrate optimizer moments.
+
+    Append zero columns so initial GRF and wrench outputs exactly match v2.
+    Call on a raw model state dict before loading a newly constructed model.
+    Full training/deployment envelopes must be regenerated under the v3 contract.
+    """
+    migrated = state_dict.copy()
+    keys = [k for k in migrated if k.endswith('physics_input_semantics')]
+    if not keys:
+        raise ValueError('No physics input semantics marker found')
+    for key in keys:
+        if int(migrated[key]) != 2:
+            raise ValueError('Migration requires v2 previous-executed torque heads')
+        prefix = key[:-len('physics_input_semantics')]
+        weight_key = prefix + 'grf_head.0.weight'
+        weight = migrated[weight_key]
+        migrated[weight_key] = torch.cat((weight, weight.new_zeros(weight.shape[0], 12)), dim=1)
+        migrated[key] = migrated[key].new_tensor(3)
+    return migrated

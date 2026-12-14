@@ -57,6 +57,9 @@ def make_algorithm(**kwargs):
 def make_batch(batch=5):
     torch.manual_seed(11)
     transition = {
+        "nominal_torque": torch.randn(batch, 12),
+        "interval_swing_mask": torch.ones(batch, 4, dtype=torch.bool),
+        "physics_valid_mask": torch.ones(batch, 1, dtype=torch.bool),
         "total_external_wrench_label_yaw_normalized": torch.randn(batch, 6),
         "sustained_wrench_active_mask": torch.tensor(
             [[True], [False], [True], [False], [False]]
@@ -110,7 +113,7 @@ class HardPACTAuxiliaryTests(unittest.TestCase):
         rng = torch.random.get_rng_state()
         metrics = latent_ablation_metrics(
             clone, decoder, observation, history, reconstruction_target,
-            nominal_torque,
+            nominal_torque, torch.zeros_like(nominal_torque),
         )
         torch.testing.assert_close(torch.random.get_rng_state(), rng)
         self.assertIn("latent/ablation/zero/policy_rms_change", metrics)

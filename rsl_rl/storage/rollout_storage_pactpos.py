@@ -46,6 +46,9 @@ class RolloutStoragePACTPos:
             self.obs_targets = None  # next time-step from observations, used by decoder output
             # HardPACTPos-only supervised deployment-head labels. Legacy
             # PACTPos leaves these unset and allocates no additional storage.
+            self.current_nominal_torques = None
+            self.interval_swing_masks = None
+            self.physics_valid_masks = None
             self.executed_torque_targets = None
             self.wrench_targets = None
             self.wrench_active_masks = None
@@ -84,7 +87,11 @@ class RolloutStoragePACTPos:
         self.grf_targets = torch.zeros(num_transitions_per_env, num_envs, *grf_shape, device=self.device)
         self.observation_targets = torch.zeros(num_transitions_per_env, num_envs, *sinle_critc_obs_shape, device=self.device)
         self.hard_pact_auxiliary = bool(hard_pact_auxiliary)
+        self.current_grf_conditioning = None
         if self.hard_pact_auxiliary:
+            self.current_nominal_torques = torch.zeros(num_transitions_per_env, num_envs, 12, device=self.device)
+            self.interval_swing_masks = torch.zeros(num_transitions_per_env, num_envs, 4, device=self.device, dtype=torch.bool)
+            self.physics_valid_masks = torch.zeros(num_transitions_per_env, num_envs, 1, device=self.device, dtype=torch.bool)
             self.executed_torque_targets = torch.zeros(
                 num_transitions_per_env, num_envs, 12, device=self.device
             )
@@ -149,6 +156,9 @@ class RolloutStoragePACTPos:
         self.grf_targets[self.step].copy_(transition.grf_targets)
         self.observation_targets[self.step].copy_(transition.obs_targets)
         if self.hard_pact_auxiliary:
+            self.current_nominal_torques[self.step].copy_(transition.current_nominal_torques)
+            self.interval_swing_masks[self.step].copy_(transition.interval_swing_masks)
+            self.physics_valid_masks[self.step].copy_(transition.physics_valid_masks)
             self.executed_torque_targets[self.step].copy_(
                 transition.executed_torque_targets
             )
@@ -292,6 +302,14 @@ class RolloutStoragePACTPos:
                 old_sigma_batch = old_sigma[batch_idx]
 
                 terminated_batch = 1.0 - dones[batch_idx]
+                if self.hard_pact_auxiliary:
+                    # Keep measured swing validity separate: do not change
+                    # the existing regression masks or minibatch tuple contract.
+                    self.current_grf_conditioning = {
+                        "current_nominal_torque": self.current_nominal_torques.flatten(0, 1)[batch_idx],
+                        "interval_swing_mask": self.interval_swing_masks.flatten(0, 1)[batch_idx],
+                        "swing_valid_mask": self.physics_valid_masks.flatten(0, 1)[batch_idx],
+                    }
                 yield terminated_batch, obs_batch, critic_observations_batch, obs_hist_batch, explicit_labels_batch, \
                         grf_labels_batch, obs_labels_batch, actions_batch, target_values_batch, \
                         advantages_batch, returns_batch, old_actions_log_prob_batch, old_mu_batch, \

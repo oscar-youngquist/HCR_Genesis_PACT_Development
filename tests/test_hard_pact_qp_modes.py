@@ -14,9 +14,9 @@ from test_hard_pact_reduced_qp import inputs, solver
 class Heads(torch.nn.Module):
     def __init__(self):
         super().__init__();self.gain=torch.nn.Parameter(torch.tensor(.01));self.calls=0
-    def predict_grf(self,z,e,tau):
+    def predict_grf(self,z,e,tau,current):
         self.calls+=1
-        f=tau*self.gain
+        f=(tau.detach()+current.detach())*self.gain
         return f+tau.new_tensor([0.,0.,.08]*4)
     def grf_to_physical(self,x):return x*250
     def wrench_to_qp_physical(self,x):return x
@@ -24,6 +24,7 @@ class Heads(torch.nn.Module):
 
 def fixture(mode,n=8):
     task=Go2HardPACT.__new__(Go2HardPACT)
+    task._pending_action_replay_transition={"nominal_torque":torch.full((n,12),.3)}
     task.num_envs=n;task.device=torch.device("cpu")
     task.cfg=SimpleNamespace(sim=SimpleNamespace(dt=.01),control=SimpleNamespace(decimation=4,
         clip_torque_rate_without_qp=True,torque_rate_limit_nm_s=10.))
@@ -109,7 +110,7 @@ def test_control_reset_bounds_no_held_correction_and_current_parameter_replay(mo
         torch.testing.assert_close(nominal,packet["sampled_qp_rollout_nominal_torque"],rtol=0,atol=0)
         torch.testing.assert_close(condition,packet["sampled_qp_grf_conditioning_torque"],rtol=0,atol=0)
         force=task._yaw_local_to_world(heads.grf_to_physical(
-            heads.predict_grf(None,None,condition)).reshape(8,4,3),packet["sampled_qp_q"][:,3:7])
+            heads.predict_grf(None,None,condition,task._pending_action_replay_transition["nominal_torque"])).reshape(8,4,3),packet["sampled_qp_q"][:,3:7])
         torch.testing.assert_close(force.flatten(1),packet["sampled_qp_rollout_grf_world"],rtol=0,atol=0)
         data=inputs(8,torch.float32)
         data.update(tau_nom=nominal,force_pred_world=force,contact_probability=packet["sampled_qp_rollout_contact_probability"],
@@ -129,8 +130,8 @@ def test_control_reset_bounds_no_held_correction_and_current_parameter_replay(mo
 def test_contract_rejects_retired_modes_and_partition_preserved():
     assert HardPACTQPConfig().qp_update_mode=="random_one_substep"
     for mode in ("every_substep","random_one_substep","first_plus_random_substep"):
-        c={"schema_version":19,"qp_update":qp_update_contract(mode,4),
-           "physics_input_semantics":"previous_completed_substep_total_torque_v2",
+        c={"schema_version":20,"qp_update":qp_update_contract(mode,4),
+           "physics_input_semantics":"previous_executed_and_initial_nominal_torque_v3",
            "height_label":{"version":2,"mode":"center_weighted","sigma_m":.2}}
         assert validate_qp_deployment_contract(c) is c
         assert c["qp_update"]["ppo_projection_loss_multiplier"]==1

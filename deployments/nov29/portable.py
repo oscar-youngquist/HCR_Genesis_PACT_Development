@@ -41,9 +41,9 @@ class Policy(nn.Module):
         return torch.cat((self.position(h), self.feedforward(h)), -1), latent, explicit
 
     @torch.jit.export
-    def physics(self, latent: Tensor, explicit: Tensor, previous_executed_total_nm: Tensor):
-        inputs = torch.cat((latent, explicit, previous_executed_total_nm), -1)
-        grf = self.grf(inputs) * self.grf_scale
+    def physics(self, latent: Tensor, explicit: Tensor, previous_executed_total_nm: Tensor, current_nominal_total_nm: Tensor):
+        inputs = torch.cat((latent, explicit.detach(), previous_executed_total_nm.detach()), -1)
+        grf = self.grf(torch.cat((inputs, current_nominal_total_nm.detach()), -1)) * self.grf_scale
         raw_wrench = self.wrench(inputs) * self.wrench_scale
         qp_wrench = torch.nan_to_num(raw_wrench).clamp(-self.wrench_clip, self.wrench_clip)
         return grf.reshape(-1, 4, 3), raw_wrench, qp_wrench

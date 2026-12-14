@@ -19,20 +19,28 @@ class HardPACTPolicy:
             height_label_sigma_m=getattr(env.cfg.deployment_physics,'height_label_sigma_m',.20)).to(env.device)
         self.model.load_state_dict(checkpoint['model_state_dict'],strict=True)
         self.model.eval().requires_grad_(False);self.env=env
+        self._pre_sim_step = env._pre_sim_step
+        env._pre_sim_step = self._prepare_shadow_predictions
 
     def act(self,step):
         obs,hist,*_=self.env.get_observations()
         self.observation=obs.detach();action=self.model.act_inference(obs,hist)
-        if not self.env._hard_pact_rollout_qp_enabled:
-            # Same control-rate decoder snapshot as QP mode, diagnostic only.
-            torque=self.env.simulator.hard_pact_executed_torque().detach().clone()
-            torque[self.env.episode_length_buf==0]=0.
-            heads=self.model.physics_estimator
-            latent,explicit=self.model.cenet_z,self.model.cenet_torso_velo
-            self.shadow_predictions=dict(explicit=explicit.detach(),torque=torque,
-                grf=heads.grf_to_physical(heads.predict_grf(latent,explicit,torque)).reshape(-1,4,3),
-                wrench=heads.wrench_to_physical(heads.predict_wrench(latent,explicit,torque)))
         return action
+
+    def _prepare_shadow_predictions(self, actions):
+        # Run after delay selection and k=0 nominal construction, once per
+        # control interval. Do not peek at the completed interval's labels.
+        selected = self._pre_sim_step(actions)
+        if not self.env._hard_pact_rollout_qp_enabled and self.model.cenet_z is not None:
+            packet = self.env._pending_action_replay_transition
+            torque = packet['previous_executed_torque']
+            heads = self.model.physics_estimator
+            latent, explicit = self.model.cenet_z, self.model.cenet_torso_velo
+            self.shadow_predictions = dict(explicit=explicit.detach(), torque=torque,
+                grf=heads.grf_to_physical(heads.predict_grf(
+                    latent, explicit, torque, packet['nominal_torque'])).reshape(-1,4,3),
+                wrench=heads.wrench_to_physical(heads.predict_wrench(latent,explicit,torque)))
+        return selected
 
     def reset(self,ids):pass  # The owning HardPACT environment resets its histories.
 

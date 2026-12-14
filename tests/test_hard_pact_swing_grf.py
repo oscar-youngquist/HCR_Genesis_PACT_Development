@@ -60,9 +60,9 @@ def test_consistency_routes_only_to_grf_and_preserves_rng(actor_class):
     _, _, latent, explicit = actor.cenet_enc_forward(torch.randn(3, 1140))
     pos, ff = actor.actor_forward(torch.cat((torch.randn(3, 57), latent, explicit), -1))
     torque = 3. * pos + ff  # Deliberately connected to the actor and encoder.
-    raw = heads.predict_grf(latent, explicit, torque)
+    raw = heads.predict_grf(latent, explicit, torque, torque)
     rng = torch.get_rng_state()
-    loss, stats = heads.swing_grf_auxiliary(latent, explicit, torque, raw, torch.ones(3, 1))
+    loss, stats = heads.swing_grf_auxiliary(latent, explicit, torque, raw, torch.ones(3, 1), torque, torch.ones(3, 4, dtype=torch.bool))
     torch.testing.assert_close(torch.get_rng_state(), rng)
     expected = .4 * (heads.grf_to_physical(raw) / heads.grf_scale_n).square().sum() / 12
     torch.testing.assert_close(loss, expected)
@@ -74,15 +74,15 @@ def test_no_swing_zero_loss_and_disabled_no_extra_forward():
     actor = _small_actor()
     heads = actor.physics_estimator
     latent, explicit, torque = torch.randn(2, 16), torch.rand(2, 11), torch.randn(2, 12)
-    raw = heads.predict_grf(latent, explicit, torque)
+    raw = heads.predict_grf(latent, explicit, torque, torque)
     heads.grf_swing = GRFSwingConfig(True, 0., 1.)
-    loss, stats = heads.swing_grf_auxiliary(latent, explicit, torque, raw, torch.ones(2, 1))
+    loss, stats = heads.swing_grf_auxiliary(latent, explicit, torque, raw, torch.ones(2, 1), torque, torch.zeros(2, 4, dtype=torch.bool))
     assert loss.isfinite() and loss == 0 and stats["swing_count"] == 0
     loss.backward()
     assert all(p.grad is not None and p.grad.eq(0).all() for p in heads.grf_head.parameters())
     heads.grf_swing = GRFSwingConfig()
     with patch.object(heads, "predict_grf", side_effect=AssertionError("disabled forward")):
-        zero, stats = heads.swing_grf_auxiliary(latent, explicit, torque, raw, torch.ones(2, 1))
+        zero, stats = heads.swing_grf_auxiliary(latent, explicit, torque, raw, torch.ones(2, 1), torque, torch.zeros(2, 4, dtype=torch.bool))
         assert zero == 0 and stats is None
         assert gate_grf_for_qp(raw, explicit[:, 3:7], heads.grf_swing) is raw
 
@@ -100,7 +100,7 @@ def test_real_auxiliary_phase_adds_only_exclusive_loss(position_only):
                 torch.zeros(3, 1, dtype=torch.bool))
         def run():
             torch.manual_seed(91)
-            result = alg._compute_vae_loss(*args)
+            result = alg._compute_vae_loss(*args, current_nominal_torque=torch.zeros(3,12), interval_swing_mask=torch.ones(3,4,dtype=torch.bool))
             return result[0], result[-1]
     else:
         batch = make_batch(3)
@@ -133,12 +133,12 @@ def test_statistics_partition_mask_and_physical_zero_target():
     valid = torch.tensor([[1], [1], [1], [0]])
     latent[-1] = torque[-1] = float("nan")
     sums = []
-    with patch.object(heads, "predict_grf", side_effect=lambda z, e, tau: tau), \
+    with patch.object(heads, "predict_grf", side_effect=lambda z, e, tau, current: tau), \
          patch.object(heads, "grf_to_physical", side_effect=lambda raw: raw * heads.grf_scale_n + 10.):
         for partitions in ((slice(None),), (slice(0, 1), slice(1, 4))):
             accumulator = GRFSwingMetricsAccumulator(heads.grf_swing)
             for rows in partitions:
-                _, stats = heads.swing_grf_auxiliary(latent[rows], explicit[rows], torque[rows], torque[rows], valid[rows])
+                _, stats = heads.swing_grf_auxiliary(latent[rows], explicit[rows], torque[rows], torque[rows], valid[rows], torque[rows], (explicit[rows, 3:7] < .5))
                 accumulator.add(stats)
             sums.append(accumulator.finalize())
     for name in sums[0]:
@@ -170,7 +170,7 @@ def test_config_contract_and_strict_pos_migration():
         cfg.deployment_physics.grf_swing_loss_weight = .2
         actor.physics_estimator.grf_swing = GRFSwingConfig.from_task(cfg)
         contract = build_deployment_contract(cfg, actor, calculate_physics_head_gains(cfg))
-        assert contract["schema_version"] == 19
+        assert contract["schema_version"] == 20
         assert contract["grf_swing_gating"]["enabled"]
         assert contract["grf_swing_gating"]["contact_probability_threshold"] == .6
         assert contract["grf_swing_gating"]["consistency_loss_weight"] == .2
@@ -179,7 +179,7 @@ def test_config_contract_and_strict_pos_migration():
     assert set(hard.state_dict()) == keys
     z, e, tau = torch.randn(2, 16), torch.rand(2, 11), torch.randn(2, 12)
     outputs = [a.physics_estimator.grf_to_qp_physical(
-        a.physics_estimator.predict_grf(z, e, tau), e[:, 3:7]) for a in (pos, hard)]
+        a.physics_estimator.predict_grf(z, e, tau, tau), e[:, 3:7]) for a in (pos, hard)]
     torch.testing.assert_close(*outputs, rtol=0, atol=0)
 
 

@@ -397,17 +397,17 @@ class ActorCritic_HardPACT_Pos(nn.Module):
 
         return params_act, params_enc
 
-    def physics_heads(self, latent_sample, explicit, nominal_torque):
-        """Torque argument is the detached previous-executed snapshot, not an action."""
-        return self.physics_estimator(latent_sample, explicit, nominal_torque)
+    def physics_heads(self, latent_sample, explicit, nominal_torque, current_nominal_torque):
+        """GRF uses two detached interval torques; wrench keeps previous execution only."""
+        return self.physics_estimator(latent_sample, explicit, nominal_torque, current_nominal_torque)
 
     def physics_heads_from_history(
-        self, obs_history, nominal_torque, latent_noise=None
+        self, obs_history, nominal_torque, current_nominal_torque, latent_noise=None
     ):
         _, _, latent_sample, explicit = self.cenet_enc_forward(
             obs_history, latent_noise=latent_noise
         )
-        return self.physics_estimator(latent_sample, explicit, nominal_torque)
+        return self.physics_estimator(latent_sample, explicit, nominal_torque, current_nominal_torque)
 
     def configure_optimizers(self,
                              learning_rate: float = 1e-4,

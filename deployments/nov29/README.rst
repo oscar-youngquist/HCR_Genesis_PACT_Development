@@ -359,7 +359,7 @@ example. No Python interpreter is involved. A minimal Python API call is::
 
   m = torch.jit.load("policy.pt").eval()
   action, latent, explicit = m(obs, history)
-  grf_yaw, wrench_raw, wrench_qp = m.physics(latent, explicit, previous_total_nm)
+  grf_yaw, wrench_raw, wrench_qp = m.physics(latent, explicit, previous_total_nm, current_initial_nominal_nm)
   grf_world, wrench_world = m.world_inputs(live_xyzw, grf_yaw, wrench_qp)
 
 For regenerating the pinned bundle from this repository::
@@ -372,3 +372,10 @@ For regenerating the pinned bundle from this repository::
 
 Output directories must be new; export never overwrites an earlier bundle.
 Generated artifacts are gitignored; export/verification sources are tracked.
+
+GRF input v3 requires the bounded nominal PD+FF torque from the delay-selected
+command and the initial control-interval q/dq. Compute it before the first QP
+solve and hold both torque inputs and the prediction for all substeps. The
+wrench head still uses only previous executed torque. Old scripted v2 policies
+retain their old API; re-export migrated/retrained v3 weights and update callers
+together. Measured interval swing masks are training labels only.

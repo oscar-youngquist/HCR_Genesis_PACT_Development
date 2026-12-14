@@ -38,11 +38,13 @@ class IntervalGRFProcessor:
         self.clipped = torch.zeros_like(self.raw)
         self.ema = torch.zeros_like(self.raw)
         self.contacts = torch.zeros(shape[:-1], device=device, dtype=torch.bool)
+        self.interval_loaded = torch.zeros_like(self.contacts)
         self.interval_sum = torch.zeros_like(self.raw)
         self.interval_count = torch.zeros(num_envs, 1, 1, device=device, dtype=dtype)
         self.interval_average = torch.zeros_like(self.raw)
 
     def begin_interval(self):
+        self.interval_loaded.zero_()
         self.interval_sum.zero_()
         self.interval_count.zero_()
         self.interval_average.zero_()
@@ -70,6 +72,11 @@ class IntervalGRFProcessor:
         )
         self.contacts.copy_((self.clipped[..., 2] if normal_magnitude is None else normal_magnitude)
                             > self.config.contact_threshold_n)
+        # OR across every substep: even a brief contact or sub-threshold
+        # conditioned force disqualifies a foot from all-interval swing.
+        self.interval_loaded.logical_or_(
+            self.contacts.detach() | (self.clipped.detach() != 0).any(dim=-1)
+        )
         self.interval_sum.add_(self.clipped)
         self.interval_count.add_(1.0)
         return self.clipped
@@ -83,7 +90,7 @@ class IntervalGRFProcessor:
     def reset(self, env_ids):
         for value in (
             self.raw, self.complete, self.clipped, self.ema, self.contacts,
-            self.interval_sum, self.interval_count, self.interval_average,
+            self.interval_sum, self.interval_count, self.interval_average, self.interval_loaded,
         ):
             value[env_ids] = 0
 

@@ -304,6 +304,7 @@ class StochasticActionReplayTests(unittest.TestCase):
         transition["sampled_qp_grf_conditioning_q"] = transition["pre_q"][:,7:].clone()
         transition["sampled_qp_grf_conditioning_v"] = transition["pre_v"][:,6:].clone()
         transition["sampled_qp_grf_conditioning_torque"] = torch.randn(3,12)
+        transition["nominal_torque"] = torch.randn(3,12) # held k=0 value, deliberately different from sampled PD
         rollout = bounded_nominal_torque(
             replay["desired_position"].detach(), replay["feedforward_torque"].detach(),
             sampled_q, sampled_qdot, transition)
@@ -338,7 +339,7 @@ class StochasticActionReplayTests(unittest.TestCase):
         torch.testing.assert_close(replayed, rollout, rtol=0, atol=0)
         qp_forces = algorithm.hard_pact_qp.solve.call_args.kwargs["force_pred_world"]
         grf_torque = transition["sampled_qp_grf_conditioning_torque"]
-        raw = heads.predict_grf(latent, explicit, grf_torque)
+        raw = heads.predict_grf(latent, explicit, grf_torque, transition["nominal_torque"])
         deployment = heads.grf_to_physical(raw).reshape(3, 4, 3)
         torch.testing.assert_close(qp_forces, deployment, rtol=0, atol=0)
         # The shared builder gates the reference; its input remains raw physical GRF.

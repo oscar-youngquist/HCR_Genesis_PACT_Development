@@ -175,9 +175,9 @@ class ExplicitEstimatorAndHeadTests(unittest.TestCase):
                 self.assertGreater(train.policy.cenet_enc_latent_dim, 0)
                 self.assertEqual(train.policy.cenet_velo_dim, 12)
                 self.assertEqual(train.policy.contact_epsilon, 0.01)
-                self.assertEqual(train.policy.cenet_explicit_layers, [128, 128])
-                self.assertEqual(train.policy.grf_decoder_layers, [128, 128])
-                self.assertEqual(train.policy.wrench_decoder_layers, [128, 128])
+                self.assertEqual(train.policy.cenet_explicit_layers, train_cls.policy.cenet_explicit_layers)
+                self.assertEqual(train.policy.grf_decoder_layers, train_cls.policy.grf_decoder_layers)
+                self.assertEqual(train.policy.wrench_decoder_layers, train_cls.policy.wrench_decoder_layers)
                 self.assertEqual(train.policy.cenet_dec_input_dim, train.policy.cenet_enc_latent_dim + 12)
                 self.assertEqual(train.policy.cenet_dec_out_dim, 276)
                 expected_contact_weight = train_cls.algorithm.contact_probability_loss_weight
@@ -212,7 +212,7 @@ class ExplicitEstimatorAndHeadTests(unittest.TestCase):
         latent = torch.randn(3, 16, requires_grad=True)
         explicit = torch.randn(3, 11, requires_grad=True)
         nominal = torch.randn(3, 12, requires_grad=True)
-        output = heads(latent, explicit, nominal)
+        output = heads(latent, explicit, nominal, torch.zeros_like(nominal))
         self.assertEqual(tuple(output.grf_normalized.shape), (3, 12))
         self.assertEqual(tuple(output.wrench_raw_normalized.shape), (3, 6))
         (output.grf_normalized.sum() + output.wrench_raw_normalized.sum()).backward()
@@ -247,7 +247,7 @@ class ExplicitEstimatorAndHeadTests(unittest.TestCase):
                     )
                 ]
                 actor.physics_heads_from_history(
-                    history, nominal, latent_noise=noise_b
+                    history, nominal, torch.zeros_like(nominal), latent_noise=noise_b
                 )
                 for hook in hooks:
                     hook.remove()
@@ -256,7 +256,7 @@ class ExplicitEstimatorAndHeadTests(unittest.TestCase):
 
                 explicit_leaf = explicit.detach().requires_grad_()
                 sample_leaf = sample_a.detach().requires_grad_()
-                outputs = actor.physics_heads(sample_leaf, explicit_leaf, nominal)
+                outputs = actor.physics_heads(sample_leaf, explicit_leaf, nominal, torch.zeros_like(nominal))
                 (outputs.grf_normalized.sum()
                  + outputs.wrench_raw_normalized.sum()).backward()
                 self.assertIsNone(explicit_leaf.grad)
@@ -280,7 +280,7 @@ class ExplicitEstimatorAndHeadTests(unittest.TestCase):
         ]
         self.assertEqual(
             [(layer.in_features, layer.out_features) for layer in grf_linears],
-            [(39, 31), (31, 17), (17, 12)],
+            [(51, 31), (31, 17), (17, 12)],
         )
         self.assertEqual(
             [(layer.in_features, layer.out_features) for layer in wrench_linears],
@@ -447,9 +447,9 @@ class ExplicitEstimatorAndHeadTests(unittest.TestCase):
         )
 
         nominal_torque = torch.randn(3, 12)
-        expected = actor.physics_heads(latent, estimate, nominal_torque)
+        expected = actor.physics_heads(latent, estimate, nominal_torque, torch.zeros_like(nominal_torque))
         actual = actor.physics_heads_from_history(
-            history, nominal_torque, latent_noise=latent_noise
+            history, nominal_torque, torch.zeros_like(nominal_torque), latent_noise=latent_noise
         )
         torch.testing.assert_close(actual.grf_normalized, expected.grf_normalized)
         torch.testing.assert_close(
@@ -802,10 +802,10 @@ class GainAndScalingTests(unittest.TestCase):
         explicit = torch.randn(3, 11)
         torque = torch.randn(3, 12)
         pos_newtons = pos.physics_estimator.grf_to_physical(
-            pos.physics_estimator.predict_grf(latent, explicit, torque)
+            pos.physics_estimator.predict_grf(latent, explicit, torque, torch.zeros_like(torque))
         )
         hard_newtons = hard.physics_estimator.grf_to_physical(
-            hard.physics_estimator.predict_grf(latent, explicit, torque)
+            hard.physics_estimator.predict_grf(latent, explicit, torque, torch.zeros_like(torque))
         )
         torch.testing.assert_close(hard_newtons, pos_newtons, rtol=0, atol=0)
 
@@ -865,7 +865,7 @@ class DeploymentContractTests(unittest.TestCase):
                 self.assertEqual(stream.read(), first_text)
             loaded = json.loads(first_text)
 
-        self.assertEqual(loaded["schema_version"], 19)
+        self.assertEqual(loaded["schema_version"], 20)
         self.assertFalse(loaded["actuator_execution"]["clip_torque_rate_without_qp"])
         self.assertEqual(loaded["actuator_execution"]["torque_rate_limit_nm_s"], cfg.control.torque_rate_limit_nm_s)
         self.assertEqual(loaded["torque_convention"]["conversion_helper"],

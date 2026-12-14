@@ -138,7 +138,7 @@ class LatentDiagnosticsAccumulator:
 
 @torch.no_grad()
 def latent_ablation_metrics(actor, decoder, observation, history, target,
-                            nominal_torque=None):
+                            nominal_torque=None, current_nominal_torque=None):
     """Compare deterministic mean conditioning to zero/permuted baselines."""
     mean, _, features = actor.context_encoder.encode_with_features(history)
     explicit = actor.explicit_estimator(features).explicit_for_policy
@@ -152,7 +152,7 @@ def latent_ablation_metrics(actor, decoder, observation, history, target,
         reconstruction = decoder(torch.cat((latent, explicit), dim=-1))
         result = {"policy": policy, "reconstruction": reconstruction, "explicit": explicit}
         if hasattr(actor, "physics_estimator") and nominal_torque is not None:
-            heads = actor.physics_heads(latent, explicit, nominal_torque)
+            heads = actor.physics_heads(latent, explicit, nominal_torque, current_nominal_torque)
             result["grf"] = heads.grf_normalized
             result["wrench"] = heads.wrench_raw_normalized
         return result

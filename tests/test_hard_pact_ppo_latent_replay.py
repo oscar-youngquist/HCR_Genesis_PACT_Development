@@ -24,9 +24,15 @@ def test_real_update_replays_latent_and_boot_mask(pos, delay, diagnostics):
     shape_args = (4, 2, [57], [critic_dim], [133], [history_dim], [action_dim], [11], [12])
     alg.init_storage(*shape_args, *(() if pos else ([18],)))
     storage = alg.storage
+    if pos:
+        storage.physics_valid_masks.fill_(True)
     if not pos:
         storage.configure_action_replay(delay)
         storage.hard_pact_fields = {
+            "previous_executed_torque": torch.zeros(2,4,12,device=device),
+            "nominal_torque": torch.zeros(2,4,12,device=device),
+            "interval_swing_mask": torch.ones(2,4,4,device=device,dtype=torch.bool),
+            "physics_valid_mask": torch.ones(2,4,1,device=device,dtype=torch.bool),
             'sampled_action_delay': torch.full((2, 4, 1), delay, device=device, dtype=torch.long),
             'delayed_action_source_valid': torch.ones(2, 4, 1, device=device, dtype=torch.bool),
             'total_external_wrench_label_yaw_normalized': torch.zeros(2, 4, 6, device=device),

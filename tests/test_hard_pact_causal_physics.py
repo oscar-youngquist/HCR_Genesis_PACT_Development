@@ -55,12 +55,13 @@ def test_force_axis_weights_and_denominator(fn,width,repeats):
 def test_both_heads_detach_torque_and_explicit_not_latent():
     model=heads();z=torch.randn(3,4,requires_grad=True)
     explicit=torch.randn(3,12,requires_grad=True);previous=torch.randn(3,12,requires_grad=True)
-    out=model(z,explicit,previous)
+    current=torch.randn(3,12,requires_grad=True)
+    out=model(z,explicit,previous,current)
     for prediction in (out.grf_normalized,out.wrench_raw_normalized):
-        grads=torch.autograd.grad(prediction.square().sum(),(z,explicit,previous),retain_graph=True,allow_unused=True)
+        grads=torch.autograd.grad(prediction.square().sum(),(z,explicit,previous,current),retain_graph=True,allow_unused=True)
         assert torch.isfinite(grads[0]).all() and grads[0].abs().sum()>0
-        assert grads[1:]==(None,None)
-    other=model(z,explicit,previous+1)
+        assert grads[1:]==(None,None,None)
+    other=model(z,explicit,previous+1,current)
     assert not torch.equal(out.grf_normalized,other.grf_normalized)
     assert not torch.equal(out.wrench_raw_normalized,other.wrench_raw_normalized)
 

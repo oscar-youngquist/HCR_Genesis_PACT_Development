@@ -109,12 +109,13 @@ def main():
             action,z,ex = scripted(obs,hist)
             ref = actor.act_inference(obs,hist)
             torch.testing.assert_close(action,ref,atol=2e-6,rtol=2e-6)
-            physics = scripted.physics(z,ex,prev)
-            raw = actor.physics_heads(z,ex,prev)
+            current = torch.randn_like(prev) * 3
+            physics = scripted.physics(z,ex,prev,current)
+            raw = actor.physics_heads(z,ex,prev,current)
             torch.testing.assert_close(physics[0].flatten(1),raw.grf_normalized*model.grf_scale)
             torch.testing.assert_close(physics[1],raw.wrench_raw_normalized*model.wrench_scale)
             errors[str(b)] = float((action-ref).abs().max())
-            for k,v in dict(obs=obs,history=hist,previous_executed_total_nm=prev,action=action,latent=z,explicit=ex,
+            for k,v in dict(obs=obs,history=hist,previous_executed_total_nm=prev,current_nominal_total_nm=current,action=action,latent=z,explicit=ex,
                             grf_yaw_n=physics[0],wrench_yaw_raw=physics[1],wrench_yaw_qp=physics[2]).items():
                 golden[f'b{b}_{k}'] = v.numpy()
         # Conversion parity with nonunit actuator gains, zero FF gain and clipping.
@@ -194,7 +195,7 @@ def main():
             torch.zeros(1,3),model.default_q[None],torch.zeros(1,12),torch.zeros(1,24))
         sensor_history=sensor_raw.repeat(1,e['env']['num_obs_hist'])
         sensor_action,latent,explicit=scripted(sensor_obs,sensor_history)
-        grf,raw_wrench,wrench=scripted.physics(latent,explicit,torch.zeros(1,12))
+        grf,raw_wrench,wrench=scripted.physics(latent,explicit,torch.zeros(1,12),torch.zeros(1,12))
         _,target,ff=scripted.action_commands(sensor_action)
         unit=torch.ones(1,12)
         _,_,tau=scripted.nominal(target,ff,model.default_q[None],torch.zeros(1,12),unit*30,unit*.75,unit,unit,unit,torch.tensor(bound['effort']))

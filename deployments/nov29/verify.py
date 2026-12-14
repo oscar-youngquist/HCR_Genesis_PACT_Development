@@ -22,7 +22,7 @@ def main():
             action,z,ex=m(get('obs'),get('history'))
             for actual,name in zip((action,z,ex),('action','latent','explicit')):
                 torch.testing.assert_close(actual,get(name),atol=2e-6,rtol=2e-6)
-            for actual,name in zip(m.physics(z,ex,get('previous_executed_total_nm')),('grf_yaw_n','wrench_yaw_raw','wrench_yaw_qp')):
+            for actual,name in zip(m.physics(z,ex,get('previous_executed_total_nm'),get('current_nominal_total_nm')),('grf_yaw_n','wrench_yaw_raw','wrench_yaw_qp')):
                 torch.testing.assert_close(actual,get(name),atol=2e-6,rtol=2e-6)
     v=np.load(root/'qp_vectors.npz')
     reports={}

@@ -6,7 +6,7 @@ from liquid_collection.rss_policies import PositionPolicy
 def test_hardpact_no_qp_records_heads_without_changing_action():
     from liquid_collection.rss_policies import HardPACTPolicy
     class Heads:
-        def predict_grf(self,z,x,t):return t+10
+        def predict_grf(self,z,x,t,current):return t+current+10
         def predict_wrench(self,z,x,t):return t[:,:6]+20
         def grf_to_physical(self,x):return x*2
         def wrench_to_physical(self,x):return x*3
@@ -19,7 +19,12 @@ def test_hardpact_no_qp_records_heads_without_changing_action():
     env=NS(_hard_pact_rollout_qp_enabled=False,get_observations=lambda:(obs,obs),
            simulator=NS(hard_pact_executed_torque=lambda:torch.ones(2,12)*7),episode_length_buf=torch.tensor([0,4]))
     policy=HardPACTPolicy.__new__(HardPACTPolicy);policy.env=env;policy.model=Model()
+    previous=torch.ones(2,12)*7;previous[0]=0
+    env._pending_action_replay_transition={"previous_executed_torque":previous,"nominal_torque":torch.zeros(2,12)}
+    policy._pre_sim_step=lambda actions:actions
     action=policy.act(0)
+    assert not hasattr(policy,"shadow_predictions") # delay-selected inputs are not ready yet
+    policy._prepare_shadow_predictions(action)
     torch.testing.assert_close(action,torch.ones(2,24)*.123)
     assert policy.shadow_predictions['torque'][0].eq(0).all()
     assert policy.shadow_predictions['torque'][1].eq(7).all()

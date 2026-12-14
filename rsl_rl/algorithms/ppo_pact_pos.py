@@ -306,6 +306,9 @@ class PPO_PACT_Pos:
             self.transition.executed_torque_targets = hard_pact[
                 "previous_executed_torque"
             ]
+            self.transition.current_nominal_torques = hard_pact["nominal_torque"]
+            self.transition.interval_swing_masks = hard_pact["interval_swing_mask"]
+            self.transition.physics_valid_masks = hard_pact["physics_valid_mask"]
             self.transition.wrench_targets = hard_pact[
                 "total_external_wrench_label_yaw_normalized"
             ]
@@ -576,6 +579,7 @@ class PPO_PACT_Pos:
                                 obs_batch[diagnostic_indices], obs_hist_batch[diagnostic_indices],
                                 obs_target[diagnostic_indices],
                                 executed_torque_target[diagnostic_indices],
+                                self.storage.current_grf_conditioning["current_nominal_torque"][diagnostic_indices],
                             )
                             latent_ablation_ran = True
                 vae_loss, kl_div, recon_error, vel_pred_error, dec_input, \
@@ -584,6 +588,7 @@ class PPO_PACT_Pos:
                         explicit_labels_batch, terminated_batch,
                         executed_torque_target, wrench_target,
                         wrench_active_mask,
+                        **(self.storage.current_grf_conditioning or {}),
                     )
                 
                 timers["vae_loss"] += time.perf_counter() - t0
@@ -929,10 +934,16 @@ class PPO_PACT_Pos:
     def _compute_vae_loss(self, obs_hist_batch, grf_target,
                           obs_target, explicit_labels_batch, terminated_batch,
                           executed_torque_target=None, wrench_target=None,
-                          wrench_active_mask=None):
+                          wrench_active_mask=None, current_nominal_torque=None,
+                          interval_swing_mask=None, swing_valid_mask=None):
         vae_loss = None
         if self.is_hard_pact_pos:
+            if current_nominal_torque is None or interval_swing_mask is None:
+                raise RuntimeError("HardPACTPos requires interval nominal torque and measured swing mask")
             rows = terminated_batch.reshape(-1).bool()
+            current_nominal_torque = current_nominal_torque.detach()[rows]
+            interval_swing_mask = interval_swing_mask.detach()[rows]
+            swing_valid_mask = (terminated_batch.bool() if swing_valid_mask is None else swing_valid_mask.detach())[rows]
             # Compact before the network forward as well as loss arithmetic;
             # zero upstream gradients cannot sanitize NaN activations.
             obs_hist_batch = obs_hist_batch[rows]
@@ -1011,7 +1022,7 @@ class PPO_PACT_Pos:
             )
             heads = self.actor_critic.physics_heads(
                 cenet_latent, cenet_torso_velo,
-                executed_torque_target.detach(),
+                executed_torque_target.detach(), current_nominal_torque,
             )
             grf_loss = normalized_grf_huber_loss(
                 heads.grf_normalized, grf_target.detach(), valid, axis_weights=self.grf_axis_loss_weights,
@@ -1054,7 +1065,7 @@ class PPO_PACT_Pos:
                 # above would propagate the new loss into the shared encoder.
                 swing_loss, statistics = physics.swing_grf_auxiliary(
                     cenet_latent, cenet_torso_velo, executed_torque_target,
-                    heads.grf_normalized, valid,
+                    heads.grf_normalized, valid & swing_valid_mask.bool(), current_nominal_torque, interval_swing_mask,
                 )
                 vae_loss = vae_loss + swing_loss
                 auxiliary_metrics["grf_swing_consistency_loss"] = swing_loss

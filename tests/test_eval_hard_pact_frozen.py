@@ -72,6 +72,7 @@ def test_prefix_then_analytic_uses_actual_previous_torque_and_resets(variant):
         cfg=SimpleNamespace(sim=SimpleNamespace(dt=.01)),
         _hard_pact_q_d=torch.ones(n, 12), _hard_pact_tau_ff=torch.ones(n, 12),
         _hard_pact_previous_substep_torque=torch.full((n, 12), 50.),
+        _pending_action_replay_transition={"previous_executed_torque":torch.zeros(n,12),"nominal_torque":torch.zeros(n,12)},
         _canonical_joint_state=lambda: (torch.zeros(n, 12), torch.zeros(n, 12)),
         _get_pinn_feedback=lambda *args: torch.ones(n, 12),
         _yaw_local_to_world=lambda force, quat: force,

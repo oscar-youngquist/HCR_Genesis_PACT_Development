@@ -75,7 +75,7 @@ def qp_update_contract(mode, decimation, warmup_iterations=0, qp_config=None,
         "selection_helper": "rsl_rl.algorithms.hard_pact_qp.qp_substep_mask",
         "shared_later_substep": settings.qp_shared_later_substep,
         "later_selection_semantics": "first_plus_random: shared uniform later k when enabled, otherwise balanced per-environment k; independent per-env fair replay coin; two solves per env either way; no held corrections",
-        "grf_conditioning": "bounded k=0 total nominal PD/feedforward torque; store k=0 joint q/v and actuator parameters; recompute using current replayed actions",
+        "grf_conditioning": "detached previous executed torque plus bounded k=0 nominal PD/feedforward torque from delay-selected command; store both interval snapshots and reuse unchanged during replay",
         "nominal_torque": "fresh bounded total PD/feedforward each substep, actuator effects exactly once",
         "unsolved_execution_helper": "rsl_rl.algorithms.hard_pact_qp.project_nominal_torque",
         "clip_torque_rate_without_qp": bool(clip_torque_rate_without_qp),
@@ -173,8 +173,8 @@ def build_deployment_contract(cfg, actor, gain_spec):
     swing_config = GRFSwingConfig.from_task(cfg)
     features = getattr(actor, 'hard_pact_features', None)
     contract = {
-        "schema_version": 19,
-        "physics_input_semantics": "previous_completed_substep_total_torque_v2",
+        "schema_version": 20,
+        "physics_input_semantics": "previous_executed_and_initial_nominal_torque_v3",
         "height_label": {"version":2,"mode":getattr(cfg.deployment_physics,'height_label_mode','uniform'),
             "sigma_m":getattr(cfg.deployment_physics,'height_label_sigma_m',.20),
             "reward_termination":"unchanged uniform terrain-patch mean"},
@@ -194,7 +194,8 @@ def build_deployment_contract(cfg, actor, gain_spec):
             "contact_probability_threshold": swing_config.threshold,
             "consistency_loss_weight": swing_config.loss_weight,
             "consistency_force_scale_n": grf_buffer,
-            "swing": "contact_probability.detach() < threshold; no sigmoid or observation scaling",
+            "swing": "deployment only: contact_probability.detach() < threshold",
+            "supervision_swing": "detached measured interval mask: no contact and zero conditioned GRF at every substep; valid transitions only",
             "qp_reference": "QP stance selection is mandatory and independent of this auxiliary switch; see qp_update.stance_threshold",
             "helper": "rsl_rl.algorithms.hard_pact_qp.HardPACTDifferentiableQP._build",
             "deployment_conversion": "physics_estimator.grf_to_physical(normalized_prediction), then yaw-to-world rotation; shared QP builder applies stance/reference gating exactly once",
@@ -206,7 +207,7 @@ def build_deployment_contract(cfg, actor, gain_spec):
             "consistency_target": "physical zero, independent of any normalization offset",
             "consistency_parameters": "GRF-exclusive decoder only; latent, explicit/contact and torque inputs detached",
             "metrics": "swing fraction of valid feet; raw norm mean over swing feet (N); removed norm mean over all valid feet (N); weighted consistency loss",
-            "checkpoint": "no policy/state-dict changes; load this configuration alongside weights",
+            "checkpoint": "v3 GRF input semantics; explicit v2 weights-only zero-column migration available",
         },
         "torque_convention": {
             "conversion_helper": "rsl_rl.modules.hard_pact_control.bounded_nominal_torque",
@@ -278,8 +279,8 @@ def build_deployment_contract(cfg, actor, gain_spec):
         "deployment_heads": {
             "activation": "ELU",
             "grf": {
-                "input_order": ["z_t", "stopgrad(explicit_t)", "stopgrad(previous_executed_total_torque)"],
-                "input_dimension": latent_dim + explicit_dim + 12,
+                "input_order": ["z_t", "stopgrad(explicit_t)", "stopgrad(previous_executed_total_torque)", "stopgrad(current_initial_nominal_torque)"],
+                "input_dimension": latent_dim + explicit_dim + 24,
                 "hidden_layers": _hidden_linear_widths(actor.physics_estimator.grf_head),
                 "output_dimension": 12,
                 "output": "normalized_yaw_local_interval_grf",
@@ -403,9 +404,9 @@ def write_deployment_contract_once(log_dir, contract):
 
 def validate_qp_deployment_contract(contract):
     """Reject old held/active execution contracts rather than reinterpret them."""
-    if contract.get("schema_version") != 19:
+    if contract.get("schema_version") != 20:
         raise ValueError("Incompatible HardPACT deployment schema/wrench origin; old heads require explicit migration or retraining, not metadata-only re-export")
-    if contract.get('physics_input_semantics') != 'previous_completed_substep_total_torque_v2':
+    if contract.get('physics_input_semantics') != 'previous_executed_and_initial_nominal_torque_v3':
         raise ValueError('Incompatible HardPACT decoder torque semantics')
     height=contract.get('height_label',{})
     if (height.get('version')!=2 or height.get('mode') not in ('uniform','center_weighted')

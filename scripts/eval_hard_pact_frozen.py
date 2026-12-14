@@ -262,12 +262,13 @@ class Observer:
                 warm, self.previous, self.qp.torque_limits,
                 self.qp.cfg.torque_rate_limit_nm_s, float(e.cfg.sim.dt)))
         if not is_qp:
-            normalized = self.actor.physics_estimator.predict_grf(
-                self.actor.cenet_z, self.actor.cenet_torso_velo,
-                e._pending_disturbance_transition['previous_executed_torque'])
-            self.pred_force = e._yaw_local_to_world(
-                self.actor.physics_estimator.grf_to_physical(normalized).reshape(-1, 4, 3),
-                e._current_base_quat_xyzw())
+            if self.k == 0:
+                normalized = self.actor.physics_estimator.predict_grf(
+                    self.actor.cenet_z, self.actor.cenet_torso_velo,
+                    e._pending_action_replay_transition['previous_executed_torque'],
+                    e._pending_action_replay_transition['nominal_torque'])
+                self._held_grf_yaw = self.actor.physics_estimator.grf_to_physical(normalized).reshape(-1,4,3)
+            self.pred_force = e._yaw_local_to_world(self._held_grf_yaw, e._current_base_quat_xyzw())
         self.solved_force.fill_(float("nan"))  # unsolved rows have no force certificate
         self._pre()  # existing QP, certification, fallback, wrench application, torque labels
         if is_qp:
@@ -447,7 +448,7 @@ def frozen_policy_actions(actor, obs, history, sample=False):
     actor.cenet_mean, actor.cenet_logvar = mean, logvar
     actor.cenet_z, actor.cenet_torso_velo = z, explicit
     action_mean = torch.cat(actor.actor_forward(torch.cat((obs, z, explicit), -1)), -1)
-    return action_mean + torch.randn_like(action_mean) * actor.std.clamp(actor._std_clip_lwr, 5.)
+    return action_mean + torch.randn_like(action_mean) * actor.std.clamp(min=actor._std_clip_lwr).clamp(max=5.)
 
 
 def worker(args):
