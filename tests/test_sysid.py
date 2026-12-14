@@ -103,6 +103,19 @@ def test_non12_parameter_groups(cfg):
     np.testing.assert_allclose(s.decode(s.encode(s.nominal)), s.nominal)
 
 
+@pytest.mark.parametrize("legacy_tolerance", [None, 0.01, 0.15])
+def test_legacy_startup_tolerance_is_ignored_and_metadata_preserved(cfg, legacy_tolerance):
+    cfg["startup_position_tolerance_rad"] = legacy_tolerance
+    before = digest(cfg)
+    validate_config(cfg)
+    trajectory = Excitation(cfg, cfg["home"])
+    measured = np.asarray(cfg["home"]) + 0.2
+    trajectory.check_startup(measured)
+    assert digest(cfg) == before
+    r = dry_run(cfg, metadata(cfg, "serial", "session", "trial", "synthetic", "cold"))
+    r.validate(cfg)
+
+
 def test_go2_hardware_limits_and_nominal_startup():
     c = load_config()
     np.testing.assert_array_equal(c["q_min"], [-1.0472, -1.5708, -2.7227] * 2 + [-1.0472, -0.5236, -2.7227] * 2)
@@ -120,8 +133,7 @@ def test_go2_hardware_limits_and_nominal_startup():
         SafetyGuard(c).check(t, dict(t=t, q=q, dq=np.zeros(12)), t, cmd)
     np.testing.assert_allclose(q, c["home"])
     trajectory.check_startup(q)
-    with pytest.raises(ValueError, match="Nominal stance not reached.*RL_hip_joint"):
-        trajectory.check_startup(initial)
+    trajectory.check_startup(initial)
     np.testing.assert_allclose(trajectory.at(trajectory.duration)[0], initial)
     for j, name in enumerate(c["joint_names"]):
         for key, delta in (("q_min", -1e-5), ("q_max", 1e-5)):
@@ -129,6 +141,8 @@ def test_go2_hardware_limits_and_nominal_startup():
             invalid[j] = c[key][j] + delta
             with pytest.raises(ValueError, match=name):
                 trajectory.bind_initial(invalid)
+            with pytest.raises(ValueError, match=name):
+                trajectory.check_startup(invalid)
             with pytest.raises(ValueError, match=name):
                 CommandProcessor(c, invalid).update(invalid, np.zeros(12))
             cmd = CommandProcessor(c, c["home"]).update(c["home"], np.zeros(12))
@@ -1573,16 +1587,6 @@ def test_four_trial_hardware_orchestration_keeps_pd_active_with_fake(
             )
         )
     tc, meta, spec, out = jobs[0]
-    if not follows:
-        with pytest.raises(RuntimeError, match="Nominal stance not reached"):
-            collect_hardware(
-                tc, meta, out, "fake", tmp_path / "estop",
-                enabled=True, fixture_confirmed=True, trial=spec, session_trials=jobs,
-            )
-        assert instances[0].stop_count == 1
-        assert not list(tmp_path.glob("*.npz"))
-        assert all(not np.any(p["tau_ff"]) for p in instances[0].packets)
-        return
     rs = collect_hardware(
         tc,
         meta,

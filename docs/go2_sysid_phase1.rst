@@ -154,16 +154,20 @@ The default paired protocol retains its 0.5 Nm requested FF amplitude;
 its waveform slew settings are experiment design, not
 hardware limits. Single-trial ``--feedforward`` is a fraction of ``ff_limit`` and
 therefore now scales against the URDF effort ceiling. Watchdog timing, fixture
-rotation and startup tracking tolerances are separate operational checks, not
+rotation and startup/return speed checks are separate operational checks, not
 URDF joint limits.
 
 Startup accepts a measured pose outside the chirp envelope if it is inside these
 hardware bounds. All joints move with a zero-feedforward, three-second quintic
 ramp to ``home``: hip 0, thigh 0.8, calf -1.5 radians on each leg (the nominal
 standing configuration, with the torso still fixed in air). After one second of
-settling, every measured joint must be within ``startup_position_tolerance_rad``
-(default 0.15 radians) of home before excitation starts. Otherwise the session
-aborts and sends passive stop. This check runs before each trial's excitation;
+settling, measured joints are checked against physical position bounds before
+each trial's excitation. There is no nominal-stance tracking-tolerance gate;
+``startup_position_tolerance_rad`` in older metadata is ignored, including null
+values. The metadata is preserved for recording hash validation. This removes
+the automatic refusal to excite a joint that has not reached home; operators
+must still verify fixture clearance and tracking. Position/velocity limits,
+startup/return speed checks, watchdogs and emergency stops remain active;
 startup/settling commands remain in the recording for timestamped replay.
 The existing return to the measured session starting pose and the chirp amplitudes
 are unchanged. Recordings made with the older bounds have a different compatibility

@@ -344,7 +344,6 @@
     "pact_100": 1
   },
   "default_protocol": "sysid/configs/b1_paired.json",
-  "startup_position_tolerance_rad": null,
   "physical_limits_source": "urdf",
   "measured_position_limits_deg": {
     "hip": [-45, 45],

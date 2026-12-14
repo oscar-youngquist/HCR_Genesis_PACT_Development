@@ -165,20 +165,8 @@ class Excitation:
         self.spec["initial_q"] = initial.tolist()
 
     def check_startup(self, measured_q):
-        """Check all physical bounds, then any configured home tracking tolerance."""
+        """Check measured bounds without requiring convergence to nominal stance."""
         check_position(self.c, measured_q, "Startup hardware position limit", measured=True)
-        error = np.abs(np.asarray(measured_q) - self.c["home"])
-        tolerance = self.c.get("startup_position_tolerance_rad", 0.15)
-        if tolerance is None:
-            return
-        bad = np.flatnonzero(error > tolerance)
-        if len(bad):
-            detail = "; ".join(
-                f"{self.c['joint_names'][i]} error={error[i]:.6f} rad" for i in bad
-            )
-            raise ValueError(
-                f"Nominal stance not reached (tolerance {tolerance} rad): {detail}"
-            )
 
     def at(self, t):
         c, e = self.c, self.c["excitation"]

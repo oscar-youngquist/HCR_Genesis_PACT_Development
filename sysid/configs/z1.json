@@ -70,7 +70,6 @@
   "deployment_gain_profile": "deployment",
   "gain_profile_weights": {"deployment": 1},
   "default_protocol": "sysid/configs/z1_paired.json",
-  "startup_position_tolerance_rad": 0.15,
   "logging": {"queue_capacity": 2048, "write_timeout_s": 0.5, "drain_timeout_s": 2},
   "convergence": {"window": 10, "minimum_generations": 30, "relative_improvement": 0.001}
 }

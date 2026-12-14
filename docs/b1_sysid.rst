@@ -138,8 +138,9 @@ joint/fixture clearance, arrange exclusive low-level command ownership, and
 have a physical emergency stop. Collection does not disable robot services or
 transition the robot into a fixture pose automatically. Inspect the preview and robot-specific mapping.
 Start near home and verify clearance for all 12 joints during the ramp and
-return, even for a single-joint chirp. The B1 config sets
-``startup_position_tolerance_rad`` to null. Initial, post-ramp and continuous
+return, even for a single-joint chirp. The obsolete
+``startup_position_tolerance_rad`` is ignored, including null in older recordings,
+without rewriting saved metadata or hashes. Initial, post-ramp and continuous
 checks use the lateral hip and signed thigh/calf entries from page 5 of the
 `B1 Software Manual <https://static.generation-robots.com/media/unitree-robotics-b1-software-manual.pdf#page=6>`_
 with one degree beyond each endpoint. The manual lists multiple angle
@@ -155,8 +156,7 @@ outside the excitation selection. For example, a hip at -0.800118 rad will
 target -0.75 rad, about 5.01 Nm at zero velocity with Kp 100.
 The trial spec preserves
 both ``measured_initial_q`` and the bounded ``initial_q``. Post-ramp home error is journaled and
-no longer independently blocks excitation. A positive tolerance restores
-that additional tracking check. Velocity and predicted effort guards still
+no longer independently blocks excitation. Velocity and predicted effort guards still
 apply. The RL hip URDF interval is [-0.75, 0.75] rad.
 
 B1 waits up to 15 s for the first state after the zero-effort handshake.

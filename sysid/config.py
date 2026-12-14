@@ -214,12 +214,6 @@ def validate_config(c):
         if (c["robot_type"] != "B1" or source != "urdf"
                 or c["measured_position_limits_deg"] != B1_MANUAL_DEG):
             raise ValueError("Expected B1 manual measured_position_limits_deg")
-    tolerance = c.get("startup_position_tolerance_rad", 0.15)
-    if tolerance is None:
-        if c["robot_type"] != "B1" or source != "urdf":
-            raise ValueError("URDF-only startup requires a URDF-backed B1")
-    elif not np.isscalar(tolerance) or not np.isfinite(tolerance) or tolerance <= 0:
-        raise ValueError("startup_position_tolerance_rad must be finite and positive")
     for k in ("velocity_limit", "motor_velocity_limit", "effort_limit"):
         if np.any(np.array(c[k]) <= 0):
             raise ValueError(f"{k} must be positive")

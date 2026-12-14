@@ -345,7 +345,6 @@
     "deployment_30": 1.0
   },
   "default_protocol": "sysid/configs/go2_paired.json",
-  "startup_position_tolerance_rad": 0.15,
   "physical_limits_source": "urdf",
   "excitation_center_offset": [
     0.0,
