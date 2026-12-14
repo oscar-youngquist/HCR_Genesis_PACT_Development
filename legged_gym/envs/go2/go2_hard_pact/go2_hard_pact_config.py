@@ -358,12 +358,10 @@ class GO2HardPACTCfg(LeggedRobotCfg):
         foot_clearance_target = 0.09
         foot_height_offset = 0.022
 
-        overreach_x_max = 0.28
-        front_foot_x_nominal = 0.20
-
-        foot_x_margin = 0.10
+        # Symmetric body-frame stance centers with a shared tolerance.
+        front_foot_x_nominal = 0.25
         rear_foot_x_nominal = -0.25
-        rear_foot_x_margin = 0.08
+        foot_x_margin = 0.10
         support_polygon_sigma = 0.01
 
         foot_clearance_tracking_sigma = 0.01
@@ -442,7 +440,7 @@ class GO2HardPACTCfg(LeggedRobotCfg):
             vhip_angle = -0.1
             vhip_angular_acc = -0.001
 
-            front_foot_overreach = -100.0
+            front_foot_overreach = -10.0
             rear_foot_overreach = -10.0
 
             feet_air_time = 0.7
@@ -478,7 +476,7 @@ class GO2HardPACTCfg(LeggedRobotCfg):
                                 #   'pos_action_smoothness': [-0.005, -0.01], 
                                 #   'tau_action_rate': [-0.01, -0.02], 
                                 #   'tau_action_smoothness': [-0.01, -0.02],
-                                  'dof_vel_limits':[-0.1, -1.0],
+                                  'dof_vel_limits':[-0.1, -0.8],
                                 #   'dof_acc':[-2.5e-08, -2.5e-07]
                                   }
             curr_steps = 12000
@@ -701,7 +699,7 @@ class GO2HardPACTCfgPPO(LeggedRobotCfgPPO):
             'torque_scale_nm': 40.0,                         # Torque variable/reference normalization scale [Nm].
             'force_tracking_weight': 0.5,                    # Inner normalized predicted-GRF tracking weight.
             'force_scale_n': 250.0,                          # Force variable/reference normalization scale [N].
-            'contact_acceleration_weight': 0.05,             # Inner stance-acceleration weight; authoritative final curriculum target.
+            'contact_acceleration_weight': 0.01,             # Inner stance-acceleration weight; authoritative final curriculum target.
             'contact_acceleration_scale_m_s2': 50.0,         # Stance-acceleration residual normalization [m/s^2].
 
             # Inner objective: torso attitude and terrain-relative height
