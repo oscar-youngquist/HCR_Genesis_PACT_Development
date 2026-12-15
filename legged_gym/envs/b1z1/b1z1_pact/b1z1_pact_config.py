@@ -155,9 +155,9 @@ class B1Z1PACTCfg(LeggedRobotCfg):
     class asset:
         name = "b1z1"
         # Genesis robot asset path.
-        file = "{LEGGED_GYM_ROOT_DIR}/resources/robots/b1z1_current/urdf/b1z1_genesis.urdf"
+        file = "{LEGGED_GYM_ROOT_DIR}/resources/robots/b1z1_current/urdf/b1z1_unitree_genesis.urdf"
         # Isaac Gym/Lab robot asset path.
-        isaacgym_file = "{LEGGED_GYM_ROOT_DIR}/resources/robots/b1z1_current/urdf/b1z1.urdf"
+        isaacgym_file = "{LEGGED_GYM_ROOT_DIR}/resources/robots/b1z1_current/urdf/b1z1_unitree.urdf"
         base_name = "trunk"                                                             # Base-body name used by asset lookup.
         base_mass_name = "trunk"                                                        # Body selected for added torso mass.
         base_com_name = "trunk"                                                         # Body selected for torso CoM displacement.

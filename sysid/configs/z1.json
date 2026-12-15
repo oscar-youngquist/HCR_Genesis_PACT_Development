@@ -1,8 +1,8 @@
 {
   "version": 1,
-  "model_version": "z1-fixed-base-fixed-gripper-v1",
+  "model_version": "z1-fixed-base-fixed-gripper-v2",
   "robot_type": "Z1",
-  "asset_path": "sysid/assets/z1_fixed.urdf",
+  "asset_path": "sysid/assets/z1_unitree_fixed.urdf",
   "joint_names": ["z1_waist", "z1_shoulder", "z1_elbow", "z1_wrist_angle", "z1_forearm_roll", "z1_wrist_rotate"],
   "motor_ids": [0, 1, 2, 3, 4, 5],
   "sign": [1, 1, 1, 1, 1, 1],

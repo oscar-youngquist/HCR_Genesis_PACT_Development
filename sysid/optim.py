@@ -50,7 +50,7 @@ def provenance(c, manifest):
         manifest_hash=digest(manifest),
         files={
             str(p.relative_to(ROOT))
-            if p.is_relative_to(ROOT)
+            if ROOT in p.parents
             else str(p): file_digest(p)
             for p in sorted(files)
         },

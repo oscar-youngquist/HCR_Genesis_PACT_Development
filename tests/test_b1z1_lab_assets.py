@@ -16,7 +16,7 @@ assets = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(assets)
 
 
-@pytest.mark.parametrize("filename", ["b1z1.urdf", "b1z1_genesis.urdf"])
+@pytest.mark.parametrize("filename", ["b1z1_unitree.urdf", "b1z1_unitree_genesis.urdf"])
 def test_cached_conversion_preserves_physics_and_full_meshes(filename):
     source = ROOT / "resources/robots/b1z1_current/urdf" / filename
     original_bytes = source.read_bytes()
@@ -55,10 +55,10 @@ def test_cached_conversion_preserves_physics_and_full_meshes(filename):
 
 
 def test_z1_frame_fix_is_local_and_matches_bard_inertias():
-    source = ROOT / "resources/robots/b1z1_current/urdf/b1z1.urdf"
+    source = ROOT / "resources/robots/b1z1_current/urdf/b1z1_unitree.urdf"
     before = ET.parse(source).getroot()
     after = ET.parse(assets.prepare_lab_urdf(source)).getroot()
-    bard = ET.parse(source.with_name("b1z1_genesis.urdf")).getroot()
+    bard = ET.parse(source.with_name("b1z1_unitree_genesis.urdf")).getroot()
     assert [ET.tostring(j) for j in before.findall("joint")] == [ET.tostring(j) for j in after.findall("joint")]
     bard_links = {l.get("name"): l for l in bard.findall("link")}
     corrected = 0
@@ -86,7 +86,7 @@ def test_z1_frame_fix_is_local_and_matches_bard_inertias():
 
 
 def test_z1_frame_correction_is_idempotent():
-    source = ROOT / "resources/robots/b1z1_current/urdf/b1z1.urdf"
+    source = ROOT / "resources/robots/b1z1_current/urdf/b1z1_unitree.urdf"
     root = ET.parse(source).getroot()
     assets._correct_z1_frames(root)
     corrected = ET.tostring(root)

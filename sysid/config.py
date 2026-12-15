@@ -118,12 +118,29 @@ def urdf_limits(c):
     return result
 
 
-def check_position(c, q, label="Position limit"):
+# B1 Software Manual v1.0 p.5, lateral hip and signed thigh/calf entries.
+B1_MANUAL_DEG = {"hip": [-45, 45], "thigh": [-38, 170], "calf": [-156, -48]}
+
+
+def measured_position_limits(c):
+    margin = c.get("measured_position_margin_deg", 0)
+    if "measured_position_limits_deg" in c:
+        bounds = c["measured_position_limits_deg"]
+        pairs = np.array([bounds[name.split("_")[1]] for name in c["joint_names"]])
+        return np.deg2rad(pairs + [-margin, margin]).T
+    return (np.asarray(c["q_min"]) - np.deg2rad(margin),
+            np.asarray(c["q_max"]) + np.deg2rad(margin))
+
+
+def check_position(c, q, label="Position limit", *, measured=False):
     """Check canonical encoder positions against hardware bounds, not chirp amplitude."""
     q = np.asarray(q, dtype=float)
     if q.shape != (len(c["joint_names"]),) or not np.isfinite(q).all():
         raise ValueError(f"{label}: invalid joint positions")
-    lo, hi = np.asarray(c["q_min"]), np.asarray(c["q_max"])
+    if measured:
+        lo, hi = measured_position_limits(c)
+    else:
+        lo, hi = np.asarray(c["q_min"]), np.asarray(c["q_max"])
     bad = np.flatnonzero((q < lo) | (q > hi))
     if len(bad):
         detail = "; ".join(
@@ -189,8 +206,19 @@ def validate_config(c):
         or np.any(amp < 0)
     ):
         raise ValueError("Excitation leaves configured position envelope (hardware limits)")
+    margin = c.get("measured_position_margin_deg", 0)
+    if (type(margin) not in (int, float) or not 0 <= margin <= 1
+            or (margin and (c["robot_type"] != "B1" or source != "urdf"))):
+        raise ValueError("measured_position_margin_deg must be 0 to 1 for URDF-backed B1 only")
+    if "measured_position_limits_deg" in c:
+        if (c["robot_type"] != "B1" or source != "urdf"
+                or c["measured_position_limits_deg"] != B1_MANUAL_DEG):
+            raise ValueError("Expected B1 manual measured_position_limits_deg")
     tolerance = c.get("startup_position_tolerance_rad", 0.15)
-    if not np.isscalar(tolerance) or not np.isfinite(tolerance) or tolerance <= 0:
+    if tolerance is None:
+        if c["robot_type"] != "B1" or source != "urdf":
+            raise ValueError("URDF-only startup requires a URDF-backed B1")
+    elif not np.isscalar(tolerance) or not np.isfinite(tolerance) or tolerance <= 0:
         raise ValueError("startup_position_tolerance_rad must be finite and positive")
     for k in ("velocity_limit", "motor_velocity_limit", "effort_limit"):
         if np.any(np.array(c[k]) <= 0):
@@ -200,6 +228,10 @@ def validate_config(c):
     ):
         raise ValueError("Feedforward limits must be within effort limits")
     t = c["timing"]
+    initial_timeout = t.get("initial_state_timeout", 5)
+    if (type(initial_timeout) not in (float, int) or not np.isfinite(initial_timeout)
+            or initial_timeout <= 0):
+        raise ValueError("Invalid initial_state_timeout")
     for key in (
         "physics_dt",
         "command_dt",

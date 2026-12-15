@@ -148,8 +148,8 @@ class B1Z1PACTPosCfg(LeggedRobotCfg):
 
     class asset:
         name = "b1z1"
-        file = "{LEGGED_GYM_ROOT_DIR}/resources/robots/b1z1_current/urdf/b1z1_genesis.urdf"
-        isaacgym_file = "{LEGGED_GYM_ROOT_DIR}/resources/robots/b1z1_current/urdf/b1z1.urdf"
+        file = "{LEGGED_GYM_ROOT_DIR}/resources/robots/b1z1_current/urdf/b1z1_unitree_genesis.urdf"
+        isaacgym_file = "{LEGGED_GYM_ROOT_DIR}/resources/robots/b1z1_current/urdf/b1z1_unitree.urdf"
         base_name = "trunk"
         base_mass_name = "trunk"
         base_com_name = "trunk"

@@ -25,11 +25,11 @@ New B1 and Z1 defaults
   The temporary PACT constant-clamp override and 1.1 multiplier were removed
   at user request. Timing, solver settings and gains remain as listed above.
 
-Production training remains untouched. The collection protocol retains both
-30-second deployment-gain trials, signed/name-mapped SI commands, zero desired
-velocity, identity target filtering, and the existing FF perturbations. Updated
-Z1 excursions remain [0.08,0.08,0.08,0.05,0.05,0.05] rad. Prehistory is now
-50 ms in dry runs; scheduled motion duration is still 30 seconds per trial.
+Both protocols use two deployment-gain trials, signed/name-mapped SI
+commands, zero desired velocity, identity filtering and 50 ms dry-run
+prehistory. B1 uses the Go2 chirps with 30 s of active excitation
+(24 cycles) and 39 s scheduled per trial. Z1 retains 30 s scheduled per
+trial and excursions of [0.08,0.08,0.08,0.05,0.05,0.05] rad.
 
 Host publication at 200 Hz does not set Unitree's internal servo or telemetry
 rate. Collection retains real send/receipt timestamps, missed-slot diagnostics,
@@ -38,6 +38,25 @@ and integrates with the declared physics step; it never fabricates regularly
 spaced hardware measurements. Gripper is held for standalone Z1 fitting; wrist
 rotation is excited although it is held rather than learned in PACT's 17-action
 interface. No normalized policy actions are replayed as raw joint torques.
+
+Version 2 training and identification assets
+--------------------------------------------
+
+The B1 UniFP and B1Z1 PACT, PACT position and UniFP configurations now
+select the Unitree-derived assets. See ``third_party/unitree_ros/README.md``
+for the pinned sources, retained project geometry and regeneration steps.
+The bare model totals 62.580 kg. The combined model totals 67.802 kg with
+the gripper. These are authored values before simulator import or training
+randomization. The B1 measured-angle allowance applies only to collection.
+
+The standalone Z1 model shares its six joint limits and arm inertias with
+the training models. Its gripper stays fixed. The upstream arm velocity
+limit is 3.1415 rad/s on every axis. The old model used 10 rad/s. Joint
+limits can affect training observations, actions and speed-dependent torque.
+Revalidate policies before deploying with the changed dynamics.
+
+Keep v1 recordings and fitted parameters separate from v2. Use the matching
+saved configuration and old asset path when reading earlier sessions.
 
 Compatibility and readbacks
 --------------------------
@@ -83,7 +102,7 @@ CPU suite (no robot communication)::
       tests/test_sysid_sessions.py tests/test_b1_sysid.py \
       tests/test_z1_sysid.py tests/test_b1_sysid_preview.py
 
-Executed result: 194 passed in 19.28 seconds. CLI dry-run collection also passed
+Historical result before the B1 chirp update: 194 passed in 19.28 seconds. CLI dry-run collection also passed
 for both robots (two trials each, 6011 timestamped publications per trial with
 5 ms spacing). See ``docs/sysid/b1z1_alignment_validation.json``. These are
 kinematic/mock checks, not native simulation or measured hardware timing.

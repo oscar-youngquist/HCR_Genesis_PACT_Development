@@ -195,7 +195,7 @@ def main():
         'export_source.py':Path(__file__),
         'legacy_export_helpers.py':ROOT/'legged_gym/scripts/export_b1z1_legacy_pact_jit.py',
         'z1_frame_conventions.md':ROOT/'docs/b1z1_isaaclab_z1_frame_fix.md',
-        'robot_kinematics.urdf':ROOT/'resources/robots/b1z1_current/urdf/b1z1.urdf',
+        'robot_kinematics.urdf':ROOT/'resources/robots/b1z1_current/urdf/b1z1_unitree.urdf',
         'deployment_tests.py':ROOT/'tests/test_b1z1_differential_deployment.py',
     }
     if args.test_report:

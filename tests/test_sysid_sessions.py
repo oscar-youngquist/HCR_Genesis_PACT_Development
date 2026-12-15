@@ -176,7 +176,7 @@ def test_source_robot_and_dataset_separation(tmp_path):
     reservations = [store.reserve() for store in stores]
     assert all(r.index == 0 for r in reservations)
     assert len({r.out for r in reservations}) == len(stores)
-    assert all(r.out.is_relative_to(tmp_path) for r in reservations)
+    assert all(tmp_path in r.out.parents for r in reservations)
     stores[0].reserve()
     assert [ledger(s)["next_index"] for s in stores] == [2, 1, 1, 1, 1, 1]
     # This test only allocates filesystem names; no hardware adapter is created.

@@ -30,7 +30,7 @@ DOF_NAMES = [
 FOOT_NAMES = ["FR_foot", "FL_foot", "RR_foot", "RL_foot"]
 URDF = os.path.join(
     LEGGED_GYM_ROOT_DIR,
-    "resources/robots/b1z1_current/urdf/b1z1_genesis.urdf",
+    "resources/robots/b1z1_current/urdf/b1z1_unitree_genesis.urdf",
 )
 HAS_BARD_CUDA = importlib.util.find_spec("bard") is not None and torch.cuda.is_available()
 

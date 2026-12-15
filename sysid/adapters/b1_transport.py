@@ -5,6 +5,7 @@ packet encoding/CRC. No services are stopped and no policy is imported.
 """
 import ipaddress
 import json
+import re
 import socket
 import subprocess
 import threading
@@ -35,13 +36,42 @@ def validate_contract(c):
         raise ValueError("Invalid B1 remote stop mask")
 
 
+def _route_object(pairs):
+    route = dict(pairs)
+    if len(route) != len(pairs):
+        raise ValueError("Duplicate B1 route field")
+    return route
+
+
 def check_route(interface, target):
     # The SDK constructor has no interface argument. Do not silently pretend it
     # binds to --interface: verify the host's selected route before opening UDP.
     socket.if_nametoindex(interface)
-    routes = json.loads(subprocess.check_output(
-        ["ip", "-j", "route", "get", target], text=True, timeout=2))
-    if not routes or routes[0].get("dev") != interface:
+    output = subprocess.check_output(
+        ["ip", "-j", "route", "get", target], text=True, timeout=2)
+    try:
+        routes = json.loads(output, object_pairs_hook=_route_object)
+    except json.JSONDecodeError:
+        # Bionic iproute2 can accept -j but print an IPv4 route and cache line.
+        # Match the entire reply so a second route or stray dev cannot pass.
+        match = re.fullmatch(
+            re.escape(target) + r"(?: via ([0-9.]+))? dev (\S+)"
+            r"(?: src ([0-9.]+))?(?: uid [0-9]+)?(?: cache)?",
+            " ".join(output.split()),
+        )
+        if not match:
+            raise ValueError("Malformed B1 route output") from None
+        gateway, device, source = match.groups()
+        for address in (gateway, source):
+            if address:
+                ipaddress.IPv4Address(address)
+    else:
+        if (not isinstance(routes, list) or len(routes) != 1
+                or not isinstance(routes[0], dict)
+                or routes[0].get("dst", target) != target):
+            raise ValueError("Malformed B1 route output")
+        device = routes[0].get("dev")
+    if device != interface:
         raise ValueError(f"Route to {target} does not use requested interface {interface}")
 
 

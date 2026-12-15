@@ -149,8 +149,11 @@ class Excitation:
 
     def bind_initial(self, initial):
         """Bind live startup/return endpoints without rebuilding waveform tables."""
-        check_position(self.c, initial, "Initial hardware position limit")
-        initial = np.asarray(initial, dtype=float)
+        check_position(self.c, initial, "Initial hardware position limit", measured=True)
+        measured = np.asarray(initial, dtype=float)
+        # Encoder tolerance never extends the commanded ramp or return range.
+        initial = np.clip(measured, self.c["q_min"], self.c["q_max"])
+        self.spec["measured_initial_q"] = measured.tolist()
         # A quintic monotone ramp stays between its endpoints. Its analytic
         # peak speed is 1.875 * distance / duration, for both startup and return.
         if np.any(
@@ -162,10 +165,12 @@ class Excitation:
         self.spec["initial_q"] = initial.tolist()
 
     def check_startup(self, measured_q):
-        """Do not begin excitation unless every joint reached the nominal stance."""
-        check_position(self.c, measured_q, "Startup hardware position limit")
+        """Check all physical bounds, then any configured home tracking tolerance."""
+        check_position(self.c, measured_q, "Startup hardware position limit", measured=True)
         error = np.abs(np.asarray(measured_q) - self.c["home"])
         tolerance = self.c.get("startup_position_tolerance_rad", 0.15)
+        if tolerance is None:
+            return
         bad = np.flatnonzero(error > tolerance)
         if len(bad):
             detail = "; ".join(

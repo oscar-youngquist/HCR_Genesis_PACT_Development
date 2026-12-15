@@ -1,8 +1,8 @@
 {
   "version": 1,
-  "model_version": "b1-fixed-torso-v1",
+  "model_version": "b1-fixed-torso-v2",
   "robot_type": "B1",
-  "asset_path": "resources/robots/b1/urdf/b1_genesis.urdf",
+  "asset_path": "resources/robots/b1/urdf/b1_unitree_genesis.urdf",
   "joint_names": [
     "FR_hip_joint",
     "FR_thigh_joint",
@@ -74,18 +74,18 @@
     -1.32
   ],
   "excitation_amplitude": [
-    0.05,
-    0.12,
-    0.12,
-    0.05,
-    0.12,
-    0.12,
-    0.05,
-    0.12,
-    0.12,
-    0.05,
-    0.12,
-    0.12
+    0.18,
+    0.405,
+    0.42,
+    0.18,
+    0.405,
+    0.42,
+    0.18,
+    0.405,
+    0.42,
+    0.18,
+    0.405,
+    0.42
   ],
   "phase": [
     0,
@@ -124,6 +124,7 @@
     "physics_dt": 0.005,
     "command_dt": 0.02,
     "publish_dt": 0.005,
+    "initial_state_timeout": 15,
     "state_timeout": 0.15,
     "command_timeout": 0.25
   },
@@ -132,10 +133,10 @@
   "desired_velocity": "zero",
   "excitation": {
     "f0": 0.1,
-    "f1": 1,
-    "duration": 18,
-    "ramp_s": 3,
-    "settle_s": 2
+    "f1": 1.5,
+    "duration": 30.0,
+    "ramp_s": 3.0,
+    "settle_s": 1.0
   },
   "transport": {
     "kind": "unitree_legged_sdk",
@@ -323,8 +324,8 @@
   },
   "logging": {
     "queue_capacity": 2048,
-    "write_timeout_s": 0.5,
-    "drain_timeout_s": 2
+    "write_timeout_s": 2,
+    "drain_timeout_s": 10
   },
   "convergence": {
     "window": 10,
@@ -343,20 +344,26 @@
     "pact_100": 1
   },
   "default_protocol": "sysid/configs/b1_paired.json",
-  "startup_position_tolerance_rad": 0.15,
+  "startup_position_tolerance_rad": null,
   "physical_limits_source": "urdf",
+  "measured_position_limits_deg": {
+    "hip": [-45, 45],
+    "thigh": [-38, 170],
+    "calf": [-156, -48]
+  },
+  "measured_position_margin_deg": 1,
   "excitation_center_offset": [
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0
+    0.0,
+    -0.045,
+    0.0,
+    0.0,
+    -0.045,
+    0.0,
+    0.0,
+    0.045,
+    0.0,
+    0.0,
+    0.045,
+    0.0
   ]
 }

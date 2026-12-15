@@ -7,8 +7,8 @@ Scope and provenance
 Ported from HCR_HardPact branch ``go2_sys_id`` at
 ``75537b68`` (see ``sysid/b1_port_provenance.json`` for the full revision and
 file hashes). The destination is HCR_legged_manip, branch ``b1z1_sys_id``,
-starting at ``e4fe894e0759888fba76f5cc85b9f4b5de2dab39``. No RL environment,
-training config, controller, or checkpoint is changed. Source Go2 recordings
+starting at ``e4fe894e0759888fba76f5cc85b9f4b5de2dab39``. The subsequent v2 model update also changes training asset paths.
+See ``docs/b1z1_sysid_alignment.rst``. Source Go2 recordings
 and fitted parameters are NOT copied or applied to B1.
 
 The port retains paired position-only / position-plus-feedforward sessions,
@@ -21,7 +21,7 @@ and export. PACE attribution, license, and pinned reference sources remain under
 B1 model and protocol
 ---------------------
 
-``sysid/configs/b1.json`` uses the existing bare-B1 URDF, with a rigidly fixed
+``sysid/configs/b1.json`` uses the v2 bare-B1 URDF, with a rigidly fixed
 torso, no floor/contact, and all 12 leg joints. Order is FR/FL/RR/RL, each
 hip/thigh/calf; motor IDs are verified by name, not simulator ordering. Signs
 default to +1 and offsets to zero. Record/calibrate these per physical robot.
@@ -31,12 +31,16 @@ the contract; the angle limits also match the inspected B1 SDK constants.
 Default home angles and the ``pact_100`` gain profile (100 N m/rad, 5 N m s/rad)
 are explicit snapshots of local PACT leg settings, not a live dependency on RL
 configuration. Only this deployment gain profile is used by default. Default
-chirp amplitudes are 0.05/0.12/0.12 rad at 0.1--1 Hz. Each trial has a 30 s
-scheduled duration: 18 s excitation, two 3 s transition ramps, and three 2 s
-settling holds. The independent
-feedforward chirp peaks at 0.5 N m and has a 3 N m/s slew limit. Preview reports
-actual processed extrema and duration. These are initial, unvalidated fixture
-settings: inspect fixture clearance and use a small single-joint trial first.
+chirp amplitudes match Go2 at 0.18/0.405/0.42 rad for hip/thigh/calf.
+Thigh centers shift by -0.045 rad in front and +0.045 rad in back at full
+envelope. The linear 0.1--1.5 Hz sweep lasts 30 s and spans 24 cycles.
+Two 3 s ramps and three 1 s holds bring the trial to 39 s. The independent
+0.7--2.3 Hz feedforward chirp reaches 5 N m peak on each joint in the
+dry run. B1 uses a 67.2 N m/s waveform slew limit. The current seed and
+envelope require approximately 67.143 N m/s at 50 Hz. The publisher repeats
+targets at 200 Hz. This limit applies to the generated waveform and does
+not bound the instantaneous motor torque rate. Review clearance again for
+the larger motion, including single-joint diagnostics using these defaults.
 
 Target updates are 50 Hz; publication and fitting physics are 200 Hz, matching
 B1Z1 PACT's 20 ms control interval and four 5 ms physics substeps. Desired
@@ -50,7 +54,7 @@ for each physical robot identity; do not pool Go2 and B1 sessions.
 
 Each default session has two trials: deployment gains with position excitation
 alone, and the same gains/position excitation with feedforward perturbations.
-Total scheduled duration is 60 s. Delay-history pre-roll adds approximately
+Total scheduled duration is 78 s. Delay-history pre-roll adds approximately
 50 ms per dry-run trial and at least 60 ms per hardware trial; initialization,
 inter-trial scheduling, and cleanup add wall time. Matched trials share position
 and FF waveform definitions.
@@ -91,14 +95,14 @@ For a CPU-rendered, fixed-torso preview of the prescribed joint positions::
       --out analysis/b1_sysid_motion_preview
 
 Optional preview dependencies are pybullet 3.2.7, trimesh/pycollada, Pillow,
-imageio and imageio-ffmpeg. The MP4 shows the complete 30-second motion at real
+imageio and imageio-ffmpeg. The MP4 shows the complete 39-second motion at real
 time, using the actual processed position targets shared by both conditions.
 It starts at configured home, not a measured hardware startup pose. This is
 kinematic visualization, not simulated PD/FF dynamics, collision certification,
 or evidence that hardware will track the targets. It uses no GPU or hardware.
 Metadata and compressed joint targets accompany the video.
 
-For twice the calf excursion (0.24 rad rather than 0.12 rad), with unchanged
+For a reduced calf excursion (0.24 rad instead of 0.42 rad), with unchanged
 hip/thigh targets and collection defaults, use a separate preview output::
 
     python legged_gym/scripts/sysid/preview_b1_sysid.py --fps 15 \
@@ -132,8 +136,36 @@ requested interface before opening UDP. It does not modify host networking.
 Before execution, rigidly support the torso with all feet clear and adequate
 joint/fixture clearance, arrange exclusive low-level command ownership, and
 have a physical emergency stop. Collection does not disable robot services or
-transition the robot into a fixture pose automatically. Startup must be within
-the configured home tolerance. Inspect the preview and robot-specific mapping.
+transition the robot into a fixture pose automatically. Inspect the preview and robot-specific mapping.
+Start near home and verify clearance for all 12 joints during the ramp and
+return, even for a single-joint chirp. The B1 config sets
+``startup_position_tolerance_rad`` to null. Initial, post-ramp and continuous
+checks use the lateral hip and signed thigh/calf entries from page 5 of the
+`B1 Software Manual <https://static.generation-robots.com/media/unitree-robotics-b1-software-manual.pdf#page=6>`_
+with one degree beyond each endpoint. The manual lists multiple angle
+conventions. The selected entries follow the model's negative calf convention.
+Effective measured ranges for every leg are hip [-46, 46], thigh [-39, 171]
+and calf [-157, -47] degrees. Some endpoints are stricter than the URDF.
+These are collector acceptance limits, not verified mechanical travel.
+
+Commands retain the URDF limits. If a measured start is accepted but outside
+the URDF, the first hold and return target use the nearest URDF endpoint.
+This can immediately apply PD effort before the ramp, including on joints
+outside the excitation selection. For example, a hip at -0.800118 rad will
+target -0.75 rad, about 5.01 Nm at zero velocity with Kp 100.
+The trial spec preserves
+both ``measured_initial_q`` and the bounded ``initial_q``. Post-ramp home error is journaled and
+no longer independently blocks excitation. A positive tolerance restores
+that additional tracking check. Velocity and predicted effort guards still
+apply. The RL hip URDF interval is [-0.75, 0.75] rad.
+
+B1 waits up to 15 s for the first state after the zero-effort handshake.
+Journal writes have 2 s and final drain has 10 s. Queue overflow and write
+errors still invalidate the trial. During motion, feedback older than 150 ms
+or commands/publications older than 250 ms trigger a stop. These are the
+Go2 collection thresholds from a2859dc. Use each recording's own saved
+configuration for historical data because the timing and startup changes
+alter the compatibility hash.
 
 Example command, NOT executed during this port::
 
@@ -143,7 +175,8 @@ Example command, NOT executed during this port::
       --robot-id B1_ACTUAL_SERIAL --interface eth0 \
       --estop-file /tmp/b1-sysid.stop --out /path/to/b1-dataset
 
-Use ``arm64`` instead of ``amd64`` on the robot computer. A zero-effort handshake
+Select by host architecture. Use ``amd64`` on x86_64 and ``arm64`` on aarch64.
+See ``docs/b1_onboard.rst`` for the x86_64 onboard setup. A zero-effort handshake
 starts the UDP connection before any motion command; it is journaled separately.
 Remote Select (mask 8), the stop file, Ctrl-C, stale telemetry/commands, moved
 fixture, bounds, or journal failure stop collection. Stop means zero commanded

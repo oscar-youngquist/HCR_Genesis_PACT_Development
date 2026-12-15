@@ -63,6 +63,7 @@ def prepare_lab_urdf(asset_path):
 
         converted = {}
         b1_meshes = {"trunk.dae", "hip.dae", "thigh.dae", "thigh_mirror.dae", "calf.dae"}
+        b1_meshes.update({Path(name).stem + "b.dae" for name in b1_meshes})
         for entry, path in paths.items():
             entry.set("filename", str(path))
         for entry in root.findall("./link/visual/geometry/mesh"):

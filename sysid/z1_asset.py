@@ -7,8 +7,8 @@ import xml.etree.ElementTree as ET
 
 from .config import ROOT
 
-SOURCE = ROOT / "resources/robots/b1z1_current/urdf/b1z1_genesis.urdf"
-DESTINATION = ROOT / "sysid/assets/z1_fixed.urdf"
+SOURCE = ROOT / "resources/robots/b1z1_current/urdf/b1z1_unitree_genesis.urdf"
+DESTINATION = ROOT / "sysid/assets/z1_unitree_fixed.urdf"
 
 
 def asset_text():
@@ -45,5 +45,24 @@ def asset_text():
     for mesh in root.iter("mesh"):
         mesh.set("filename", os.path.relpath(
             (SOURCE.parent / mesh.get("filename")).resolve(), DESTINATION.parent))
-    ET.indent(root, space="  ")
+    indent_xml(root)
     return '<?xml version="1.0"?>\n' + ET.tostring(root, encoding="unicode") + "\n"
+
+
+def indent_xml(root):
+    if hasattr(ET, "indent"):
+        ET.indent(root, space="  ")
+    else:
+        # Python 3.8 lacks ET.indent. Preserve non-whitespace URDF content.
+        def indent(element, prefix="\n"):
+            if not len(element):
+                return
+            inner = prefix + "  "
+            if not (element.text or "").strip():
+                element.text = inner
+            for i, child in enumerate(element):
+                indent(child, inner)
+                if not (child.tail or "").strip():
+                    child.tail = prefix if i == len(element) - 1 else inner
+
+        indent(root)

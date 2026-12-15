@@ -6,14 +6,14 @@ import pytest
 from sysid.config import ROOT, load_config
 
 
-def test_preview_matches_both_conditions_and_thirty_second_protocol():
+def test_preview_matches_both_b1_conditions_and_schedule():
     path = ROOT / "legged_gym/scripts/sysid/preview_b1_sysid.py"
     spec = importlib.util.spec_from_file_location("b1_motion_preview", path)
     preview = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(preview)
     c = load_config(ROOT / "sysid/configs/b1.json")
     a, pre, duration, trials = preview.command_preview(c)
-    assert duration == 30 and pre == .05
+    assert duration == 39 and pre == .05
     assert len(trials) == 2
     assert {s["excitation_mode"] for s in trials} == {"position_only", "position_ff"}
     assert a["q_des"].shape[1] == 12
@@ -25,7 +25,7 @@ def test_preview_matches_both_conditions_and_thirty_second_protocol():
     assert np.max(np.ptp(a["q_des"], axis=0)) > .2
     assert preview.phase(c, 0) == "Startup / settling"
     assert "Joint chirp" in preview.phase(c, 12)
-    assert preview.phase(c, 29) == "Settling / return"
+    assert preview.phase(c, 38) == "Settling / return"
 
 
 def test_calf_override_only_changes_preview_calf_motion():
@@ -39,8 +39,8 @@ def test_calf_override_only_changes_preview_calf_motion():
     calf = np.array([n.endswith("_calf_joint") for n in original["joint_names"]])
     home = np.array(original["home"])
     np.testing.assert_array_equal(a[:, ~calf], b[:, ~calf])
-    np.testing.assert_allclose(b[:, calf] - home[calf], 2 * (a[:, calf] - home[calf]), atol=1e-14)
-    assert np.array(original["excitation_amplitude"])[calf].tolist() == [.12] * 4
+    np.testing.assert_allclose(b[:, calf] - home[calf], (.24 / .42) * (a[:, calf] - home[calf]), atol=1e-14)
+    assert np.array(original["excitation_amplitude"])[calf].tolist() == [.42] * 4
     assert np.all(b >= changed["q_min"]) and np.all(b <= changed["q_max"])
     for invalid in (-1, float("nan"), 10):
         with pytest.raises(ValueError):

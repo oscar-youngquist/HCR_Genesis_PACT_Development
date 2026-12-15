@@ -11,7 +11,7 @@ import threading
 import queue
 import time
 import numpy as np
-from .config import digest, compatibility, gains, gain_profile, check_position
+from .config import digest, compatibility, gains, gain_profile, check_position, measured_position_limits
 from .protocol import trial_config
 from copy import deepcopy
 from .data import Recording, COMMAND_FIELDS
@@ -129,6 +129,7 @@ class SafetyGuard:
             name: {k: 1e-8 + 1e-5 * np.abs(v) for k, v in values.items()}
             for name, values in self.profile_gains.items()
         }
+        self.measured_lo, self.measured_hi = measured_position_limits(c)
         self.limits = {
             k: np.asarray(c[k]) for k in
             ("q_min", "q_max", "velocity_limit", "ff_limit", "effort_limit")
@@ -167,9 +168,10 @@ class SafetyGuard:
             raise RuntimeError("Nonfinite measured state")
         if q.shape != self.limits["q_min"].shape or dq.shape != q.shape:
             raise RuntimeError("Invalid measured joint dimensions")
-        if np.any(q < self.limits["q_min"]) or np.any(q > self.limits["q_max"]):
+        if np.any(q < self.measured_lo) or np.any(q > self.measured_hi):
             try:
-                check_position(self.c, q, "Measured motion limit (hardware position)")
+                check_position(self.c, q, "Measured motion limit (hardware position)",
+                               measured=True)
             except ValueError as exc:
                 raise RuntimeError(str(exc)) from exc
         if np.any(np.abs(dq) > self.limits["velocity_limit"]):
@@ -489,21 +491,26 @@ def collect_hardware(
             on_state,
             on_stop=lambda packet: journal.submit("stop_command", packet),
         )
-        deadline = time.monotonic() + 5
+        initial_timeout = c["timing"].get("initial_state_timeout", 5)
+        deadline = time.monotonic() + initial_timeout
         while latest is None and not guard.stopped.is_set():
             journal.check()
+            if transport.estop or Path(estop_file).exists():
+                raise RuntimeError("Emergency stop during initialization")
             if time.monotonic() > deadline:
-                raise RuntimeError("No transport state within 5 seconds")
+                raise RuntimeError(f"No transport state within {initial_timeout:g} seconds")
             guard.stopped.wait(0.005)
         if guard.stopped.is_set():
             raise RuntimeError("Collection stopped during initialization")
-        initial = np.array(latest["q"])
+        measured_initial = np.array(latest["q"])
         # Prepare waveform tables before transport startup; only bind the measured
         # starting target here. The analytic quintic peak speed guards new ramps
         # without blocking the active producer on waveform construction.
         for tc, tm, trajectory, destination in prepared:
-            trajectory.bind_initial(initial)
-        processor = CommandProcessor(c, initial)
+            trajectory.bind_initial(measured_initial)
+        initial = prepared[0][2].initial
+        # Include any correction from measured position in the first slew check.
+        processor = CommandProcessor(c, measured_initial)
         current = processor.update(initial, np.zeros_like(initial))
         updated = published = time.monotonic()
 
@@ -625,7 +632,9 @@ def collect_hardware(
                     stance_checked = True
                     journal.submit(
                         "startup_complete",
-                        dict(t=now, trial_index=index, measured_q=state["q"], target_q=tc["home"]),
+                        dict(t=now, trial_index=index, measured_q=state["q"], target_q=tc["home"],
+                             max_home_error_rad=float(np.max(np.abs(
+                                 np.asarray(state["q"]) - tc["home"])))),
                     )
                 cmd = processor.update(*trajectory.at(max(0, now - start)))
                 with lock:

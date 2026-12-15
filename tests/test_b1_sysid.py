@@ -35,19 +35,34 @@ def test_b1_limits_gains_and_groups(b1):
     assert compatibility(b1) != compatibility(load_config())
 
 
-def test_default_b1_session_two_deployment_trials_thirty_seconds(b1):
+def test_b1_matches_go2_position_and_frequency_with_five_nm_feedforward(b1):
     protocol = json.loads((ROOT / b1["default_protocol"]).read_text())
     trials = expand_protocol(b1, protocol)
+    go2 = load_config(ROOT / "sysid/configs/go2.json")
+    reference = expand_protocol(go2, json.loads((ROOT / go2["default_protocol"]).read_text()))
+    by_mode = {s["excitation_mode"]: s for _, s in reference}
+    assert b1["joint_names"] == go2["joint_names"]
     assert len(trials) == 2
     assert set(b1["gain_profiles"]) == {b1["deployment_gain_profile"]} == {"pact_100"}
     assert {s["excitation_mode"] for _, s in trials} == {"position_only", "position_ff"}
     for c, spec in trials:
         assert spec["gain_profile"] == "pact_100"
         trajectory = Excitation(c, c["home"], trial=spec)
-        # The 30 s protocol includes startup/return ramps and three settling holds.
-        assert trajectory.duration == 30.
-        assert c["excitation"]["duration"] == 18.
-        assert np.any(trajectory.ff_values) == (spec["excitation_mode"] == "position_ff")
+        ref = by_mode[spec["excitation_mode"]]
+        for key in ("kind", "position"):
+            assert spec[key] == ref[key]
+        peak = 5.0 if spec["excitation_mode"] == "position_ff" else 0.
+        assert spec["feedforward"] == dict(ref["feedforward"], amplitude=peak, slew_limit=67.2)
+        for key in ("phase", "grid_s", "zero_mean"):
+            assert spec["feedforward_realization"][key] == ref["feedforward_realization"][key]
+        assert trajectory.duration == 39.
+        sweep = c["excitation"]
+        assert sweep["duration"] == 30.
+        assert sweep["duration"] * (sweep["f0"] + sweep["f1"]) / 2 == 24.
+        np.testing.assert_allclose(np.abs(trajectory.ff_values).max(axis=0), peak, atol=1e-12)
+        dt = np.diff(trajectory.ff_times)[:, None]
+        slew = np.abs(np.diff(trajectory.ff_values, axis=0)) / dt
+        assert slew.max() <= spec["feedforward"]["slew_limit"]
 
 
 @pytest.mark.parametrize("change", [
@@ -108,12 +123,32 @@ def test_b1_entrypoint_preview_without_simulator_or_sdk(tmp_path):
     assert len(json.loads((tmp_path / "preview.json").read_text())) == 2
 
 
-def test_route_must_match_explicit_interface(monkeypatch):
+@pytest.mark.parametrize("output", [
+    '[{"dev":"eth-test"}]',
+    "192.168.123.10 dev eth-test src 192.168.123.220 uid 1000 \n    cache \n",
+    "192.168.123.10 via 192.168.123.1 dev eth-test src 192.168.123.220",
+])
+def test_route_must_match_explicit_interface(monkeypatch, output):
     monkeypatch.setattr("socket.if_nametoindex", lambda _: 1)
-    monkeypatch.setattr("subprocess.check_output", lambda *a, **kw: '[{"dev":"eth-test"}]')
+    monkeypatch.setattr("subprocess.check_output", lambda *a, **kw: output)
     check_route("eth-test", "192.168.123.10")
     with pytest.raises(ValueError, match="Route"):
         check_route("other", "192.168.123.10")
+
+
+@pytest.mark.parametrize("output", [
+    "", "[]", "null", "[null]", "{}", "[{}]", '[{"dev":"eth0"},{}]',
+    '[{"dst":"192.168.123.11","dev":"eth0"}]', '[{"dev":"eth0"}',
+    '[{"dev":"wlan0","dev":"eth0"}]',
+    "garbage dev eth0", "192.168.123.11 dev eth0", "192.168.123.10 dev",
+    "192.168.123.10 dev eth01", "192.168.123.10 dev eth0 src 999.0.0.1",
+    "192.168.123.10 dev eth0 dev wlan0", "192.168.123.10 dev eth0\nwarning",
+])
+def test_route_rejects_invalid_output(monkeypatch, output):
+    monkeypatch.setattr("socket.if_nametoindex", lambda _: 1)
+    monkeypatch.setattr("subprocess.check_output", lambda *a, **kw: output)
+    with pytest.raises(ValueError):
+        check_route("eth0", "192.168.123.10")
 
 
 @pytest.fixture
@@ -229,3 +264,81 @@ def test_b1_sdk_failure_and_reversed_tick_latch(b1, sdk):
 def test_generic_model_is_not_a_hardware_serial(tmp_path, name):
     with pytest.raises(ValueError, match="individual"):
         hardware_authorization(True, name, True, "eth-test", str(tmp_path / "stop"))
+
+
+def test_b1_startup_checks_rear_hip_even_for_single_front_joint(b1):
+    trajectory = Excitation(b1, b1["home"], selected=["FR_hip_joint"])
+    q = np.array(b1["home"])
+    rear = b1["joint_names"].index("RL_hip_joint")
+    for check in (trajectory.bind_initial, trajectory.check_startup):
+        for bound in ("q_min", "q_max"):
+            q[rear] = b1[bound][rear]
+            check(q)
+        q[rear] = -0.800118  # Observed at startup, inside the manual allowance.
+        check(q)
+        q[rear] = -0.804
+        with pytest.raises(ValueError, match="RL_hip_joint.*outside"):
+            check(q)
+    b1["startup_position_tolerance_rad"] = 0.15
+    q[rear] = -0.4
+    with pytest.raises(ValueError, match="Nominal stance"):
+        Excitation(b1, b1["home"]).check_startup(q)
+
+
+@pytest.mark.parametrize("timeout", [0, -1, np.inf, np.nan, None, True])
+def test_initial_state_timeout_must_be_positive_and_finite(b1, timeout):
+    b1["timing"]["initial_state_timeout"] = timeout
+    with pytest.raises(ValueError, match="initial_state_timeout"):
+        validate_config(b1)
+
+
+def test_b1_wait_budgets_do_not_extend_active_watchdogs(b1):
+    from sysid.collection import SafetyGuard
+    assert b1["timing"]["initial_state_timeout"] == 15
+    assert b1["logging"]["write_timeout_s"] == 2
+    assert b1["logging"]["drain_timeout_s"] == 10
+    guard = SafetyGuard(b1)
+    with pytest.raises(RuntimeError, match="Stale/invalid state"):
+        guard.check(1., {"t": .84}, 1., {})
+    with pytest.raises(RuntimeError, match="Stale/invalid command"):
+        guard.check(1., {"t": 1.}, .74, {})
+
+
+@pytest.mark.parametrize("bound, direction", [("q_min", -1), ("q_max", 1)])
+def test_b1_one_degree_margin_is_measurement_only(b1, bound, direction):
+    from sysid.collection import SafetyGuard
+    from sysid.trajectory import CommandProcessor
+
+    trajectory = Excitation(b1, b1["home"], selected=["FR_hip_joint"])
+    guard = SafetyGuard(b1)
+    degrees = [-46, -39, -157] if direction < 0 else [46, 171, -47]
+    measured = np.deg2rad(degrees * 4)
+    limit = np.clip(measured, b1["q_min"], b1["q_max"])
+    zero = np.zeros(12)
+    trajectory.bind_initial(measured)
+    trajectory.check_startup(measured)
+    np.testing.assert_array_equal(trajectory.spec["measured_initial_q"], measured)
+    np.testing.assert_array_equal(trajectory.initial, limit)
+    processor = CommandProcessor(b1, measured)
+    command = processor.update(trajectory.initial, zero)
+    state = dict(t=1., q=measured, dq=zero)
+    guard.check(1., state, 1., command)
+    with pytest.raises(ValueError, match="Position limit"):
+        processor.update(measured, zero)
+    with pytest.raises(RuntimeError, match="Command position limit"):
+        guard.check(1., state, 1., dict(command, q_des=measured))
+    for i, name in enumerate(b1["joint_names"]):
+        outside = measured.copy()
+        outside[i] += direction * 1e-6
+        for check in (trajectory.bind_initial, trajectory.check_startup):
+            with pytest.raises(ValueError, match=name):
+                check(outside)
+        with pytest.raises(RuntimeError, match=name):
+            guard.check(1., dict(state, q=outside), 1., command)
+
+
+@pytest.mark.parametrize("margin", [-1, 1.001, np.nan, True, None])
+def test_b1_reject_invalid_encoder_margin(b1, margin):
+    b1["measured_position_margin_deg"] = margin
+    with pytest.raises(ValueError, match="measured_position_margin_deg"):
+        validate_config(b1)

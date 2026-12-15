@@ -86,7 +86,7 @@ class B1UniFPCfg:
 
     class asset:
         name = "b1"
-        file = "{LEGGED_GYM_ROOT_DIR}/resources/robots/b1/urdf/b1_genesis.urdf"
+        file = "{LEGGED_GYM_ROOT_DIR}/resources/robots/b1/urdf/b1_unitree_genesis.urdf"
         base_name = "trunk"
         base_mass_name = "trunk"
         base_com_name = "trunk"
