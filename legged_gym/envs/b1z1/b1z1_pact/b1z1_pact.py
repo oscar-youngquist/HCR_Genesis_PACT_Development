@@ -117,6 +117,8 @@ class B1Z1PACT(LeggedRobot):
             # Actual ramped/gated force has just been published; apply it only
             # through the existing simulator path. Targets advance once here.
             self.compliance.begin()
+            if hasattr(self.interactions,'capture_load_phase'):
+                self.interactions.capture_load_phase()
         sim_start = rollout_timer.start("simulator") if rollout_timer is not None else None
         self.simulator.step(actions)
         if rollout_timer is not None:
@@ -2139,6 +2141,17 @@ class B1Z1PACT(LeggedRobot):
     def _reward_tracking_compliant_ee_velocity(self):
         error=(self.compliance.measured_velocity()-self.compliance.target.velocity).square().sum(-1)
         return torch.exp(-error/self.cfg.rewards.compliance_ee_velocity_sigma)
+
+    def _reward_protected_ee_transient(self):
+        from rsl_rl.b1z1_training_supervision import protected_penalty
+        from legged_gym.envs.b1z1.directional_compliance import heading,rotate_yaw,task_position
+        sim=self.simulator;yaw=heading(sim.base_quat);settings=self.cfg.profile_finetune
+        position=task_position(sim.ee_pos,sim.base_pos,yaw)
+        return protected_penalty(position-self.compliance.target.position,
+            self.compliance.measured_velocity()-self.compliance.target.velocity,
+            rotate_yaw(self.ee_force_ext_world,yaw,True),self.compliance.profile[:,:6],
+            self.interactions.transient,settings['protected_position_scale_m'],
+            settings['protected_velocity_scale_mps'])
 
     def _reward_tracking_dof_pos(self):
         """Positive whole-body PD-target tracking; one at zero joint-position error."""

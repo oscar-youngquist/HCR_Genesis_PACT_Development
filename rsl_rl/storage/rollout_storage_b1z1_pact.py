@@ -32,6 +32,7 @@ class RolloutStorageB1Z1PACT:
             self.physics_invalid = None
             self.torso_lever_world = None
             self.actor_physics = None
+            self.reconstruction_onset = None
 
         def clear(self):
             self.__init__()
@@ -44,6 +45,7 @@ class RolloutStorageB1Z1PACT:
     ):
         self.device, self.num_envs, self.steps, self.step = device, num_envs, steps, 0
         self.actor_physics = {}  # Allocated only when the optional actor objective is enabled.
+        self.reconstruction_onset = None
         def zeros(dim): return torch.zeros(steps, num_envs, dim, device=device)
         self.observations, self.critic_observations, self.histories = zeros(obs_dim), zeros(critic_dim), zeros(history_dim)
         # Coupled policies normally use one width for stored actions and their
@@ -80,6 +82,11 @@ class RolloutStorageB1Z1PACT:
     def add(self, transition):
         if self.step >= self.steps:
             raise AssertionError("Rollout buffer overflow")
+        if transition.reconstruction_onset is not None:
+            if self.reconstruction_onset is None:
+                with torch.inference_mode(False):
+                    self.reconstruction_onset=torch.zeros(self.steps,self.num_envs,1,device=self.device,dtype=torch.bool)
+            self.reconstruction_onset[self.step].copy_(transition.reconstruction_onset)
         if self.film_tracking_history is not None:
             self.film_tracking_history[self.step].copy_(transition.film_tracking_history)
         if transition.actor_physics is not None:
@@ -154,6 +161,8 @@ class RolloutStorageB1Z1PACT:
             flat["physics_source"] = self.physics_source.flatten(0, 1)
         if self.film_tracking_history is not None:
             flat["film_tracking_history"] = self.film_tracking_history.flatten(0, 1)
+        if self.reconstruction_onset is not None:
+            flat['reconstruction_onset']=self.reconstruction_onset.flatten(0,1)
         flat.update({"actor_phys_" + name: value.flatten(0, 1)
                      for name, value in self.actor_physics.items()})
         for _ in range(epochs):

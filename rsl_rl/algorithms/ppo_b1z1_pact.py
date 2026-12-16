@@ -630,7 +630,7 @@ class PPO_B1Z1PACT:
 
 
     def _compute_vae_loss(self, obs_hist_batch, obs_target, labels, valid, iteration, nominal_torque,
-                          update=False, context_override=None):
+                          update=False, context_override=None, reconstruction_onset=None):
         # HardPACT timing: discard reset transitions before decoder arithmetic.
         rows = valid.reshape(-1).bool()
         obs_hist_batch, obs_target, labels, nominal_torque = (
@@ -676,6 +676,36 @@ class PPO_B1Z1PACT:
         pred_ee_position_loss = F.mse_loss(aux_context["ee_position"], ee_pos_label)
         pred_base_wrench_loss = F.mse_loss(aux_context["base_wrench"], base_wrench_label)
         pred_ee_force_loss = F.mse_loss(aux_context["ee_force"], ee_force_label)
+        extra={}
+        cartesian_loss=pred_ee_position_loss.new_zeros(())
+        if self.cfg.get('reconstruction_cartesian_enabled',False) or self.cfg.get('reconstruction_balance_enabled',False):
+            from rsl_rl.b1z1_training_supervision import reconstruction_terms,calibrate_cartesian_weight
+            onset=None if reconstruction_onset is None else reconstruction_onset[rows].flatten()
+            terms=reconstruction_terms(aux_context,labels,self.cfg,onset)
+            pred_ee_position_loss=terms['ee_position']
+            pred_base_wrench_loss=terms['base_wrench']
+            pred_ee_force_loss=terms['ee_force']
+            if self.cfg.get('reconstruction_cartesian_enabled',False):
+                if getattr(self,'cartesian_aux_weight',None) is None:
+                    self.cartesian_aux_weight=calibrate_cartesian_weight(aux_context['ee_position'],
+                        ee_pos_label,terms['sample_weights'][:,0],self.cfg)
+                cartesian_loss=self.cartesian_aux_weight*terms['cartesian']
+            # Decoder phase reuses identical predictions before either optimizer
+            # steps. Compute reporting reductions only on the encoder phase.
+            if context_override is None:
+                with torch.no_grad():
+                    error=torch.cat((terms['cartesian_error'],terms['ee_force_error'],terms['base_wrench_error']),-1)
+                    phase=torch.where(terms['onset']&terms['loaded'],2,terms['loaded'].long())
+                    pitch=ee_pos_label[:,1]/self.cfg['ee_sphere_scale'][1]
+                    elevation=torch.bucketize(pitch,pitch.new_tensor(self.cfg.get('reconstruction_elevation_edges',(-.3,.3))))
+                    sums=error.new_zeros(9,25)
+                    sums.index_add_(0,phase*3+elevation,torch.cat((torch.ones_like(error[:,:1]),error.abs(),error.square()),-1))
+                    extra=dict(reconstruction_sums=sums,
+                        reconstruction_cartesian_loss=cartesian_loss.detach(),
+                        reconstruction_cartesian_weight=error.new_tensor(0.) if not self.cfg.get('reconstruction_cartesian_enabled',False) else self.cartesian_aux_weight,
+                        reconstruction_weight_min=terms['sample_weights'].min(),
+                        reconstruction_weight_max=terms['sample_weights'].max(),
+                        reconstruction_weight_mean=terms['sample_weights'].mean())
         # BCE-with-logits is the stable binary-state reconstruction loss.
         pred_foot_contact_loss = F.binary_cross_entropy_with_logits(
             aux_context["foot_contact_logits"], foot_contact_label,
@@ -688,6 +718,7 @@ class PPO_B1Z1PACT:
         aux_explicit = (
             self.cfg["explicit_base_vel_weight"] * pred_velo_loss
             + self.cfg["explicit_ee_position_weight"] * pred_ee_position_loss
+            + self.cfg["explicit_ee_position_weight"] * cartesian_loss
             + self.cfg["explicit_base_wrench_weight"] * pred_base_wrench_loss
             + self.cfg["explicit_ee_force_weight"] * pred_ee_force_loss
             + self.cfg["explicit_foot_contact_weight"] * pred_foot_contact_loss
@@ -725,6 +756,7 @@ class PPO_B1Z1PACT:
         # gate compares raw MSEs, not the task-specific loss weights above, to
         # answer the simple question: does each decoder beat a constant mean?
         return {
+            **extra,
             "loss": aux, "context": aux_context,
             "base_velocity": pred_velo_loss,
             "ee_position": pred_ee_position_loss,
@@ -888,6 +920,7 @@ class PPO_B1Z1PACT:
             *KLRateBandController.metric_names(self.use_kl_rate_band),
         )}
         updates = 0
+        reconstruction_sums=torch.zeros(9,25,device=self.device)
         raw_kl_sum = torch.zeros((), device=self.device, dtype=torch.float64)
         force_statistics = {
             name: torch.zeros(3, device=self.device)
@@ -944,6 +977,12 @@ class PPO_B1Z1PACT:
 
             from .b1z1_bard_pinn import auxiliary_step, combined_pinn_loss
             aux, inverse_pinn, rollout_pinn = auxiliary_step(self, batch, valid, iteration)
+            if 'reconstruction_sums' in aux:
+                reconstruction_sums.add_(aux['reconstruction_sums'])
+                for key in ('cartesian_loss','cartesian_weight','weight_min','weight_max','weight_mean'):
+                    name='Reconstruction/'+key
+                    if name not in metrics:metrics[name]=torch.zeros((),device=self.device,dtype=torch.float64)
+                    metrics[name].add_(aux['reconstruction_'+key].detach())
             physics_loss = combined_pinn_loss(inverse_pinn, rollout_pinn, self.cfg)
             rollout_blocks = {name: ppo_loss.new_zeros(()) for name in ROLLOUT_VELOCITY_BLOCKS}
             for name, val in self.bard_phase_metrics.items():
@@ -1026,6 +1065,20 @@ class PPO_B1Z1PACT:
                 if name not in ("kl_raw", "kl_reg_loss"):
                     mean_metrics[name] = controller_metrics[name].item()
         diagnostics["lr_after_update"] = self.learning_rate
+        if self.cfg.get('reconstruction_cartesian_enabled',False) or self.cfg.get('reconstruction_balance_enabled',False):
+            # One packed host transfer after all minibatches; never batch quantiles.
+            summaries=reconstruction_sums.cpu().tolist()
+            axes=('ee_x_m','ee_y_m','ee_z_m','force_x_N','force_y_N','force_z_N',
+                  'torso_fx_N','torso_fy_N','torso_fz_N','torso_tx_Nm','torso_ty_Nm','torso_tz_Nm')
+            for index,summary in enumerate(summaries):
+                phase=('unloaded','sustained','onset')[index//3]
+                elevation=('lower','middle','upper')[index%3]
+                prefix=f'Reconstruction/{phase}/{elevation}/'
+                count=summary[0];diagnostics[prefix+'samples']=count
+                if count:
+                    for j,axis in enumerate(axes):
+                        diagnostics[prefix+axis+'_MAE']=summary[1+j]/count
+                        diagnostics[prefix+axis+'_RMSE']=(summary[13+j]/count)**.5
         # The runner forwards slash-delimited names directly to TensorBoard.
         if self.pinn_metric_sums:
             names = list(self.pinn_metric_sums)

@@ -204,6 +204,8 @@ def auxiliary_step(a, batch, valid, iteration):
     arguments = dict(obs_hist_batch=batch["histories"], obs_target=batch["next_privileged"],
         labels=batch["explicit_targets"], valid=valid, iteration=iteration,
         nominal_torque=batch["nominal_torque"], update=False)
+    if 'reconstruction_onset' in batch:
+        arguments['reconstruction_onset']=batch['reconstruction_onset']
     zero = batch["histories"].new_zeros(())
     a.bard_phase_metrics = {}
     if not rows.any():

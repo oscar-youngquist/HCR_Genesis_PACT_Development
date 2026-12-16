@@ -53,6 +53,21 @@ def configure(env, train):
         elevation_bins=3,radius_bins=2,pose_attempts=8,settle_tolerance_m=.08,
         onset_s=1.5 if settings.smoke else 8.,settling_timeout_s=10.,
         coefficient_range=[.4,1.],recovery_s=3.,realized_qualification=True)
+    improvements=settings if hasattr(settings,'relative_exposure_enabled') else None
+    if improvements is not None:
+        from legged_gym.utils.helpers import class_to_dict
+        from rsl_rl.b1z1_training_supervision import validate_settings
+        options={key:value for key,value in class_to_dict(improvements).items()
+                 if key.startswith(('relative_exposure','exposure_','random_ramps','ramp_range',
+                     'protected_','transient_','recruitment_','reconstruction_','diagnostics_'))}
+        validate_settings(options)
+        env.profile_finetune.update(options)
+        for key,value in options.items():
+            if key.startswith('reconstruction_'):
+                setattr(train.algorithm,key,value)
+        if improvements.protected_transient_enabled:
+            env.rewards.scales.protected_ee_transient = (
+                -improvements.protected_penalty_fraction*abs(env.rewards.scales.tracking_ee_force_world))
     env.compliance.full_travel_check=True
     env.compliance.full_travel_tolerance=.025
     env.rewards.tracking_ee_sigma=settings.sigma_initial
@@ -78,7 +93,7 @@ def environment_class(parent):
                 force=(context['ee_force'][ids].detach()-label[:,12:15])/self.obs_scales.ee_force
                 error=torch.cat((velocity,estimated-measured,force),-1)
                 active=self.ee_force_ext_world[ids].norm(dim=-1)>.5
-                released=self.episode_length_buf[ids]*self.dt>sampler.onset[ids]+2*sampler.cfg.ramp_s+sampler.plateau[ids]
+                released=self.episode_length_buf[ids]*self.dt>sampler.onset[ids]+2*sampler.ramp[ids]+sampler.plateau[ids]
                 phase=torch.where(released,2,active.long())
                 values=torch.cat((torch.ones(len(ids),1,device=self.device),error.abs(),error.square()),-1)
                 sampler.estimator_sums.index_put_((sampler.target_family[ids],phase),values,accumulate=True)

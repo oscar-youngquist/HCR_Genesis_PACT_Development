@@ -162,6 +162,7 @@ class B1Z1PACTRunner:
             "ee_force_scale": env.obs_scales.ee_force,
             "base_velocity_scale": env.base_velocity_scale.tolist(),
             "base_wrench_scale": env.base_wrench_scale.tolist(),
+            "ee_sphere_scale": env.ee_sphere_scale.tolist(),
             "privileged_force_start": env.cfg.env.privileged_force_start,
             "privileged_force_dim": env.cfg.env.num_privileged_force_obs,
         })
@@ -318,6 +319,11 @@ class B1Z1PACTRunner:
                 for _ in range(self.steps):
                     policy_start = rollout_timer.start("policy") if rollout_timer is not None else None
                     actions = self.alg.act(obs, privileged, history, explicit)
+                    if self.alg.cfg.get('reconstruction_balance_enabled',False) or self.alg.cfg.get('reconstruction_cartesian_enabled',False):
+                        sampler=getattr(self.env,'interactions',None)
+                        if hasattr(sampler,'transient'):
+                            # Same current-state timestamp as explicit_labels, before force resampling.
+                            self.alg.transition.reconstruction_onset=(sampler.transient.any(-1)|sampler.base_transient)[:,None].clone()
                     observe_pact_rejection_quality(self.env, self.actor_critic.last_context)
                     if hasattr(self.env,'observe_pact_estimates'):
                         self.env.observe_pact_estimates(self.actor_critic.last_context)

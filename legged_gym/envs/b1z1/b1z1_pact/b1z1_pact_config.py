@@ -7,6 +7,30 @@ from legged_gym.envs.b1z1.pilot_interactions import InteractionCfg
 
 class B1Z1PACTCfg(LeggedRobotCfg):
     class tracking_curriculum:
+        # Used only by the canonical fresh-training adapter; independently opt out.
+        relative_exposure_enabled = True
+        exposure_smoothing_s = 1.0
+        exposure_weight_bounds = (.5, 2.)
+        random_ramps_enabled = True
+        ramp_range_s = (.25, 1.)
+        protected_transient_enabled = True
+        protected_penalty_fraction = .20  # Fraction of EE tracking's reward coefficient.
+        transient_tail_s = .25
+        protected_position_scale_m = .05
+        protected_velocity_scale_mps = .5
+        recruitment_proposals_enabled = True
+        recruitment_retry_rounds = 1  # One batched direction retry, never relaxed qualification.
+        recruitment_retry_max_pairs = 64  # At most 2,304 direction candidates per boundary.
+        reconstruction_cartesian_enabled = True
+        reconstruction_cartesian_scale_m = .10
+        reconstruction_cartesian_gradient_ratio = .25
+        reconstruction_cartesian_weight_max = .10
+        reconstruction_balance_enabled = True
+        reconstruction_weight_bounds = (.5, 2.)
+        reconstruction_onset_boost = 1.25
+        diagnostics_enabled = True
+        diagnostics_interval = 25  # Detailed exposure cards, not per-step host transfers.
+
         # Shared PACT schedules; ablations inherit these bounds without
         # re-enabling excluded losses. No CLI defaults override this section.
         version = 1

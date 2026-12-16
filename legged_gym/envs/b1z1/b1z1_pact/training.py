@@ -151,7 +151,8 @@ def run(args,native_args):
     patch=subprocess.check_output(['git','diff'],cwd=ROOT)
     new=['legged_gym/envs/b1z1/b1z1_pact/training_curriculum.py','legged_gym/envs/b1z1/b1z1_pact/capability.py',
          'legged_gym/dynamics/b1z1_joint_mechanics.py','legged_gym/envs/b1z1/b1z1_pact/mechanics_validation.py',
-         'legged_gym/envs/b1z1/b1z1_pact/training.py','legged_gym/scripts/train.py']
+         'legged_gym/envs/b1z1/b1z1_pact/training.py','legged_gym/scripts/train.py',
+         'rsl_rl/b1z1_training_supervision.py']
     paths=set(new+subprocess.check_output(['git','diff','--name-only'],cwd=ROOT,text=True).splitlines())
     report['source_sha256']={name:hashlib.sha256((ROOT/name).read_bytes()).hexdigest() for name in sorted(paths) if (ROOT/name).is_file()}
     for name in new:
@@ -171,7 +172,10 @@ def run(args,native_args):
                     accepted=env.interactions.pose_acceptance.cpu())
                 saved['pact_training']['statistics']={name:getattr(env.interactions,name).cpu() for name in
                     ('accepted','attempted','rejections','loaded','recovery','timeouts','invalid',
-                     'active_offset_sum','loaded_episodes','qualification_failed','conditional','estimator_sums','reference_health')}
+                     'active_offset_sum','loaded_episodes','qualification_failed','conditional','estimator_sums','reference_health',
+                     'qualification_causes','retry_statistics','transient_errors','proposal_counts')}
+                weight=getattr(self.alg,'cartesian_aux_weight',None)
+                if weight is not None:saved['pact_training']['cartesian_aux_weight']=weight.cpu()
                 return saved
 
             def _log(self,iteration,final_iteration,metrics,*rest):
@@ -196,6 +200,40 @@ def run(args,native_args):
                             for index,key in ((3,'offset_m'),(4,'gate'),(5,'base_reference_mps'),
                                 (6,'base_measured_mps'),(7,'joint_gate'),(8,'workspace_gate'),(9,'collision_gate')):
                                 metrics[prefix+key]=float(values[index])/count
+                options=env.cfg.profile_finetune
+                if options.get('diagnostics_enabled',False) and iteration%options.get('diagnostics_interval',25)==0:
+                    sampler=env.interactions
+                    # Pack detailed exposure/weight/phase statistics once per reporting boundary.
+                    packet=torch.cat(((sampler.exposure*env.dt).flatten(),sampler.direction_weights().flatten(),
+                        sampler.transient_errors.flatten(),sampler.retry_statistics,sampler.qualification_causes.flatten(),sampler.proposal_counts.flatten())).cpu()
+                    sizes=[sampler.exposure.numel(),sampler.exposure.numel()//2,sampler.transient_errors.numel(),6,sampler.qualification_causes.numel(),sampler.proposal_counts.numel()]
+                    exposure,weights,transient,retries,causes,proposals=packet.split(sizes)
+                    exposure=exposure.reshape(5,6,18,2).tolist();weights=weights.reshape(5,6,18).tolist()
+                    directions=['+X','+Y','+Z','-X','-Y','-Z','-X-Y','-X+Y','+X-Y','+X+Y',
+                                '-X-Z','-X+Z','+X-Z','+X+Z','-Y-Z','-Y+Z','+Y-Z','+Y+Z']
+                    for f,family in enumerate(FAMILIES):
+                        for b in range(6):
+                            for d,direction in enumerate(directions):
+                                prefix=f'PACT/exposure/{family}/bin{b}/{direction}/'
+                                metrics[prefix+'weight']=weights[f][b][d]
+                                for base in range(2):metrics[prefix+f'base{base}_seconds']=exposure[f][b][d][base]
+                    for phase,rows in enumerate(transient.reshape(2,6,3).tolist()):
+                        for axis,(n,p,v) in zip(('-X','+X','-Y','+Y','-Z','+Z'),rows):
+                            prefix=f'PACT/tracking/{("sustained","transient")[phase]}/{axis}/'
+                            metrics[prefix+'samples']=n
+                            if n:
+                                metrics[prefix+'position_RMSE_m']=(p/n)**.5
+                                metrics[prefix+'velocity_RMSE_mps']=(v/n)**.5
+                    for name,value in zip(('candidate_rows','recovered_rows','qualification_rows','first_failures','budget_skipped_rows','insufficient_recovery_time'),retries.tolist()):
+                        metrics['PACT/recruitment/'+name]=value
+                    for f,rows in enumerate(causes.reshape(5,6,4).tolist()):
+                        for b,row in enumerate(rows):
+                            for name,value in zip(('joint','workspace','collision','travel_or_missing_restriction'),row):
+                                metrics[f'PACT/qualification/{FAMILIES[f]}/bin{b}/{name}']=value
+                    for f,rows in enumerate(proposals.reshape(5,6,3).tolist()):
+                        for b,row in enumerate(rows):
+                            for name,value in zip(('candidate_rows','native_path_pass','paired_displacement_pass'),row):
+                                metrics[f'PACT/proposals/{FAMILIES[f]}/bin{b}/{name}']=value
                 super()._log(iteration,final_iteration,metrics,*rest)
                 scalar={k:float(v) for k,v in metrics.items() if isinstance(v,(float,int)) or torch.is_tensor(v) and v.numel()==1}
                 scalar={k:v if __import__('math').isfinite(v) else None for k,v in scalar.items()}
@@ -223,6 +261,11 @@ def run(args,native_args):
                 runner.load(str(args.resume),load_optimizer=True)
             report['checkpoint_keys_renamed']=renamed
             env.pact_tracking_quality=meta['tracking_quality']
+            if 'cartesian_aux_weight' in meta:
+                weight=meta['cartesian_aux_weight']
+                if weight.numel()!=1 or not torch.isfinite(weight).all() or weight<0:
+                    raise ValueError('Invalid saved Cartesian reconstruction calibration')
+                runner.alg.cartesian_aux_weight=weight.to(env.device)
             for name,key in (('counters','counters'),('exposure','exposure'),('pose_acceptance','accepted')):
                 getattr(env.interactions,name).copy_(meta[key].to(env.device))
             for name,value in meta.get('statistics',{}).items():
