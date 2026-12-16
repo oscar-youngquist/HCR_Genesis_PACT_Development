@@ -77,7 +77,7 @@ def main():
             12, policy['actor_layers'], policy['critic_layers'], 57*e['env']['num_obs_hist'],
             policy['cenet_enc_latent_dim'], policy['cenet_velo_dim'], policy['cenet_enc_layers'],
             policy['activation'], policy['init_noise_std'],
-            cenet_explicit_layers=policy['cenet_explicit_layers'], grf_decoder_layers=policy['grf_decoder_layers'],
+            cenet_explicit_head_layers=policy.get("cenet_explicit_head_layers"), cenet_explicit_layers=policy['cenet_explicit_layers'], grf_decoder_layers=policy['grf_decoder_layers'],
             wrench_decoder_layers=policy['wrench_decoder_layers'], grf_scale_n=e['sim']['grf']['prediction_scale_n']*4,
             wrench_scale=e['deployment_physics']['wrench_scale'], wrench_qp_clip=e['deployment_physics']['wrench_qp_clip'],
             contact_epsilon=policy['contact_epsilon'], height_label_mode=e['deployment_physics']['height_label_mode'],

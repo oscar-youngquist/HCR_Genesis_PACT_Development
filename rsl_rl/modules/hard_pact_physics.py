@@ -515,11 +515,40 @@ def _explicit_estimator_output(raw, epsilon):
     )
 
 
+class IndependentExplicitHeads(nn.Module):
+    """Nonlinear task-specific branches; concatenation preserves the runtime ABI."""
+
+    def __init__(self, input_dim, head_layers, output_dim):
+        super().__init__()
+        self.out_features = output_dim
+        def branch(name, width):
+            layers = []
+            size = input_dim
+            for hidden in head_layers[name]:
+                if int(hidden) <= 0:
+                    raise ValueError("explicit head widths must be positive")
+                layers.extend((nn.Linear(size, int(hidden)), nn.ELU()))
+                size = int(hidden)
+            layers.append(nn.Linear(size, width))
+            return nn.Sequential(*layers)
+        # Linear initialization and ELU match the former explicit decoder.
+        self.velocity = branch("velocity", 3)
+        self.contact = branch("contact", 4)
+        self.clearance = branch("clearance", 4)
+        self.height = branch("height", 1) if output_dim == 12 else None
+
+    def forward(self, features):
+        parts = [self.velocity(features), self.contact(features), self.clearance(features)]
+        if self.height is not None:
+            parts.append(self.height(features))
+        return torch.cat(parts, dim=-1)
+
+
 class ExplicitEstimatorDecoder(nn.Module):
-    """Decode shared features into velocity, contact logits, and clearance."""
+    """Current-state shared trunk with independent nonlinear explicit heads."""
 
     def __init__(self, latent_dim=16, hidden_layers=(128, 128), output_dim=11,
-                 contact_epsilon=1.0e-2):
+                 contact_epsilon=1.0e-2, head_layers=None):
         super().__init__()
         if output_dim not in (11,12):
             raise ValueError("HardPACT explicit decoding requires 12 outputs (11 only for legacy models)")
@@ -530,7 +559,15 @@ class ExplicitEstimatorDecoder(nn.Module):
         for hidden_dim in hidden_layers:
             layers.extend((nn.Linear(input_dim, int(hidden_dim)), nn.ELU()))
             input_dim = int(hidden_dim)
-        layers.append(nn.Linear(input_dim, output_dim))
+        head_layers = ({name: (64, 32) for name in
+                        ("velocity", "contact", "clearance", "height")}
+                       if head_layers is None else head_layers)
+        if set(head_layers) != {"velocity", "contact", "clearance", "height"}:
+            raise ValueError("explicit head_layers must declare velocity, contact, clearance, height")
+        self.head_layers = {name: list(widths) for name, widths in head_layers.items()}
+        layers.append(IndependentExplicitHeads(input_dim, head_layers, output_dim))
+        # Keep a raw-output Sequential boundary for portable TorchScript export.
+        self.register_buffer("current_state_head_semantics", torch.tensor(1, dtype=torch.int64))
         self.network = nn.Sequential(*layers)
         self.input_dim = int(latent_dim)
         self.contact_epsilon = float(contact_epsilon)
@@ -553,10 +590,40 @@ class ExplicitEstimatorDecoder(nn.Module):
         )
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
-        key=prefix+f'network.{len(self.network)-1}.weight'
-        if key in state_dict and state_dict[key].shape[0] != self.network[-1].out_features:
-            raise RuntimeError('Incompatible HardPACT explicit height layout: 11-D legacy and 12-D height checkpoints cannot be silently interchanged; use matched pretraining or an explicit conversion')
+        marker = state_dict.get(prefix + "current_state_head_semantics")
+        if marker is None or marker.item() != 1:
+            raise RuntimeError("Incompatible HardPACT explicit estimator: requires current-state independent heads; legacy shared/post-action estimators require retraining, not silent loading")
+        has_height = any(key.startswith(prefix + f"network.{len(self.network)-1}.height.") for key in state_dict)
+        if has_height != (self.network[-1].out_features == 12):
+            raise RuntimeError("Incompatible explicit height layout: 11-D legacy and 12-D cannot be interchanged")
         return super()._load_from_state_dict(state_dict,prefix,*args,**kwargs)
+
+
+def explicit_supervision_loss(prediction, logits, target, valid,
+                              contact_weight=1.0, height_weight=1.0,
+                              velocity_weight=1.0, clearance_weight=1.0):
+    """Current-state supervision with the original eight-value MSE denominator.
+
+    Report raw per-component means. The total weights velocity/clearance/height
+    by their widths over the continuous width, rather than changing the loss
+    scale by summing three means. Mask before arithmetic to exclude reset NaNs.
+    """
+    if prediction.shape[-1] not in (11, 12) or target.shape[-1] != prediction.shape[-1]:
+        raise ValueError("HardPACT explicit estimates and labels must match (12-D height or legacy 11-D)")
+    rows = valid.reshape(-1).bool()
+    prediction, logits, target = prediction[rows], logits[rows], target.detach()[rows]
+    error = (prediction - target).square()
+    count = max(prediction.shape[0], 1)
+    velocity = error[:, :3].sum() / (3 * count)
+    clearance = error[:, 7:11].sum() / (4 * count)
+    height = error[:, 11:12].sum() / count
+    contact = F.binary_cross_entropy_with_logits(logits, target[:, 3:7], reduction="sum") / (4 * count)
+    total = ((3 * velocity_weight * velocity + 4 * clearance_weight * clearance
+              + height_weight * height) / (prediction.shape[-1] - 4)
+             + contact_weight * contact)
+    return total, {"explicit_base_linear_velocity": velocity,
+                   "explicit_contact_probabilities": contact,
+                   "explicit_foot_clearance": clearance, "explicit_height": height}
 
 
 class ContactEstimatorMetricsAccumulator:

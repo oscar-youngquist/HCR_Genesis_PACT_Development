@@ -45,7 +45,7 @@ from rsl_rl.modules.hard_pact_physics import (
     ContactEstimatorMetricsAccumulator,
     GRFDecoderMetricsAccumulator,
     DeploymentPhysicsHeads,
-    ExplicitEstimatorDecoder,
+    ExplicitEstimatorDecoder, explicit_supervision_loss,
     compose_explicit_estimator_target,
     grf_normalized_to_physical,
     normalize_grf_target,
@@ -62,7 +62,7 @@ from rsl_rl.runners.pact_pos_runner import build_hard_pact_start_checkpoint
 
 def _small_actor(
     gains=None, actor_class=ActorCritic_HardPACT, latent_dim=16,
-    contact_epsilon=0.01,
+    contact_epsilon=0.01, cenet_velo_dim=11,
 ):
     gains = gains or calculate_physics_head_gains(GO2HardPACTCfg())
     return actor_class(
@@ -73,7 +73,7 @@ def _small_actor(
         critic_layers=[32, 16],
         cenet_in_dim=57 * 20,
         cenet_latent_dim=latent_dim,
-        cenet_velo_dim=11,
+        cenet_velo_dim=cenet_velo_dim,
         cenet_enc_layers=[32, 16],
         activation="elu",
         init_noise_std=1.0,
@@ -354,7 +354,7 @@ class ExplicitEstimatorAndHeadTests(unittest.TestCase):
                 ]
                 self.assertEqual(
                     [(layer.in_features, layer.out_features) for layer in linears],
-                    [(54, 128), (128, 128), (128, 11)],
+                    [(54, 128), (128, 128)],
                 )
                 self.assertEqual(
                     sum(isinstance(module, torch.nn.ELU)
@@ -483,9 +483,9 @@ class GainAndScalingTests(unittest.TestCase):
     def test_contact_estimator_structures_logits_and_converts_exactly_once(self):
         decoder = ExplicitEstimatorDecoder(8, (4,))
         with torch.no_grad():
-            decoder.network[-1].weight.zero_()
-            decoder.network[-1].bias.zero_()
-            decoder.network[-1].bias[3:7] = torch.tensor([-4., -2., 2., 4.])
+            decoder.network[-1].contact[-1].weight.zero_()
+            decoder.network[-1].contact[-1].bias.zero_()
+            decoder.network[-1].contact[-1].bias.copy_(torch.tensor([-4., -2., 2., 4.]))
         estimate = decoder(torch.zeros(1, 8))
         torch.testing.assert_close(
             estimate.contact_logits, torch.tensor([[-4., -2., 2., 4.]])
@@ -496,7 +496,7 @@ class GainAndScalingTests(unittest.TestCase):
             estimate.explicit_for_policy[:, 3:7], estimate.contact_probability
         )
         estimate.contact_probability.sum().backward()
-        self.assertGreater(decoder.network[-1].bias.grad[3:7].abs().sum(), 0.0)
+        self.assertGreater(decoder.network[-1].contact[-1].bias.grad.abs().sum(), 0.0)
 
     def test_configured_contact_epsilon_reaches_actor_and_contract(self):
         cfg = GO2HardPACTCfg()
@@ -515,8 +515,8 @@ class GainAndScalingTests(unittest.TestCase):
     def test_contact_diagnostics_use_logits_probabilities_and_valid_mask(self):
         decoder = ExplicitEstimatorDecoder(2, (2,), contact_epsilon=0.01)
         with torch.no_grad():
-            decoder.network[-1].weight.zero_()
-            decoder.network[-1].bias.zero_()
+            decoder.network[-1].contact[-1].weight.zero_()
+            decoder.network[-1].contact[-1].bias.zero_()
         estimate = decoder(torch.zeros(2, 2))
         labels = torch.tensor([[0., 1., 0., 1.], [1., 1., 1., 1.]])
         accumulator = ContactEstimatorMetricsAccumulator(0.01)
@@ -787,7 +787,7 @@ class GainAndScalingTests(unittest.TestCase):
         self.assertNotIn("torch.sigmoid(", bard_source)
         self.assertNotIn("binary_cross_entropy", rollout_source)
         self.assertIn("binary_cross_entropy_with_logits", inspect.getsource(
-            PPO_HardPACT._masked_explicit_loss
+            explicit_supervision_loss
         ))
 
     def test_pos_migration_preserves_physical_grf_and_old_scale_is_rejected(self):
@@ -865,7 +865,7 @@ class DeploymentContractTests(unittest.TestCase):
                 self.assertEqual(stream.read(), first_text)
             loaded = json.loads(first_text)
 
-        self.assertEqual(loaded["schema_version"], 20)
+        self.assertEqual(loaded["schema_version"], 21)
         self.assertFalse(loaded["actuator_execution"]["clip_torque_rate_without_qp"])
         self.assertEqual(loaded["actuator_execution"]["torque_rate_limit_nm_s"], cfg.control.torque_rate_limit_nm_s)
         self.assertEqual(loaded["torque_convention"]["conversion_helper"],

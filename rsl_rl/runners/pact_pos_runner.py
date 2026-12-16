@@ -166,6 +166,7 @@ class OnPolicyRunnerPACTPos:
                 "small_torque_head_init": self.policy_cfg.get("small_torque_head_init", False),
                 "max_noise_std": self.policy_cfg.get("max_noise_std", 5.0),
                 "cenet_explicit_layers": self.policy_cfg["cenet_explicit_layers"],
+                "cenet_explicit_head_layers": self.policy_cfg.get("cenet_explicit_head_layers"),
                 "grf_decoder_layers": self.policy_cfg["grf_decoder_layers"],
                 "wrench_decoder_layers": self.policy_cfg["wrench_decoder_layers"],
                 "grf_scale_n": gain_spec.grf_scale_n,
@@ -305,6 +306,11 @@ class OnPolicyRunnerPACTPos:
                         actions = self.alg.act(obs, critic_obs, obs_hist) # obs_t, (obs_t-1)
                          
                     # Submit the predicted action and extract the resulting state... 
+                    # Snapshot before step/reset can mutate labels. Only these 12
+                    # values are current-state targets; physics/reconstruction
+                    # labels continue to describe the ensuing interval/state.
+                    current_explicit = (self.env.explicit_labels_buf.detach().clone()
+                                        if self.is_hard_pact_pos else None)
                     obs, privileged_obs, obs_hist, exp_labels, rewards, dones, infos, grfs = self.env.step(actions)  # obs_t+1  (obs_t)
                     
                     # Create privileged obs
@@ -315,7 +321,8 @@ class OnPolicyRunnerPACTPos:
                         obs_hist.to(self.device), exp_labels.to(self.device), rewards.to(self.device), dones.to(self.device), grfs.to(self.device)
 
                     # Log the labels associated with the context decoder as well as the typical stuff
-                    self.alg.process_env_step(rewards, dones, infos, grfs, critic_obs, exp_labels)
+                    self.alg.process_env_step(rewards, dones, infos, grfs, critic_obs,
+                                              current_explicit if self.is_hard_pact_pos else exp_labels)
 
                     if self.log_dir is not None:
                         # Book keeping

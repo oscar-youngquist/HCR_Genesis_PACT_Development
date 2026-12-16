@@ -204,6 +204,7 @@ class ActorCritic_HardPACT(nn.Module):
                  activation="tanh", 
                  init_noise_std=1.0,
                  cenet_explicit_layers=(128, 128),
+                 cenet_explicit_head_layers=None,
                  grf_decoder_layers=(128, 128),
                  wrench_decoder_layers=(128, 128),
                  grf_scale_n=None,
@@ -243,6 +244,7 @@ class ActorCritic_HardPACT(nn.Module):
             self.context_encoder.feature_dim,
             cenet_explicit_layers, cenet_velo_dim,
             contact_epsilon=contact_epsilon,
+            head_layers=cenet_explicit_head_layers,
         )
         self.physics_estimator = DeploymentPhysicsHeads(
             latent_dim=cenet_latent_dim,

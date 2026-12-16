@@ -28,6 +28,7 @@
 #
 # Copyright (c) 2021 ETH Zurich, Nikita Rudin
 
+import math
 import torch
 import torch.nn as nn
 import torch.optim as optim
@@ -42,6 +43,7 @@ import gc
 
 from rsl_rl.modules import ActorCritic_PACT_Pos, ContextDecoder
 from rsl_rl.modules.hard_pact_physics import (
+    explicit_supervision_loss,
     GRFSwingMetricsAccumulator,
     GRFDecoderMetricsAccumulator,
     ContactEstimatorMetricsAccumulator,
@@ -104,6 +106,8 @@ class PPO_PACT_Pos:
                  grf_loss_weight=1.0,
                  active_wrench_loss_weight=1.0,
                  explicit_height_loss_weight=1.0,
+                 explicit_velocity_loss_weight=1.0,
+                 explicit_clearance_loss_weight=1.0,
                  torso_force_loss_weights=(1.,1.,2.),
                  grf_axis_loss_weights=(1.,1.,2.),
                  neutral_wrench_loss_weight=0.25,
@@ -140,10 +144,14 @@ class PPO_PACT_Pos:
         self._latent_diagnostics_due = False
         self.grf_loss_weight = float(grf_loss_weight)
         self.active_wrench_loss_weight = float(active_wrench_loss_weight)
+        self.explicit_velocity_loss_weight = float(explicit_velocity_loss_weight)
+        self.explicit_clearance_loss_weight = float(explicit_clearance_loss_weight)
+        if any(not math.isfinite(w) or w < 0 for w in (
+                self.explicit_velocity_loss_weight, self.explicit_clearance_loss_weight)):
+            raise ValueError("explicit component weights must be finite and nonnegative")
         self.explicit_height_loss_weight=float(explicit_height_loss_weight)
         self.torso_force_loss_weights=tuple(torso_force_loss_weights)
         self.grf_axis_loss_weights=tuple(grf_axis_loss_weights)
-        import math
         if (not math.isfinite(self.explicit_height_loss_weight) or self.explicit_height_loss_weight<0
                 or any(len(w)!=3 or any(not math.isfinite(x) or x<0 for x in w)
                        for w in (self.torso_force_loss_weights,self.grf_axis_loss_weights))):
@@ -294,6 +302,7 @@ class PPO_PACT_Pos:
         self.transition.obs_targets = reconstruction_target
         # self.transition.obs_targets = obs_labels
 
+        # HardPACT runners supply the pre-step current-state snapshot here.
         self.transition.explicit_labels = explicit_labels
         if self.is_hard_pact_pos:
             hard_pact = infos.get("hard_pact_transition")
@@ -893,30 +902,14 @@ class PPO_PACT_Pos:
     @staticmethod
     def _masked_explicit_loss(
         prediction, contact_logits, target, valid,
-        contact_probability_loss_weight=1.0,
-        explicit_height_loss_weight=1.0,
+        contact_probability_loss_weight=1.0, explicit_height_loss_weight=1.0,
+        explicit_velocity_loss_weight=1.0, explicit_clearance_loss_weight=1.0,
     ):
-        """Combine continuous MSE with independently weighted contact BCE."""
-        if prediction.shape[-1] not in (11,12) or target.shape[-1] != prediction.shape[-1]:
-            raise ValueError("HardPACTPos explicit estimates and labels must match (12-D height or legacy 11-D)")
-        target = target.detach()
-        continuous = torch.cat((
-            (prediction[:, :3] - target[:, :3]).square(),
-            (prediction[:, 7:] - target[:, 7:]).square(),
-        ), dim=-1)
-        if prediction.shape[-1]==12:
-            continuous=continuous*continuous.new_tensor([1.]*7+[explicit_height_loss_weight])
-        continuous_loss=continuous.mean(dim=-1)
-        contact_loss = F.binary_cross_entropy_with_logits(
-            contact_logits, target[:, 3:7], reduction="none"
-        ).mean(dim=-1)
-        weights = valid.reshape(-1).to(continuous_loss.dtype)
-        denominator = weights.sum().clamp_min(1.0)
-        return (
-            ((continuous_loss
-              + float(contact_probability_loss_weight) * contact_loss)
-             * weights).sum() / denominator
-        )
+        return explicit_supervision_loss(
+            prediction, contact_logits, target, valid,
+            contact_probability_loss_weight, explicit_height_loss_weight,
+            explicit_velocity_loss_weight, explicit_clearance_loss_weight,
+        )[0]
 
     @staticmethod
     def _masked_bce(prediction, target, valid):
@@ -1014,11 +1007,12 @@ class PPO_PACT_Pos:
                     wrench_active_mask)):
                 raise RuntimeError("HardPACTPos auxiliary physics labels are missing")
             valid = terminated_batch.bool()
-            vel_pred_error = self._masked_explicit_loss(
+            vel_pred_error, explicit_components = explicit_supervision_loss(
                 cenet_torso_velo, estimator.contact_logits,
                 explicit_labels_batch, valid,
                 self.contact_probability_loss_weight,
                 self.explicit_height_loss_weight,
+                self.explicit_velocity_loss_weight, self.explicit_clearance_loss_weight,
             )
             heads = self.actor_critic.physics_heads(
                 cenet_latent, cenet_torso_velo,
@@ -1042,15 +1036,7 @@ class PPO_PACT_Pos:
             wrench_neutral_loss = normalized_wrench_huber_loss(
                 heads.wrench_raw_normalized, wrench_target.detach(), neutral, axis_weights=self.torso_force_loss_weights,
             )
-            explicit_linear = self._masked_mse(
-                cenet_torso_velo[:, :3], explicit_labels_batch[:, :3], valid
-            )
-            explicit_contact = self._masked_bce(
-                estimator.contact_logits, explicit_labels_batch[:, 3:7], valid
-            )
-            explicit_clearance = self._masked_mse(
-                cenet_torso_velo[:, 7:11], explicit_labels_batch[:, 7:11], valid
-            )
+
             vae_loss = (
                 self.privileged_loss_weight * recon_error
                 + self.current_vae_beta * kl_div
@@ -1078,10 +1064,7 @@ class PPO_PACT_Pos:
                 "grf": grf_loss,
                 "wrench_active": wrench_active_loss,
                 "wrench_neutral": wrench_neutral_loss,
-                "explicit_base_linear_velocity": explicit_linear,
-                "explicit_contact_probabilities": explicit_contact,
-                "explicit_foot_clearance": explicit_clearance,
-                "explicit_height": self._masked_mse(cenet_torso_velo[:,11:12],explicit_labels_batch[:,11:12],valid) if cenet_torso_velo.shape[-1]==12 else vel_pred_error.detach()*0,
+                **explicit_components,
             })
             if self._contact_diagnostics is None:
                 auxiliary_metrics.update(contact_estimator_metrics(

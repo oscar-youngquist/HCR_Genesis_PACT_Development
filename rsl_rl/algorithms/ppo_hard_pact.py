@@ -41,6 +41,7 @@ from .hard_pact_actor_regularizers import (
     nominal_support_gravity, detached_torque_imitation,
 )
 from rsl_rl.modules.hard_pact_physics import (
+    explicit_supervision_loss,
     log_qp_swing_grf, GRFSwingMetricsAccumulator,
 )
 import torch.nn as nn
@@ -322,6 +323,8 @@ class PPO_HardPACT:
                  grf_loss_weight=1.0,
                  active_wrench_loss_weight=1.0,
                  explicit_height_loss_weight=1.0,
+                 explicit_velocity_loss_weight=1.0,
+                 explicit_clearance_loss_weight=1.0,
                  torso_force_loss_weights=(1.,1.,2.),
                  grf_axis_loss_weights=(1.,1.,2.),
                  neutral_wrench_loss_weight=0.25,
@@ -408,10 +411,14 @@ class PPO_HardPACT:
         self._latent_diagnostics_due = False
         self.grf_loss_weight = float(grf_loss_weight)
         self.active_wrench_loss_weight = float(active_wrench_loss_weight)
+        self.explicit_velocity_loss_weight = float(explicit_velocity_loss_weight)
+        self.explicit_clearance_loss_weight = float(explicit_clearance_loss_weight)
+        if any(not math.isfinite(w) or w < 0 for w in (
+                self.explicit_velocity_loss_weight, self.explicit_clearance_loss_weight)):
+            raise ValueError("explicit component weights must be finite and nonnegative")
         self.explicit_height_loss_weight=float(explicit_height_loss_weight)
         self.torso_force_loss_weights=tuple(torso_force_loss_weights)
         self.grf_axis_loss_weights=tuple(grf_axis_loss_weights)
-        import math
         if (not math.isfinite(self.explicit_height_loss_weight) or self.explicit_height_loss_weight<0
                 or any(len(w)!=3 or any(not math.isfinite(x) or x<0 for x in w)
                        for w in (self.torso_force_loss_weights,self.grf_axis_loss_weights))):
@@ -870,6 +877,7 @@ class PPO_HardPACT:
             reconstruction_target = reconstruction_target[:, self.reconstruction_indices]
         self.transition.obs_targets = reconstruction_target
 
+        # HardPACT runners supply the pre-step current-state snapshot here.
         self.transition.explicit_labels = explicit_labels
         self.transition.hard_pact = infos.get("hard_pact_transition")
         if self.compact_no_qp and self.transition.hard_pact is not None:
@@ -1573,7 +1581,8 @@ class PPO_HardPACT:
                     # phase, including optional forwards and boot statistics.
                     self.last_auxiliary_metrics = {
                         name: obs_batch.new_zeros(()) for name in (
-                            "privileged", "kl", "explicit", "explicit_height", "grf",
+                            "privileged", "kl", "explicit", "explicit_height",
+                            "explicit_base_linear_velocity", "explicit_contact_probabilities", "explicit_foot_clearance", "grf",
                             "wrench_active", "wrench_neutral",
                         )
                     }
@@ -1898,31 +1907,15 @@ class PPO_HardPACT:
 
     @staticmethod
     def _masked_explicit_loss(
-        prediction, contact_logits, target, mask,
-        contact_probability_loss_weight=1.0,
-        explicit_height_loss_weight=1.0,
+        prediction, contact_logits, target, valid,
+        contact_probability_loss_weight=1.0, explicit_height_loss_weight=1.0,
+        explicit_velocity_loss_weight=1.0, explicit_clearance_loss_weight=1.0,
     ):
-        """Combine continuous MSE with independently weighted contact BCE."""
-        if prediction.shape[-1] not in (11,12) or target.shape[-1] != prediction.shape[-1]:
-            raise ValueError("HardPACT explicit estimates and labels must match (12-D height or legacy 11-D)")
-        rows = mask.reshape(-1).bool()
-        prediction = prediction[rows]
-        contact_logits = contact_logits[rows]
-        target = target.detach()[rows]
-        continuous = torch.cat((
-            (prediction[:, :3] - target[:, :3]).square(),
-            (prediction[:, 7:] - target[:, 7:]).square(),
-        ), dim=-1)
-        if prediction.shape[-1]==12:
-            continuous=continuous*continuous.new_tensor([1.]*7+[explicit_height_loss_weight])
-        continuous_loss=continuous.mean(dim=-1)
-        contact_loss = F.binary_cross_entropy_with_logits(
-            contact_logits, target[:, 3:7], reduction="none"
-        ).mean(dim=-1)
-        return (
-            (continuous_loss + float(contact_probability_loss_weight) * contact_loss).sum()
-            / max(prediction.shape[0], 1)
-        )
+        return explicit_supervision_loss(
+            prediction, contact_logits, target, valid,
+            contact_probability_loss_weight, explicit_height_loss_weight,
+            explicit_velocity_loss_weight, explicit_clearance_loss_weight,
+        )[0]
 
     def _start_bard_timing(self, name, reference):
         """Start one asynchronous forward-only PINN-loss measurement."""
@@ -2381,10 +2374,11 @@ class PPO_HardPACT:
         privileged = self._masked_mse(
             reconstruction, privileged_target.detach(), valid
         )
-        explicit_loss = self._masked_explicit_loss(
+        explicit_loss, explicit_components = explicit_supervision_loss(
             explicit, estimator.contact_logits, explicit_target.detach(), valid,
             self.contact_probability_loss_weight,
             self.explicit_height_loss_weight,
+            self.explicit_velocity_loss_weight, self.explicit_clearance_loss_weight,
         )
         per_sample_kl = -0.5 * torch.sum(
             1 + logvar - mean.square() - logvar.exp(), dim=-1
@@ -2433,7 +2427,7 @@ class PPO_HardPACT:
             "privileged": privileged,
             "kl": kl,
             "explicit": explicit_loss,
-            "explicit_height": self._masked_mse(explicit[:,11:12],explicit_target[:,11:12],valid) if explicit.shape[-1]==12 else explicit_loss.detach()*0,
+            **explicit_components,
             "grf": grf,
             "wrench_active": wrench_active,
             "wrench_neutral": wrench_neutral,

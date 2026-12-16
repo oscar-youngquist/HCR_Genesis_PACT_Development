@@ -546,7 +546,11 @@ class GO2HardPACTCfgPPO(LeggedRobotCfgPPO):
 
         # pretrained_path = '../../rsl_rl/modules/pretrained_checkpoints/go2_hard_pact/Sep08_hard_pact_start_model_5000_pos_std_mean_torque.pt'
         pretrained_path = ''
-        cenet_explicit_layers = [128, 128, 64, 32]
+        cenet_explicit_layers = [128, 128]  # Shared deterministic explicit trunk.
+        cenet_explicit_head_layers = {
+            'velocity': [64, 32], 'contact': [64, 32],
+            'clearance': [64, 32], 'height': [64, 32],
+        }
         grf_decoder_layers = [128, 128, 64, 32]
         wrench_decoder_layers = [128, 128, 64, 32]
 
@@ -584,6 +588,9 @@ class GO2HardPACTCfgPPO(LeggedRobotCfgPPO):
         explicit_loss_weight = 1.0
         grf_loss_weight = 1.0
         active_wrench_loss_weight = 2.0
+        # Component multipliers retain the original continuous denominator (8).
+        explicit_velocity_loss_weight = 1.0
+        explicit_clearance_loss_weight = 1.0
         explicit_height_loss_weight = 2.0  # Only height MSE; existing continuous denominator.
         torso_force_loss_weights = [1.0, 1.0, 2.0]  # XYZ Huber weights; moments remain 1.
         grf_axis_loss_weights = [1.0, 1.0, 2.0]  # Repeated for four feet; no renormalization.
@@ -699,7 +706,7 @@ class GO2HardPACTCfgPPO(LeggedRobotCfgPPO):
             'torque_scale_nm': 40.0,                         # Torque variable/reference normalization scale [Nm].
             'force_tracking_weight': 0.5,                    # Inner normalized predicted-GRF tracking weight.
             'force_scale_n': 250.0,                          # Force variable/reference normalization scale [N].
-            'contact_acceleration_weight': 0.01,             # Inner stance-acceleration weight; authoritative final curriculum target.
+            'contact_acceleration_weight': 0.05,             # Inner stance-acceleration weight; authoritative final curriculum target.
             'contact_acceleration_scale_m_s2': 50.0,         # Stance-acceleration residual normalization [m/s^2].
 
             # Inner objective: torso attitude and terrain-relative height

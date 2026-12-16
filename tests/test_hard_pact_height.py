@@ -74,8 +74,8 @@ def test_estimator_supervision_and_explicit_legacy_rejection():
     valid=torch.ones(2,dtype=torch.bool)
     for loss in (PPO_HardPACT._masked_explicit_loss,PPO_PACT_Pos._masked_explicit_loss):
         value=loss(out.explicit_for_policy,out.contact_logits,target,valid)
-        grad=torch.autograd.grad(value,decoder.network[-1].weight,retain_graph=True)[0]
-        assert grad[11].abs().sum()>0
+        grad=torch.autograd.grad(value,decoder.network[-1].height[-1].weight,retain_graph=True)[0]
+        assert grad.abs().sum()>0
     with pytest.raises(RuntimeError,match='11-D legacy'):
         decoder.load_state_dict(ExplicitEstimatorDecoder(8,(8,),11).state_dict())
 

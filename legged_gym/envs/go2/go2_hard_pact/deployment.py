@@ -173,7 +173,7 @@ def build_deployment_contract(cfg, actor, gain_spec):
     swing_config = GRFSwingConfig.from_task(cfg)
     features = getattr(actor, 'hard_pact_features', None)
     contract = {
-        "schema_version": 20,
+        "schema_version": 21,
         "physics_input_semantics": "previous_executed_and_initial_nominal_torque_v3",
         "height_label": {"version":2,"mode":getattr(cfg.deployment_physics,'height_label_mode','uniform'),
             "sigma_m":getattr(cfg.deployment_physics,'height_label_sigma_m',.20),
@@ -249,6 +249,10 @@ def build_deployment_contract(cfg, actor, gain_spec):
                 for layer in actor.explicit_estimator.network
                 if hasattr(layer, "out_features")
             ][:-1],
+            "head_layers": actor.explicit_estimator.head_layers,
+            "architecture": "shared_trunk_independent_nonlinear_heads",
+            "target_time": "current_state_before_env_step",
+            "checkpoint_semantics_key": "explicit_estimator.current_state_head_semantics",
             "activation": "ELU",
             "fields": [
                 {"name": "base_linear_velocity_body", "dimension": 3, "units": "observation_scaled_m_per_s", "scaling": "obs_scales.lin_vel", "clipping": None},
@@ -404,8 +408,8 @@ def write_deployment_contract_once(log_dir, contract):
 
 def validate_qp_deployment_contract(contract):
     """Reject old held/active execution contracts rather than reinterpret them."""
-    if contract.get("schema_version") != 20:
-        raise ValueError("Incompatible HardPACT deployment schema/wrench origin; old heads require explicit migration or retraining, not metadata-only re-export")
+    if contract.get("schema_version") != 21:
+        raise ValueError("Incompatible HardPACT deployment schema: current-state independent estimator heads require retraining, not metadata-only re-export")
     if contract.get('physics_input_semantics') != 'previous_executed_and_initial_nominal_torque_v3':
         raise ValueError('Incompatible HardPACT decoder torque semantics')
     height=contract.get('height_label',{})

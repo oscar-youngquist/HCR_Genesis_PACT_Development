@@ -130,7 +130,7 @@ def test_control_reset_bounds_no_held_correction_and_current_parameter_replay(mo
 def test_contract_rejects_retired_modes_and_partition_preserved():
     assert HardPACTQPConfig().qp_update_mode=="random_one_substep"
     for mode in ("every_substep","random_one_substep","first_plus_random_substep"):
-        c={"schema_version":20,"qp_update":qp_update_contract(mode,4),
+        c={"schema_version":21,"qp_update":qp_update_contract(mode,4),
            "physics_input_semantics":"previous_executed_and_initial_nominal_torque_v3",
            "height_label":{"version":2,"mode":"center_weighted","sigma_m":.2}}
         assert validate_qp_deployment_contract(c) is c

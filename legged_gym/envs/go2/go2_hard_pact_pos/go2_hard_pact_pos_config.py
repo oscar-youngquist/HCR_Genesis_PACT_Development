@@ -491,7 +491,11 @@ class GO2HardPACTPosCfgPPO(LeggedRobotCfgPPO):
         pinn_warmup = 10000
         pinn_init_steps = 0
 
-        cenet_explicit_layers = [128, 128]
+        cenet_explicit_layers = [128, 128]  # Shared deterministic explicit trunk.
+        cenet_explicit_head_layers = {
+            'velocity': [64, 32], 'contact': [64, 32],
+            'clearance': [64, 32], 'height': [64, 32],
+        }
         grf_decoder_layers = [128, 128]
         wrench_decoder_layers = [128, 128]
 
@@ -519,6 +523,9 @@ class GO2HardPACTPosCfgPPO(LeggedRobotCfgPPO):
 
         grf_loss_weight = 1.0
         active_wrench_loss_weight = 2.0
+        # Component multipliers retain the original continuous denominator (8).
+        explicit_velocity_loss_weight = 1.0
+        explicit_clearance_loss_weight = 1.0
         explicit_height_loss_weight = 4.0
         torso_force_loss_weights = [1.0, 1.0, 2.0]
         grf_axis_loss_weights = [1.0, 1.0, 2.0]

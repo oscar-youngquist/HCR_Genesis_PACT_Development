@@ -10,7 +10,7 @@ class HardPACTPolicy:
         self.model=ActorCritic_HardPACT(env.num_obs,env.num_privileged_obs*env.num_crit_obs_stack,
             env.num_actions,p['actor_layers'],p['critic_layers'],env.num_obs*env.num_obs_hist,
             p['cenet_enc_latent_dim'],p['cenet_velo_dim'],p['cenet_enc_layers'],p['activation'],p['init_noise_std'],
-            cenet_explicit_layers=p['cenet_explicit_layers'],grf_decoder_layers=p['grf_decoder_layers'],
+            cenet_explicit_head_layers=p.get("cenet_explicit_head_layers"), cenet_explicit_layers=p['cenet_explicit_layers'],grf_decoder_layers=p['grf_decoder_layers'],
             wrench_decoder_layers=p['wrench_decoder_layers'],grf_scale_n=g.grf_scale_n,
             wrench_scale=g.wrench_scale_n_nm,wrench_qp_clip=g.wrench_qp_clip_n_nm,
             contact_epsilon=p['contact_epsilon'],ablation_features=features,

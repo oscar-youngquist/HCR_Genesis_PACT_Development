@@ -75,7 +75,7 @@ def main():
             num_critic_obs=env['env']['num_privileged_obs']*env['env']['num_priv_stack'],num_actions=12,
             actor_layers=policy['actor_layers'],critic_layers=policy['critic_layers'],cenet_in_dim=570,
             cenet_latent_dim=16,cenet_velo_dim=12,cenet_enc_layers=policy['cenet_enc_layers'],activation='elu',
-            cenet_explicit_layers=policy['cenet_explicit_layers'],grf_decoder_layers=policy['grf_decoder_layers'],
+            cenet_explicit_head_layers=policy.get("cenet_explicit_head_layers"), cenet_explicit_layers=policy['cenet_explicit_layers'],grf_decoder_layers=policy['grf_decoder_layers'],
             wrench_decoder_layers=policy['wrench_decoder_layers'],contact_epsilon=policy['contact_epsilon'],
             grf_scale_n=weights['physics_estimator.grf_scale_n'],wrench_scale=weights['physics_estimator.wrench_scale'],
             wrench_qp_clip=weights['physics_estimator.wrench_qp_clip'])

@@ -170,7 +170,7 @@ def test_config_contract_and_strict_pos_migration():
         cfg.deployment_physics.grf_swing_loss_weight = .2
         actor.physics_estimator.grf_swing = GRFSwingConfig.from_task(cfg)
         contract = build_deployment_contract(cfg, actor, calculate_physics_head_gains(cfg))
-        assert contract["schema_version"] == 20
+        assert contract["schema_version"] == 21
         assert contract["grf_swing_gating"]["enabled"]
         assert contract["grf_swing_gating"]["contact_probability_threshold"] == .6
         assert contract["grf_swing_gating"]["consistency_loss_weight"] == .2
