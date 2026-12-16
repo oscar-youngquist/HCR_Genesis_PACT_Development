@@ -33,6 +33,8 @@ def parser():
     p.add_argument('--method',default='b1z1_pact',help='Registered task; multi-method support requires --diagnostic-mode dico')
     p.add_argument('--manifest',type=Path,help='DiCo shared manifest: create once if absent, otherwise validate and replay exactly')
     p.add_argument('--scenario-names',nargs='+',help='Explicit subset of diagnostic scenario records')
+    p.add_argument('--scenario-groups',nargs='+',choices=['response','diagonal','recruitment'],
+                   help='DiCo groups, including their matched unloaded controls; manifest remains unchanged')
     p.add_argument('--plateau-s',type=float,default=2.)
     p.add_argument('--native-episodes',type=int,default=32)
     p.add_argument('--latent',choices=['mean','sample'],default='mean')
@@ -404,6 +406,9 @@ def main(argv=None):
     if args.diagnostic_mode=='native':
         scenario_records=[dict(scenario_records[0],condition='native',force_amplitude_n=0.,force_vector_task_n=[0.,0.,0.])]
         args.repetitions=args.native_episodes
+    if args.scenario_groups:
+        if args.diagnostic_mode!='dico':raise ValueError('--scenario-groups requires DiCo mode')
+        scenario_records=[r for r in scenario_records if r['group'] in args.scenario_groups]
     if args.scenario_names:
         if set(args.scenario_names)-{r['condition'] for r in scenario_records}: raise ValueError('Unknown scenario name')
         scenario_records=[r for r in scenario_records if r['condition'] in args.scenario_names]
@@ -460,7 +465,7 @@ def main(argv=None):
         B1Z1PACT=environment_class(B1Z1PACT)
     # No optimizer, runner, BARD or training storage is constructed.
     from types import SimpleNamespace
-    stub=SimpleNamespace(device='cpu',num_obs=cfg.env.num_observations,num_privileged_obs=cfg.env.num_privileged_obs,
+    stub=SimpleNamespace(cfg=cfg,device='cpu',num_obs=cfg.env.num_observations,num_privileged_obs=cfg.env.num_privileged_obs,
         num_crit_obs_stack=cfg.env.num_priv_stack,num_actions=cfg.env.num_actions,
         num_obs_hist=cfg.env.num_obs_hist,num_exp_labels=cfg.env.num_explicit_recon_obs)
     actor=build_actor(stub,training,state)

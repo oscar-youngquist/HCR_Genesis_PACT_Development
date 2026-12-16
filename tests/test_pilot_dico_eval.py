@@ -69,7 +69,11 @@ def test_saved_method_and_native_action_loading(variant):
     train.policy.cenet_latent_dim=8;train.policy.actor_layers=[32,16];train.policy.critic_layers=[32]
     train.policy.cenet_enc_layers=[32,16];train.policy.explicit_decoder_layers=[16]
     train.policy.force_decoder_layers=[16];train.policy.grf_decoder_layers=[16];train.policy.film_hidden_dim=8
-    stub=SimpleNamespace(device='cpu',num_obs=93,num_privileged_obs=40,num_crit_obs_stack=1,
+    # This legacy synthetic fixture constructs spherical, no-profile actors;
+    # fresh-training defaults are now Cartesian/profile-conditioned.
+    train.policy.film_ee_error_coordinates='spherical'
+    train.policy.film_profile_conditioning=False
+    stub=SimpleNamespace(cfg=cfg,device='cpu',num_obs=93,num_privileged_obs=40,num_crit_obs_stack=1,
         num_actions=17,num_obs_hist=2,num_exp_labels=cfg.env.num_explicit_recon_obs)
     built=build_actor(stub,train,state)
     assert inference(built,obs,history).shape==(4,method['action_dim'])

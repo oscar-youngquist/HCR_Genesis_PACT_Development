@@ -75,6 +75,7 @@ Thumbs.db
 # logs
 logs
 runs
+/sysid/
 
 # other
 *.egg-info

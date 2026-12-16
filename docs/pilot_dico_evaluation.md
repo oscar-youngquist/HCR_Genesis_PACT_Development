@@ -152,3 +152,39 @@ The ZIP contains raw compressed trial trajectories, manifest/configuration,
 validation, commands, per-trial/seed/condition results, plots and code, but no
 checkpoint or TensorBoard binaries. Plot font uses Times New Roman when installed,
 otherwise DejaVu Serif; the choice is recorded.
+
+## Response-Only Checkpoint Comparisons
+
+Use `--scenario-groups response diagonal` to retain all 96 response/diagonal
+conditions and their matched unloaded controls (864 trials at three seeds and
+three repetitions), without editing the frozen manifest or running recruitment.
+The evaluator restores the saved FiLM coordinate convention and supplies the
+saved observation scales to the strict actor constructor. Legacy spherical
+checkpoints must not inherit fresh-training Cartesian semantics.
+
+After the usual `analyze_pilot_dico.py --runs NEW_OUTPUT` validation, compare
+against a previously validated full run without rewriting its results:
+
+```bash
+python legged_gym/scripts/compare_pilot_response.py \
+  --old analysis/pilot_dico_009750/full \
+  --new analysis/pilot_dec09_comparison/full \
+  --output-dir analysis/pilot_dec09_comparison/package
+```
+
+This requires the exact same manifest, attempted identities, midpoint mechanics,
+actual nonjoint parameters and initial states (1e-5 absolute tolerance). It retains
+all attempted trials in the overall tables. The additional matched-feasible
+sensitivity requires both checkpoints and the matched controls/opposing axial
+profile to pass existing setup checks, complete the window and avoid failure.
+It is outcome-conditioned and must not replace the overall results. Empty
+cohorts are unavailable, not zero. Summaries weight evaluation seeds equally;
+these are not independent training seeds.
+
+Signed axis responses, force-aligned separation, accepted-reference changes and
+reference RMSE are exported separately. This compares trained systems with their
+own saved references, not an isolated causal effect of policy weights. Paired
+EE/force estimator accuracy is unavailable when the old DiCo trajectories omit
+estimator outputs. Representative traces are chosen lexically by pose, not by
+successful tracking. The comparison script writes compact tables and PDF/PNG
+plots; it never runs simulation, training or changes the baseline recordings.
