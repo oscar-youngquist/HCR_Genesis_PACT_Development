@@ -19,7 +19,7 @@ It deliberately excludes the critic, training reconstruction decoder, optimizer,
 BARD and QP solver. **A C++ dynamics implementation and QP solver are still
 required.** The reference source, nominal URDF, numerical fixtures and equations
 below specify that integration; loading the neural module alone is not the
-full HardPACT controller. Use LibTorch matching export Torch 2.8.0 where possible.
+full HardPACT controller. Use LibTorch matching the Torch version recorded in manifest.json.
 
 The exported policy's native dimensions are observation 57, history 1140
 (20 frames), latent 32, explicit 12, action 24. No privileged input is required.
@@ -60,11 +60,14 @@ API and input semantics
   Reset history/action/torque/delay queues to zero; then append the first real
   observation. Do not fill the entire history with the first frame.
 
-``physics(latent, explicit, previous_executed_total_nm)``
+``physics(latent, explicit, previous_executed_total_nm, current_nominal_total_nm)``
   Third input [B,12] is the detached total torque actually executed at the LAST
   COMPLETED physics substep before this policy update: PD+FF, all motor gains,
   clipping, QP/fallback included. Zero on reset. It is neither current nominal
   torque nor a future/control-interval average. Both decoders share this input.
+  Fourth input [B,12] is bounded nominal PD+FF torque in Nm from the
+  delay-selected command and initial control-interval joint state. Only the GRF
+  head consumes this fourth input. Hold both torque inputs across substeps.
   Returns raw GRF [B,4,3] in N, raw wrench [B,6] in N/Nm, clipped QP wrench
   [B,6]. All use yaw-local axes (world-up Z, body heading X), not fully tilted
   body axes. Wrench ordering is Fx,Fy,Fz,Mx,My,Mz about the base-link origin.
@@ -125,7 +128,8 @@ Timing and full-substep integration
 
 Policy interval 20 ms; physics/controller/QP interval 5 ms; four QPs per interval.
 At each policy timestamp: snapshot last executed total torque, construct obs and
-append history, run forward and physics ONCE, issue/delay-select action pair.
+append history, run forward ONCE, issue/delay-select the action pair, calculate
+initial bounded nominal torque, then run physics ONCE with both torque inputs.
 Hold latent, explicit/contact, raw yaw-local GRF and clipped yaw-local wrench
 through all four solves. Do not recondition decoders on the preceding QP torque
 inside the interval. At each substep 0/1/2/3:

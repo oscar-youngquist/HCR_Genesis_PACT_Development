@@ -115,6 +115,8 @@ def make_rss_hard_pact_configs(variant, *, joint_profile="sysid"):
             actor_regularizers = deepcopy(BasePPO.algorithm.actor_regularizers)
             if not features.fk:
                 actor_regularizers['lambda_fk'] = 0.0
+            if features.ff_support:
+                actor_regularizers['load_allocator'] = 'measured_grf'
             if not features.ff_support:
                 actor_regularizers['lambda_load'] = 0.0
             hard_pact_qp = deepcopy(BasePPO.algorithm.hard_pact_qp)

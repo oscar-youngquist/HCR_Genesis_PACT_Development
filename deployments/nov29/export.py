@@ -47,6 +47,8 @@ def main():
     p.add_argument('--device', default='cuda:0')
     p.add_argument('--reference-bundle', type=Path,
                    help='Existing controller bundle whose scripted API and input buffers must match')
+    p.add_argument('--legacy-shared-explicit', action='store_true',
+                   help='Explicitly export schema-20 shared-estimator weights without migration')
     a = p.parse_args()
     out = a.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -82,6 +84,17 @@ def main():
             wrench_scale=e['deployment_physics']['wrench_scale'], wrench_qp_clip=e['deployment_physics']['wrench_qp_clip'],
             contact_epsilon=policy['contact_epsilon'], height_label_mode=e['deployment_physics']['height_label_mode'],
             height_label_sigma_m=e['deployment_physics']['height_label_sigma_m'])
+        if a.legacy_shared_explicit:
+            # The ongoing pre-independent-head run must retain its actual model.
+            # Never bypass the modern training loader's incompatibility checks.
+            contract = json.loads((run/'hard_pact_deployment_contract.json').read_text())
+            assert contract['schema_version'] == 20, 'legacy export requires schema 20'
+            assert 'explicit_estimator.current_state_head_semantics' not in s['model_state_dict']
+            assert 'cenet_explicit_head_layers' not in policy
+            from legacy_explicit import ExplicitEstimatorDecoder
+            actor.explicit_estimator = ExplicitEstimatorDecoder(
+                s['model_state_dict']['explicit_estimator.network.0.weight'].shape[1],
+                policy['cenet_explicit_layers'], policy['cenet_velo_dim'], policy['contact_epsilon'])
         actor.load_state_dict(s['model_state_dict'], strict=True)
     actor.eval().requires_grad_(False)
     model = Policy(actor, e).eval().requires_grad_(False)
@@ -193,12 +206,12 @@ def main():
         # checkpoint's networks/controller to QP inputs (not a measured rollout).
         sensor_obs,sensor_raw=scripted.observation(torch.zeros(1,3),torch.tensor([[0.,0.,-1.]]),
             torch.zeros(1,3),model.default_q[None],torch.zeros(1,12),torch.zeros(1,24))
-        sensor_history=sensor_raw.repeat(1,e['env']['num_obs_hist'])
+        sensor_history=scripted.append_history(torch.zeros(1,model.history_dim),sensor_raw)
         sensor_action,latent,explicit=scripted(sensor_obs,sensor_history)
-        grf,raw_wrench,wrench=scripted.physics(latent,explicit,torch.zeros(1,12),torch.zeros(1,12))
         _,target,ff=scripted.action_commands(sensor_action)
         unit=torch.ones(1,12)
         _,_,tau=scripted.nominal(target,ff,model.default_q[None],torch.zeros(1,12),unit*30,unit*.75,unit,unit,unit,torch.tensor(bound['effort']))
+        grf,raw_wrench,wrench=scripted.physics(latent,explicit,torch.zeros(1,12),tau)
         d['tau_nom'][3:]=tau.to(a.device)
         d['force_pred_world'][3:]=grf.to(a.device)  # identity orientation
         d['wrench_pred_world'][3:]=wrench.to(a.device)
@@ -315,6 +328,7 @@ def main():
     write_json(out/'manifest.json',dict(checkpoint=str(checkpoint),checkpoint_sha256=before,next_update=s['iter'],
         code_commit=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip(),
         checkpoint_source_commit=s['training_state']['source_commit'],
+        legacy_shared_explicit_export=a.legacy_shared_explicit,
         stage=stage, stage_end=s['training_state'].get('stage_end'),
         parent_checkpoint=s['training_state'].get('parent'),
         missing_optional_run_metadata=[name for name in optional_metadata if not (run/name).exists()],

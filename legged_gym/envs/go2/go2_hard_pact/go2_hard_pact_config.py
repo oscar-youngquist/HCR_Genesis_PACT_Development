@@ -642,6 +642,8 @@ class GO2HardPACTCfgPPO(LeggedRobotCfgPPO):
             'fk_deadband_m': 0.01,  # Per-coordinate zero-error band [m].
             
             'lambda_load': 0.10,  # Direct nominal-FF Huber support supervision; existing actor warmup applies.
+            'load_allocator': 'exact',  # Legacy tasks; RSS FF-guidance variants select measured_grf.
+            'load_allocation_regularization': 0.05,  # Dimensionless measured-GRF reference penalty.
             'load_balance_relative_tolerance': 1e-5,  # Exact support balance relative numerical tolerance; no ridge.
             'load_balance_absolute_tolerance': 1e-6,  # Absolute tolerance after force/moment row normalization.
             'load_force_scale_n': 50.0,  # Allocation force-row scale [N].

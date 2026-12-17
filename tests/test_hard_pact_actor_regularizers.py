@@ -274,6 +274,8 @@ def test_tiny_real_ppo_update_reuses_one_qp_and_disabled_paths_are_not_called(mo
            'projection_recovery/torque_correction_mae_nm',
            'projection_recovery/joint_slack_rad_s2','projection_recovery/rate_slack_nm',
            'velocity_xy/error_m_s','velocity_yaw/error_rad_s'}
+    if diagnostics:
+        names.add('recovery_budget/quadratic_weighted')
     if enabled:
         names.update(('fk/error_m','load/error_nm'))
     assert set(losses)=={'Loss/actor_pinn/'+name for name in names}
@@ -298,3 +300,109 @@ def test_actor_losses_log_off_cadence_with_valid_count_weighting_and_no_graph():
     alg._actor_loss_sums={}
     alg._finish_actor_loss_logging(torch.tensor(0.))
     assert all(v==0 for v in alg.last_actor_loss_metrics.values())
+
+
+def test_measured_support_static_and_asymmetric_reference_matches_primal():
+    cfg=ActorRegularizerConfig(load_allocator='measured_grf',load_allocation_regularization=.05)
+    J,B,W,g,stance=allocation_inputs()
+    W[1]=W.new_tensor([2.,-3.,-40.,1.,-2.,.5])
+    fz=g.new_tensor([[20,20,20,20],[40,20,20,40],[30,10,10,30]])
+    for value in (J,B,W,g,fz):value.requires_grad_()
+    target,valid=compensation_demand(J,B,W,g,stance,cfg,.6,measured_vertical_grf=fz)
+    assert valid.all() and not target.requires_grad
+    torch.testing.assert_close(target[0,2::3],g.new_full((4,),-20))
+    A=J.detach().flatten(1,2)[:,:,:6].transpose(1,2)
+    rhs=g.detach()-torch.einsum('bkn,bk->bn',B.detach(),W.detach())
+    scales=g.new_tensor([cfg.load_force_scale_n]*3+[cfg.load_moment_scale_nm]*3)
+    H=A*cfg.load_force_scale_n/scales[None,:,None]
+    ref=(fz.detach()/fz.detach().sum(-1,keepdim=True))[:,:,None]*rhs[:,None,:3]
+    x=torch.linalg.solve(H.transpose(1,2)@H+.05*torch.eye(12,dtype=g.dtype),
+        H.transpose(1,2)@(rhs[:,:6]/scales)[...,None]+.05*ref.flatten(1)[...,None]/cfg.load_force_scale_n)
+    torch.testing.assert_close(-target,x.squeeze(-1)*cfg.load_force_scale_n,atol=1e-10,rtol=1e-10)
+    assert not torch.allclose(target[1],target[0])
+
+
+def test_measured_two_and_one_foot_partial_support_swing_and_unloaded():
+    cfg=ActorRegularizerConfig(load_allocator='measured_grf')
+    J,B,W,g,stance=allocation_inputs()
+    stance[:]=False;stance[0,[0,3]]=True;stance[1,0]=True;stance[2]=True
+    g[0,3:6]=g.new_tensor([.6,.4,0.])  # impossible exact moment, achievable partial support
+    fz=g.new_full((3,4),20);fz[2]=0
+    diagnostics={}
+    target,valid=compensation_demand(J,B,W,g,stance,cfg,.6,diagnostics,measured_vertical_grf=fz)
+    assert valid.tolist()==[True,True,False]
+    assert diagnostics['balance_residual']>0
+    assert target.reshape(3,4,3)[~stance].eq(0).all()
+    assert target[2].eq(0).all()
+    fz[0,1:3]=1e6  # swing forces must not influence the stance reference
+    again,_=compensation_demand(J,B,W,g,stance,cfg,.6,measured_vertical_grf=fz)
+    torch.testing.assert_close(again,target)
+
+
+def test_measured_rejects_nonfinite_and_infeasible_friction():
+    cfg=ActorRegularizerConfig(load_allocator='measured_grf')
+    J,B,W,g,stance=allocation_inputs();fz=g.new_full((3,4),20)
+    fz[0,0]=float('nan');W[1,0]=10000;g[2,2]=-80
+    target,valid=compensation_demand(J,B,W,g,stance,cfg,.6,measured_vertical_grf=fz)
+    assert not valid.any() and target.isfinite().all() and target.eq(0).all()
+
+
+def test_sampled_ff_guidance_excludes_std_and_pd_and_reports_zero_baseline():
+    cfg=ActorRegularizerConfig(load_allocator='measured_grf')
+    J,B,W,g,stance=allocation_inputs()
+    target,feasible=compensation_demand(J,B,W,g,stance,cfg,.6,measured_vertical_grf=g.new_full((3,4),20))
+    mean=torch.nn.Parameter(g.new_zeros(3,12));std=torch.nn.Parameter(g.new_ones(12))
+    pd=torch.nn.Parameter(g.new_ones(3,12));encoder=torch.nn.Parameter(g.new_ones(3,12))
+    sample=mean*encoder+std[None,:]*.5
+    sampled_loss,metrics=load_compensation_loss(.8*sample,target,g.new_full((12,),20),stance,
+        torch.ones(3,dtype=torch.bool),feasible,cfg)
+    mean_loss,_=load_compensation_loss(.8*mean,target,g.new_full((12,),20),stance,
+        torch.ones(3,dtype=torch.bool),feasible,cfg)
+    assert not torch.isclose(sampled_loss,mean_loss)
+    routed=PPO_HardPACT._actor_only_torque_vjp(sampled_loss,sample,[mean,pd])
+    routed.backward()
+    assert mean.grad.abs().sum()>0 and std.grad is None and pd.grad is None and encoder.grad is None
+    torch.testing.assert_close(metrics['improvement_over_zero_nm'],metrics['zero_ff_mae_nm']-metrics['sampled_ff_mae_nm'])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+@pytest.mark.parametrize('check', [
+    test_measured_support_static_and_asymmetric_reference_matches_primal,
+    test_measured_two_and_one_foot_partial_support_swing_and_unloaded,
+    test_measured_rejects_nonfinite_and_infeasible_friction,
+    test_sampled_ff_guidance_excludes_std_and_pd_and_reports_zero_baseline,
+])
+def test_measured_support_cuda(check):
+    # Exercise every allocation/intermediate and the actor-owned VJP on GPU,
+    # rather than merely running CPU fixtures in a CUDA-capable process.
+    with torch.device('cuda'):
+        check()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+@pytest.mark.parametrize('tf32', [False, True])
+def test_measured_support_float32_cuda_cpu_parity(tf32):
+    cfg = ActorRegularizerConfig(load_allocator='measured_grf')
+    J, B, W, g, stance = allocation_inputs()
+    J, B, W, g = [v.float() for v in (J, B, W, g)]
+    stance[1] = False
+    stance[1, [0, 3]] = True
+    W[0] = W.new_tensor([2., -3., -40., 1., -2., .5])
+    g[1, 3:6] = g.new_tensor([.6, .4, 0.])
+    fz = g.new_tensor([[40., 20., 20., 40.], [20., 0., 0., 20.], [20., 20., 20., 20.]])
+    cpu, cpu_valid = compensation_demand(J, B, W, g, stance, cfg, .6, measured_vertical_grf=fz)
+    previous = torch.backends.cuda.matmul.allow_tf32
+    try:
+        # PPO/cuPIQP tests enable TF32 globally. Validate both precision modes
+        # explicitly so this check does not depend on test execution order.
+        torch.backends.cuda.matmul.allow_tf32 = tf32
+        gpu, gpu_valid = compensation_demand(*(v.cuda() for v in (J, B, W, g, stance)),
+            cfg, .6, measured_vertical_grf=fz.cuda())
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = previous
+    assert gpu.is_cuda and gpu.dtype == torch.float32 and not gpu.requires_grad
+    assert torch.equal(gpu_valid.cpu(), cpu_valid)
+    assert gpu_valid.all()
+    # TF32 products in the dual system introduce millinewton-metre differences;
+    # retain a strict absolute 0.005 Nm budget, with identical eligibility.
+    torch.testing.assert_close(gpu.cpu(), cpu, atol=5e-3 if tf32 else 2e-4, rtol=2e-5)

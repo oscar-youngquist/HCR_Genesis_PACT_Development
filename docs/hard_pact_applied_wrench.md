@@ -178,13 +178,17 @@ joint-dynamics settings are unchanged.
 
 FF support now uses detached realized **robot** mass/CoM gravity `g(q)`
 (zero velocity/acceleration, no passive dynamics) and the stored applied,
-world-frame, base-origin external-wrench label. Allocation remains
-`C f = (g - J_b.T W)_base`, `tau_support = (g - J.T f - J_b.T W)_joints`.
+world-frame, base-origin external-wrench label. The joint target remains
+`tau_support = (g - J.T f - J_b.T W)_joints`. RSS FF-guidance variants now use
+[measured-GRF-regularized allocation](hard_pact_rss_measured_support.rst),
+allowing feasible partial wrench compensation; the non-RSS exact allocator
+retains `C f = (g - J_b.T W)_base`.
 The world label is the existing interval-averaged applied load; the support
 geometry is the existing replay state. No external load is added to robot
 mass, and no robot gravity residual is added to the decoder label. This is
 quasistatic support supervision, not a desired-acceleration target. Targets
-are recomputed under `no_grad`; no cross-epoch target cache is used.
+are computed under `no_grad`. RSS caches measured-input targets across PPO
+epochs within one rollout; other allocation paths retain their existing behavior.
 QP mechanics remain nominal, including after support-target computation.
 
 ### Disturbance sequencing and resume

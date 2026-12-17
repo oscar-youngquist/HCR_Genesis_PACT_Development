@@ -1198,6 +1198,7 @@ class PPO_HardPACT:
             and self.qp_config.tensorboard_diagnostics_enabled
             and self.qp_config.tensorboard_diagnostics_interval > 0
             and itr % self.qp_config.tensorboard_diagnostics_interval == 0)
+        self._rss_support_target_cache = {}  # One immutable rollout; cleared before each update.
         self._actor_regularizer_sums = {}
         self.last_actor_regularizer_metrics = {}
         self._actor_loss_sums = {}
@@ -1390,7 +1391,8 @@ class PPO_HardPACT:
             actor_regularization = self._actor_load_loss
             if self.hard_pact_features.variant_id.startswith('rss_') and self.actor_regularizers.lambda_load > 0:
                 actor_regularization = self._compute_rss_support_loss(
-                    replay, self.storage.current_hard_pact_batch, policy_features)
+                    replay, self.storage.current_hard_pact_batch, policy_features,
+                    cache_key=batch_number % self.num_mini_batches)
             if self.actor_regularizers.lambda_fk > 0:
                 fk = self._compute_actor_fk_loss(replay, self.storage.current_hard_pact_batch)
                 actor_regularization = fk if actor_regularization is None else actor_regularization+fk
@@ -2171,19 +2173,20 @@ class PPO_HardPACT:
         self._record_actor_regularizer('fk',metrics,count,stance.numel())
         return self._actor_only_torque_vjp(cfg.lambda_fk*loss,command,self.ppo_parameters)
 
-    def _compute_rss_support_loss(self, replay, batch, policy_features):
+    def _compute_rss_support_loss(self, replay, batch, policy_features, cache_key=None):
         """RSS channel guidance: same pre-transition geometry for every variant.
 
         Eligibility is physics-valid + delay-source-valid + feasible stance
         support, NOT QP acceptance/activation. Targets are entirely detached;
-        only nominal physical FF and actor-owned weights receive derivatives.
+        only sampled physical FF and actor-owned weights receive derivatives.
+        Storage uses one fixed minibatch permutation for all PPO epochs, so
+        cache_key identifies the same immutable measured inputs throughout update.
         Applied base-origin W is retained even for the QP-wrench ablation.
         """
         cfg = self.actor_regularizers
         q, v = batch['pre_q'].detach(), batch['pre_v'].detach()
-        latent, explicit = policy_features
         with torch.no_grad():
-            stance = explicit.detach()[:, 3:7] >= self.qp_config.contact_threshold
+            stance = batch["support_measured_stance"].detach().bool()
             valid = (batch['physics_valid_mask'].reshape(-1).bool()
                      & batch['delayed_action_source_valid'].reshape(-1).bool())
             valid &= torch.isfinite(q).all(-1) & torch.isfinite(v).all(-1)
@@ -2195,28 +2198,48 @@ class PPO_HardPACT:
             # Supervised target uses actual applied loading, already about the
             # base origin. Do not clip it with the deployment-QP wrench limits.
             wrench = batch['total_external_wrench_label_world'].detach()
-            demands, feasibility = [], []
-            # Bounded mechanics workspace; no solver or autograd graph.
-            capacity = min(self.qp_config.ppo_chunk_size, self.physics_dynamics.batch_capacity)
-            for start in range(0, q.shape[0], capacity):
-                sl = slice(start, start + capacity)
-                ctx = self.physics_dynamics.build_context(safe_q[sl], safe_v[sl], parameters={}, need_jacobians=True)
-                gravity = nominal_support_gravity(self.physics_dynamics, safe_q[sl], parameters={
-                    'added_base_mass': batch['realized_added_mass'][sl],
-                    'base_com_shift': batch['realized_com_shift_body'][sl]})
-                demand, feasible = compensation_demand(ctx.foot_jacobians, ctx.base_jacobian,
-                    wrench[sl], gravity, stance[sl], cfg, self.qp_config.friction_coefficient)
-                demands.append(demand); feasibility.append(feasible)
-            demand, feasible = torch.cat(demands), torch.cat(feasibility)
+            cache = getattr(self, '_rss_support_target_cache', {})
+            cached = cache.get(cache_key) if cache_key is not None else None
+            if cached is None:
+                demands, feasibility = [], []
+                target_metrics = {}
+                measured_fz = batch["support_normalized_vertical_grf"] * self.actor_critic.physics_estimator.grf_scale_n[2::3]
+                # Bounded mechanics workspace; no solver or autograd graph.
+                capacity = min(self.qp_config.ppo_chunk_size, self.physics_dynamics.batch_capacity)
+                for start in range(0, q.shape[0], capacity):
+                    sl = slice(start, start + capacity)
+                    ctx = self.physics_dynamics.build_context(safe_q[sl], safe_v[sl], parameters={}, need_jacobians=True)
+                    gravity = nominal_support_gravity(self.physics_dynamics, safe_q[sl], parameters={
+                        'added_base_mass': batch['realized_added_mass'][sl],
+                        'base_com_shift': batch['realized_com_shift_body'][sl]})
+                    chunk_metrics = {}
+                    demand, feasible = compensation_demand(ctx.foot_jacobians, ctx.base_jacobian,
+                        wrench[sl], gravity, stance[sl], cfg, self.qp_config.friction_coefficient,
+                        diagnostics=chunk_metrics if getattr(self, "_actor_regularizer_diagnostics_due", False) else None,
+                        measured_vertical_grf=measured_fz[sl])
+                    for key, value in chunk_metrics.items():
+                        target_metrics[key] = target_metrics.get(key, 0.) + value * demand.shape[0] / q.shape[0]
+                    demands.append(demand); feasibility.append(feasible)
+                demand, feasible = torch.cat(demands), torch.cat(feasibility)
+                if cache_key is not None:
+                    cache[cache_key] = (demand, feasible, target_metrics)
+            else:
+                demand, feasible, target_metrics = cached
             ff_gain = batch['control_motor_strength'] * batch['control_feedforward_weight']
             valid &= ((ff_gain != 0).expand(-1, 12) | ~stance.repeat_interleave(3, -1)).all(-1)
         ff_command = replay['feedforward_torque']
-        physical_ff = requested_torque_components(replay['desired_position'], ff_command,
-            q[:, 7:], v[:, 6:], batch)[2]
+        physical_ff = ff_gain.detach() * ff_command
         loss, metrics = load_compensation_loss(physical_ff, demand,
             batch['control_torque_limits'].detach(), stance, valid, feasible, cfg)
+        metrics.update(target_metrics)
+        metrics['invalid_transition_fraction'] = (~batch['physics_valid_mask'].reshape(-1).bool()).float().mean()
+        metrics['invalid_delay_source_fraction'] = (~batch['delayed_action_source_valid'].reshape(-1).bool()).float().mean()
+        metrics['invalid_authority_fraction'] = ((ff_gain == 0).expand_as(physical_ff) & stance.repeat_interleave(3, -1)).any(-1).float().mean()
         self._record_actor_regularizer('load', metrics, metrics['valid_joint_count'], q.shape[0])
-        return self._actor_only_torque_vjp(cfg.lambda_load * loss, ff_command, self.ppo_parameters)
+        # Keep the realized sampled FF value, but guidance cannot optimize
+        # exploration std. PPO retains its unchanged sampling/entropy gradients.
+        actor_weights = [p for p in self.ppo_parameters if p is not self.actor_critic.std]
+        return self._actor_only_torque_vjp(cfg.lambda_load * loss, ff_command, actor_weights)
 
     def _actor_velocity_objective(self, xy, yaw, nominal, differentiable):
         if not differentiable or not self.hard_pact_features.projection_loss:

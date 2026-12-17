@@ -140,7 +140,7 @@ def test_matched_qp_forward_and_wrench_omission(backend):
 @pytest.mark.parametrize('variant', ['guided_no_qp','qp_no_post','qp_imitation','full','no_qp_wrench'])
 def test_channel_losses_are_actor_only_and_do_not_require_qp(variant):
     alg = make_algorithm(ablation_variant='rss_'+variant, bard_batch_capacity=4)
-    alg.actor_regularizers = ActorRegularizerConfig(lambda_fk=.1,lambda_load=.1)
+    alg.actor_regularizers = ActorRegularizerConfig(lambda_fk=.1,lambda_load=.1,load_allocator="measured_grf")
     actor=alg.actor_critic
     _,_,latent,explicit=actor.cenet_enc_forward(torch.randn(3,1140))
     explicit=torch.cat((explicit[:,:3],torch.full_like(explicit[:,3:7],.9),explicit[:,7:]),-1)
@@ -151,6 +151,8 @@ def test_channel_losses_are_actor_only_and_do_not_require_qp(variant):
         control_kp=torch.ones(3,12)*3,control_kd=torch.ones(3,12)*.2,
         control_motor_strength=torch.ones(3,1)*1.2,control_feedback_weight=torch.ones(3,1)*.9,
         control_feedforward_weight=torch.ones(3,1)*.7,control_torque_limits=torch.ones(3,12)*23.5,
+        support_measured_stance=torch.ones(3,4,dtype=torch.bool),
+        support_normalized_vertical_grf=torch.ones(3,4),
         actor_fk_stance=torch.ones(3,4,dtype=torch.bool),actor_fk_next_feet_body=torch.zeros(3,4,3))
     J,B,W,g,stance=allocation_inputs();J,B,g=J.float(),B.float(),g.float()
     alg.physics_dynamics=SimpleNamespace(batch_capacity=4,
@@ -164,15 +166,20 @@ def test_channel_losses_are_actor_only_and_do_not_require_qp(variant):
     raw_wrench=torch.zeros(3,6);raw_wrench[:,2]=-.2
     batch.update(total_external_wrench_label_world=raw_wrench.clone(),
                  realized_added_mass=torch.zeros(3,1),realized_com_shift_body=torch.zeros(3,3))
+    ff = ff + actor.std[12:][None,:] * .2  # sampled action; std must not receive guidance gradients
     replay=dict(desired_position=pos,feedforward_torque=ff)
+    alg._rss_support_target_cache = {}
     with patch('rsl_rl.algorithms.ppo_hard_pact.nominal_support_gravity',return_value=g), \
          patch('rsl_rl.algorithms.ppo_hard_pact.compensation_demand',side_effect=demand), \
          patch.object(actor.physics_estimator,'predict_wrench',return_value=raw_wrench):
-        load=alg._compute_rss_support_loss(replay,batch,(latent,explicit))
+        load=alg._compute_rss_support_loss(replay,batch,(latent,explicit),cache_key=0)
+        again=alg._compute_rss_support_loss(replay,batch,(latent,explicit),cache_key=0)
+        torch.testing.assert_close(load,again)
+        assert len(seen)==1  # no new gravity/allocation call on a repeated minibatch
         fk=alg._compute_actor_fk_loss(replay,batch)
     assert load > 0 and fk > 0 and seen[0][:,2].lt(0).all()  # preserved even in no_qp_wrench
     ff_grads=torch.autograd.grad(load,[actor.act_tau_out.weight,actor.act_pos_out.weight,
-        actor.context_encoder.ce_out_mean.weight,actor.physics_estimator.wrench_head[-1].weight],
+        actor.context_encoder.ce_out_mean.weight,actor.physics_estimator.wrench_head[-1].weight,actor.std],
         allow_unused=True,retain_graph=True)
     assert ff_grads[0].abs().sum()>0 and all(g is None for g in ff_grads[1:])
     fk_grads=torch.autograd.grad(fk,[actor.act_pos_out.weight,actor.act_tau_out.weight,
@@ -212,6 +219,10 @@ def test_tiny_real_ppo_update(variant):
         total_external_wrench_label_world=z(6),realized_added_mass=z(1),realized_com_shift_body=z(3),
         **{k:z(1).bool() for k in ('push_event_mask','reset_mask','timeout_mask','teleport_mask')})
     fields['previous_executed_torque']=z(12)
+    fields['nominal_torque']=z(12)
+    fields['interval_swing_mask']=torch.zeros(steps,n,4,dtype=torch.bool)
+    s.explicit_labels[:,:,3:7]=1
+    s.grf_targets[:,:,2::3]=.1
     s.hard_pact_fields=fields
     J,B,W,g,stance=allocation_inputs()
     J,B,g=J.float(),B.float(),g.float()
@@ -219,7 +230,7 @@ def test_tiny_real_ppo_update(variant):
         build_context=lambda *a,**kw:SimpleNamespace(foot_jacobians=J,base_jacobian=B),
         foot_positions_body=lambda command: command.reshape(-1,4,3))
     alg.physics_dynamics=fake
-    alg.actor_regularizers=ActorRegularizerConfig(lambda_fk=.1 if feat.fk else 0,lambda_load=.1 if feat.ff_support else 0)
+    alg.actor_regularizers=ActorRegularizerConfig(lambda_fk=.1 if feat.fk else 0,lambda_load=.1 if feat.ff_support else 0,load_allocator="measured_grf")
     if feat.execution_qp:
         qp=solver(use_external_wrench=feat.qp_wrench)
         alg.hard_pact_qp=qp;alg.qp_config=qp.cfg

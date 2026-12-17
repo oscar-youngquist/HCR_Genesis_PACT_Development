@@ -498,6 +498,11 @@ class RolloutStoragePACT:
                         if not (getattr(self,"direct_qp_mechanics_gather",False)
                                 and name.startswith("sampled_qp_mechanics_"))
                     }
+                    # Reuse pre-action measured contact labels and interval GRF
+                    # targets; yaw rotation preserves vertical force. No extra
+                    # persistent rollout tensors or policy estimates are needed.
+                    self.current_hard_pact_batch["support_measured_stance"] = explicit_labels_batch[:, 3:7].detach().bool()
+                    self.current_hard_pact_batch["support_normalized_vertical_grf"] = grf_labels_batch[:, 2::3].detach()
                     if self.action_noise is not None:
                         delay = self.current_hard_pact_batch[
                             "sampled_action_delay"

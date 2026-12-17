@@ -35,7 +35,8 @@ class ActorRegularizerConfig:
     # Accepted only for old resolved configs; no longer affect the support loss.
     load_preferred_fraction: float = 0.75
     load_min_normalized_demand: float = 0.02
-    load_allocation_regularization: float = 1e-6
+    load_allocator: str = "exact"  # Legacy non-RSS behavior remains opt-in/selectable.
+    load_allocation_regularization: float = 0.05
     load_balance_relative_tolerance: float = 1e-5
     load_balance_absolute_tolerance: float = 1e-6
     load_force_scale_n: float = 100.0
@@ -43,7 +44,11 @@ class ActorRegularizerConfig:
     load_epsilon: float = 1e-8
 
     def __post_init__(self):
+        if self.load_allocator not in ("exact", "measured_grf"):
+            raise ValueError("load_allocator must be exact or measured_grf")
         for name, value in vars(self).items():
+            if name == "load_allocator":
+                continue
             if not math.isfinite(value) or value < 0:
                 raise ValueError(f'{name} must be finite and nonnegative')
         for name in ('fk_position_scale_m','load_allocation_regularization',
@@ -95,7 +100,7 @@ def nominal_support_gravity(dynamics, q, parameters=None):
 
 
 @torch.no_grad()
-def compensation_demand(foot_jacobian, base_jacobian, wrench, gravity, stance, cfg, mu,
+def _exact_compensation_demand(foot_jacobian, base_jacobian, wrench, gravity, stance, cfg, mu,
                         diagnostics=None):
     """Minimum-norm EXACT stance support, not incremental load allocation.
 
@@ -161,6 +166,75 @@ def compensation_demand(foot_jacobian, base_jacobian, wrench, gravity, stance, c
     return torch.where(valid[:,None],target,0.).to(output_dtype),valid
 
 
+@torch.no_grad()
+def compensation_demand(foot_jacobian, base_jacobian, wrench, gravity, stance, cfg, mu,
+                        diagnostics=None, measured_vertical_grf=None):
+    """Detached regularized support in normalized floating-base wrench space.
+
+    x=f/F_scale, H=D A F_scale. With x_ref=f_ref/F_scale, solve
+    (H H^T + lambda I)y = D b - H x_ref, x=x_ref+H^T y.
+    This six-dimensional positive-definite solve permits partial compensation
+    with fewer stance feet. No equilibrium residual threshold is an eligibility
+    condition. The residual remains a diagnostic, not an acceleration target.
+    """
+    if cfg.load_allocator == "exact":
+        return _exact_compensation_demand(foot_jacobian, base_jacobian, wrench,
+                                         gravity, stance, cfg, mu, diagnostics)
+    if measured_vertical_grf is None:
+        raise ValueError("measured_grf support requires interval-average measured vertical GRFs")
+    # Float32 is sufficient for a regularized 6x6 system; never solve in AMP.
+    dtype = torch.float64 if gravity.dtype == torch.float64 else torch.float32
+    J, B, W, g = [v.detach().to(dtype) for v in (foot_jacobian, base_jacobian, wrench, gravity)]
+    stance = stance.detach().bool()
+    z = measured_vertical_grf.detach().to(dtype)
+    finite = (torch.isfinite(J).flatten(1).all(1) & torch.isfinite(B).flatten(1).all(1)
+              & torch.isfinite(W).all(1) & torch.isfinite(g).all(1) & torch.isfinite(z).all(1))
+    J = torch.where(finite[:, None, None, None], J, 0.) * stance[:, :, None, None]
+    B = torch.where(finite[:, None, None], B, 0.)
+    W = torch.where(finite[:, None], W, 0.)
+    g = torch.where(finite[:, None], g, 0.)
+    positive = torch.where(finite[:, None] & stance, z.clamp_min(0), 0.)
+    load = positive.sum(-1, keepdim=True)
+    loaded = load[:, 0] > cfg.load_epsilon
+    rhs = g - torch.einsum('bkn,bk->bn', B, W)
+    A = J.flatten(1, 2)[:, :, :6].transpose(1, 2)
+    scales = g.new_tensor([cfg.load_force_scale_n]*3 + [cfg.load_moment_scale_nm]*3)
+    H = A * cfg.load_force_scale_n / scales[None, :, None]
+    b = rhs[:, :6] / scales
+    # Required translational world force, apportioned only among measured stance.
+    ref = (positive / load.clamp_min(cfg.load_epsilon))[:, :, None] * rhs[:, None, :3]
+    xref = ref.flatten(1) / cfg.load_force_scale_n
+    gram = H @ H.transpose(1, 2)
+    finite &= (torch.isfinite(gram).flatten(1).all(1) & torch.isfinite(rhs).all(1)
+               & torch.isfinite(xref).all(1))
+    H = torch.where(finite[:, None, None], H, 0.)
+    b = torch.where(finite[:, None], b, 0.)
+    xref = torch.where(finite[:, None], xref, 0.)
+    gram = torch.where(finite[:, None, None], gram, 0.)
+    matrix = gram + cfg.load_allocation_regularization * torch.eye(6, device=g.device, dtype=dtype)
+    dual, info = torch.linalg.solve_ex(matrix, (b - (H @ xref[..., None]).squeeze(-1))[..., None], check_errors=False)
+    force = ((xref + (H.transpose(1, 2) @ dual).squeeze(-1)) * cfg.load_force_scale_n).reshape_as(J[..., 0])
+    force = force * stance[:, :, None]
+    residual = ((A @ force.flatten(1)[..., None]).squeeze(-1) - rhs[:, :6]) / scales
+    error = residual.norm(dim=-1)
+    normal = force[:, :, 2]
+    unilateral = ((~stance) | (normal >= 0)).all(-1)
+    friction = ((~stance) | (force[:, :, :2].abs() <= mu * normal[..., None] + 1e-6).all(-1)).all(-1)
+    target = (rhs - torch.einsum('bfkn,bfk->bn', J, force))[:, 6:].to(gravity.dtype)
+    finite &= torch.isfinite(target).all(-1) & torch.isfinite(force).flatten(1).all(1) & torch.isfinite(error)
+    valid = finite & (info == 0) & loaded & stance.any(-1) & unilateral & friction
+    if diagnostics is not None:
+        diagnostics.update(balance_residual=torch.where(finite, error, 0.).mean(),
+            invalid_nonfinite_fraction=(~finite).float().mean(),
+            invalid_solver_fraction=(finite & (info != 0)).float().mean(),
+            invalid_unilateral_fraction=(finite & ~unilateral).float().mean(),
+            invalid_friction_fraction=(finite & ~friction).float().mean(),
+            unloaded_fraction=(~loaded).float().mean(),
+            empty_stance_fraction=(~stance.any(-1)).float().mean(),
+            valid_target_fraction=valid.float().mean())
+    return torch.where(valid[:, None], target, 0.), valid
+
+
 def load_compensation_loss(nominal_ff, demand, torque_scales, stance, valid, feasible, cfg):
     """Huber on physical nominal FF minus detached FULL support torque.
 
@@ -176,7 +250,11 @@ def load_compensation_loss(nominal_ff, demand, torque_scales, stance, valid, fea
     normalized=error/scales.expand_as(nominal_ff)[mask]
     count=mask.sum()
     loss=F.smooth_l1_loss(normalized,torch.zeros_like(normalized),reduction='sum')/count.clamp_min(1)
+    zero_mae = demand.detach()[mask].abs().sum()/count.clamp_min(1)
+    ff_mae = error.detach().abs().sum()/count.clamp_min(1)
     return loss,dict(loss=loss.detach(),valid_fraction=rows.float().mean(),
+        sampled_ff_mae_nm=ff_mae, zero_ff_mae_nm=zero_mae,
+        improvement_over_zero_nm=zero_mae-ff_mae,
         valid_joint_count=count.detach(),
         error_nm=error.detach().abs().sum()/count.clamp_min(1),
         target_magnitude_nm=demand.detach()[mask].abs().sum()/count.clamp_min(1))
