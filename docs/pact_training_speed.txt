@@ -1,0 +1,170 @@
+B1Z1 PACT training speed checks
+==============================
+
+Scope
+-----
+Baseline: e76c1b221892187cbc284a39876d496035f70a50 on legged_manip_diff_comp.
+Worktree: HCR_legged_manip. Device: cuda:1, RTX 4090. No Unity jobs or full
+training. An unrelated GPU0 job continued throughout; host resources were
+shared. The report ZIP contains the exact source diff and resolved settings.
+
+Retained optimizations
+----------------------
+1. PPO spectral normalization batches independent layer clipping decisions
+   into one host transfer. Power iterations, random draws, clipping arithmetic,
+   persistent vectors, and exclusions are unchanged. Tied parameters flush
+   before reuse; mixed devices flush separately.
+2. Completed episode reward/length pairs are transferred together at the end
+   of collection, before any curriculum, entropy, or logging consumers. Their
+   chronological/environment ordering and deque truncation are unchanged.
+3. BARD pose-only losses reuse the same full-tree transforms without computing
+   discarded frame Jacobians or propagating unnecessary spatial velocities.
+   Dynamics, actual Jacobian consumers, mechanics, and gradient routing remain
+   unchanged. This uses the installed BARD model's existing transform cache.
+
+No configuration, architecture, objective, schedule, sample count, force path,
+reference constraint, checkpoint format, or ablation switch was changed.
+A tested per-layer device-side where implementation of spectral clipping was
+slower and was discarded.
+
+Verification
+------------
+CPU suite: 182 passed, 8 GPU-access skips.
+GPU suite: 73 passed, 2 device-selection skips. Both skipped tests then passed
+when explicitly run on physical cuda:1 (2 passed).
+Checks include exact spectral weights, RNG, gradients, optimizer updates,
+tied weights, mixed dtypes, nonfinite comparisons, episode ordering, supervised
+PPO update parity, and warmed BARD pose/gradient parity. Existing reference,
+physics, curriculum, sampling, and checkpoint tests were also exercised.
+
+Cold BARD evaluation differed from its own repeat by up to 1.79e-7 m without
+these changes. Warmed original/optimized pose and gradient comparisons pass
+with atol=rtol=0; tolerances were not loosened to hide that cold-call effect.
+This is focused coverage, not a claim that the entire repository suite passed.
+An exploratory PINN-active sampled-context fixture expects a call to legacy
+pc_backward_pinn, whereas the current configuration selects conflict-only
+projection. That existing assertion failed and was not changed. Complete PPO
+update parity here covers the supervised branch; PINN mechanics and gradients
+are covered by the separate existing physics/kinematics tests, not by claiming
+that legacy fixture passed.
+After 26 full PPO updates, both nominal and loaded comparisons also have
+exactly identical model/decoder weights, all three optimizer states, force
+curriculum state, and KL-controller state. This does not establish identical
+full simulator/RNG checkpoint state beyond the explicitly compared fields.
+
+Benchmark protocol and interpretation
+-------------------------------------
+Each end-to-end run uses canonical train.py, 4096 robots, seed 1, 24 rollout
+steps, five warmup updates, 20 measured updates, and one excluded final update.
+Fresh policies use the unchanged early production curriculum. Physics-loss
+ramps and native external-force exposure have not started; these timings do
+not measure mature PINN-enabled training. BARD savings are measured separately.
+
+Loaded runs add diagnostic-only +/-40 N heading-Y EE pulses through the same
+applied-force buffer used by physics/references. No production sampler or
+curriculum is changed. The native force curriculum remains at zero.
+
+The nominal baseline ran before production edits. The loaded baseline wrapper
+reads the three modified modules from the baseline Git commit in-process,
+without reverting the checkout. Other code and the harness are shared. Its
+captured worktree diff must not be mistaken for its executed source. Each
+benchmark writes commands, timing, configs, actual mechanics readback, scalar
+diagnostics, and a final checkpoint locally.
+
+Detailed profiling is a separate final update excluded from throughput. Its
+inclusive nested spans overlap and must not be summed. In that trace, reference
+generation was about 2.71 s and simulation 2.28 s; nested path checks were 1.83 s
+and reachability witnesses 1.50 s. Geometry and simulator execution remain the
+main collection bottlenecks. No constraint checks were removed in this work.
+
+Isolated median wall times (5 warmup, 30 measured repetitions):
+  Spectral normalization:        1.752 -> 1.558 ms
+  Episode-stat transfer batch:   1.721 -> 0.402 ms (24 batches of 200 rows)
+  BARD pose queries + gradients: 19.875 -> 17.138 ms (128 rows)
+These are operation timings, not additive end-to-end speedup estimates.
+
+Measured end-to-end means, seconds/update:
+                         Collection  Learning  Sum     Wall interval
+  Nominal baseline       4.821       2.598     7.420   7.480
+  Nominal optimized      4.835       2.555     7.390   7.448
+  Loaded baseline        5.101       2.786     7.887   7.958
+  Loaded optimized       4.915       2.610     7.525   7.590
+
+Wall intervals include reporting/curriculum overhead between TensorBoard
+reporting boundaries. Observed savings are 0.03 s nominal and 0.37 s loaded.
+Nominal end-to-end improvement is too small to distinguish confidently from
+noise. Loaded wall throughput increased from 12,352 to 12,951 transitions/s
+(nominal: 13,143 to 13,199). Each condition has one sequential run pair, not
+independent repetitions. The loaded baseline had greater variability (sum SD
+0.632 s versus 0.247 s); do not attribute the entire difference to these small
+optimizations or promise the same gain on Unity.
+
+Peak allocated GPU memory remained approximately 12.15 GiB (maximum increase
+about 3 MiB). No post-warmup Torch compilation events were recorded. Resolved
+training configs match exactly; environment configs differ only in the unused
+viewer rendered-environment subset. Initial randomized mechanics hashes match
+and all physics-packet versus PhysX readback assertions passed.
+
+Across each complete run's 2,560,000 reference-health samples, constraint-invalid
+counts were identical before/after: 451 nominal, 313 loaded. Terminal recovery
+failure counts were 593 and 457 respectively. No nonfinite references/gradient
+elements or valid targets over the cap were recorded; maximum valid offset was
+0.300000042 m (float32 rounding). Invalid recovery targets are not hidden and
+can exceed the cap; these are existing terminal/recovery cases, not successful
+accepted references. No safety/performance claim follows from fresh-policy runs.
+
+Machine-readable timing, memory, post-warmup compilation counts, reference
+health, initial mechanics hashes, configuration differences, and per-update
+samples are in analysis/pact_training_speed/summary.json and per_update.csv.
+The ZIP excludes checkpoints, TensorBoard logs, large mechanics readbacks,
+and profiler traces. Failed/recovery-invalid reference samples are retained
+in its health summaries; these fresh-policy runs do not establish task safety
+or improved learning performance.
+
+Reproduction
+------------
+From HCR_legged_manip, activate lr_lab_cupiqp and set:
+  export SIMULATOR=isaaclab_b1z1_pact
+  export PYTHONPATH=.:tests OMP_NUM_THREADS=1 TORCHINDUCTOR_COMPILE_THREADS=1
+
+Optimized nominal (choose a new output directory):
+  python -u tests/benchmark_pact_training.py --output /tmp/pact_speed_nominal \
+    --gpu cuda:1 --num-envs 4096 --warmup 5 --updates 20 --no-profile
+
+Optimized loaded: same command with --loaded and a different output directory.
+For a separate detailed final update, omit --no-profile. Do not count this
+update's profiler startup/finalization as steady-state training time.
+
+Baseline: use the packaged replay_baseline.py with the same arguments. It
+requires this checkout and the recorded baseline Git object; it does not
+change files or checkpoints. Adjust its root only if relocating the checkout.
+
+Isolated timings:
+  python tests/benchmark_pact_sync.py --gpu cuda:1 --output /tmp/pact_sync.json
+
+New parity tests on physical GPU1:
+  CUDA_VISIBLE_DEVICES=1 python -m pytest -p no:cacheprovider \
+    tests/test_pact_speed_parity.py -q
+
+Executed CPU regression command (same exported environment):
+  python -m pytest -p no:cacheprovider -q \
+    tests/test_pact_speed_parity.py tests/test_pact_targeted_improvements.py \
+    tests/test_pact_training_default.py tests/test_pact_training_curriculum.py \
+    tests/test_pilot_profile_finetune.py tests/test_b1z1_bard_pinn.py \
+    tests/test_b1z1_training_optimization.py tests/test_b1z1_travel_coordinates.py \
+    tests/test_b1z1_actor_physics.py tests/test_b1z1_training_checkpoint.py \
+    tests/test_b1z1_position_fk.py --junitxml=/tmp/pact_speed_cpu.xml
+
+Executed GPU regression command:
+  CUDA_VISIBLE_DEVICES=1 python -m pytest -p no:cacheprovider -q \
+    tests/test_pact_speed_parity.py tests/test_b1z1_bard_dynamics.py \
+    tests/test_b1z1_position_fk.py tests/test_b1z1_ee_stability.py \
+    tests/test_b1z1_actor_physics.py tests/test_b1z1_collection_optimization.py \
+    --junitxml=/tmp/pact_speed_gpu.xml
+
+Existing tests that hardcode cuda:1 were run separately, without device remapping:
+  python -c 'import legged_gym.envs; import pytest; raise SystemExit(pytest.main(["tests/test_b1z1_position_fk.py::test_bard_command_fk_cuda", "tests/test_b1z1_ee_stability.py::test_tiny_bard_pose_twist_smoke", "-q", "-p", "no:cacheprovider", "--junitxml=/tmp/pact_speed_gpu_extra.xml"]))'
+
+The CPU invocation ran without GPU sandbox access. A GPU-enabled reproduction
+must select the intended GPU before running tests that use the default device.
+XML results and logs are included in the package.

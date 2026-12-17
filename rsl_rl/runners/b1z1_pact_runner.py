@@ -268,6 +268,15 @@ class B1Z1PACTRunner:
             self.action_replay.queue = None
             self._resume_state = None
 
+    @staticmethod
+    def _flush_completed_episodes(completed, rewards, lengths):
+        if completed:
+            # Preserve chronological/robot ordering and deque truncation, with
+            # one host transfer per rollout rather than two per terminal step.
+            values = torch.cat(completed).cpu().tolist()
+            rewards.extend(row[0] for row in values)
+            lengths.extend(row[1] for row in values)
+
     def learn(self, num_learning_iterations, init_at_random_ep_len=False):
         self._resume_fresh_episodes()
         if self.log_dir is not None and self.writer is None:
@@ -311,6 +320,7 @@ class B1Z1PACTRunner:
                 if self.enable_additional_diagnostics else None
             )
             self.env._rollout_phase_timer = rollout_timer
+            completed_episodes = []
             collection_start = time.perf_counter()
             # Rollout collection never needs autograd. Cover simulation,
             # observation/reward construction, and storage copies as well as
@@ -401,8 +411,8 @@ class B1Z1PACTRunner:
                     running_length += 1
                     done_ids = dones.nonzero(as_tuple=False).view(-1)
                     if len(done_ids):
-                        rewards.extend(running_reward[done_ids, 0].cpu().tolist())
-                        lengths.extend(running_length[done_ids, 0].cpu().tolist())
+                        completed_episodes.append(torch.stack((running_reward[done_ids, 0],
+                                                               running_length[done_ids, 0]), -1))
                         running_reward[done_ids] = 0
                         running_length[done_ids] = 0
                     if "episode" in infos:
@@ -410,6 +420,7 @@ class B1Z1PACTRunner:
                     obs, history, privileged, explicit = next_obs, next_history, next_privileged, next_explicit
                     if rollout_timer is not None:
                         rollout_timer.stop("transition_storage", storage_start)
+                self._flush_completed_episodes(completed_episodes, rewards, lengths)
                 rollout_timing_metrics = rollout_timer.finish() if rollout_timer is not None else {}
                 self.env._rollout_phase_timer = None
                 collection_time = (

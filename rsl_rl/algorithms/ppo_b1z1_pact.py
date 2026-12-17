@@ -305,6 +305,20 @@ class PPO_B1Z1PACT:
         if not hasattr(self, "_spec_u"):
             self._spec_u = {}
 
+        pending, pending_ids = [], set()
+
+        def clip_pending():
+            if not pending:
+                return
+            # Independent layers can share one decision transfer. Keep the
+            # comparison in each weight's dtype and leave unclipped weights alone.
+            decisions = torch.stack([sigma > sigma_max for _, sigma in pending]).cpu().tolist()
+            for (weight, sigma), clip in zip(pending, decisions):
+                if clip:
+                    weight.mul_(sigma_max / (sigma + 1e-12))
+            pending.clear()
+            pending_ids.clear()
+
         for module_name, module in model.named_modules():
             if not isinstance(module, whitelist):
                 continue
@@ -318,6 +332,10 @@ class PPO_B1Z1PACT:
                     continue
 
                 full_name = f"{module_name}.{param_name}" if module_name else param_name
+                # A tied weight must see its earlier clipping before its next
+                # power iteration. Mixed-device modules also flush separately.
+                if id(param) in pending_ids or (pending and pending[0][0].device != param.device):
+                    clip_pending()
                 W = param.data  # [out_dim, in_dim]
 
                 # initialize persistent u vector once per parameter
@@ -343,9 +361,9 @@ class PPO_B1Z1PACT:
                     # save updated u for next call
                     self._spec_u[full_name] = u
 
-                    # clip only if above threshold
-                    if sigma > sigma_max:
-                        param.data.mul_(sigma_max / (sigma + 1e-12))
+                    pending.append((param.data, sigma))
+                    pending_ids.add(id(param))
+        clip_pending()
 
     def compute_returns(self, critic_obs):
         self.storage.compute_returns(self.actor_critic.evaluate(critic_obs).detach(), self.gamma, self.lam)

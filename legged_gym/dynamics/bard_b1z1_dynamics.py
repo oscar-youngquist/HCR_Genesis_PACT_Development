@@ -328,12 +328,15 @@ class BardB1Z1DynamicsBackend(WholeBodyDynamicsBackend):
         """Differentiable world EE FK; private data avoids mutating cached PINN state."""
         positions = []
         for chunk in state.split(self.batch_capacity):
-            q, v = self._pack_state(chunk[:, :3], chunk[:, 3:7], chunk[:, 7:26],
+            q, _ = self._pack_state(chunk[:, :3], chunk[:, 3:7], chunk[:, 7:26],
                                     chunk[:, 26:29], chunk[:, 29:32], chunk[:, 32:51])
             data = self.bard.create_data(self.model, max_batch_size=len(chunk))
-            self.bard.update_kinematics(self.model, data, q, v)
-            _, pose = self.bard.jacobian(self.model, data, self.ee_frame_id,
-                                        reference_frame="local", return_pose=True)
+            # Pose-only queries need no spatial velocity/bias propagation.
+            self.bard.update_kinematics(self.model, data, q)
+            # Reuse the same full-tree transforms as jacobian(return_pose=True),
+            # without constructing an unused Jacobian or changing FK ordering.
+            self.model._ensure_t_world(data)
+            pose = self.bard.forward_kinematics(self.model, data, self.ee_frame_id)
             positions.append(pose[:, :3, 3].clone())
         return torch.cat(positions)
 
@@ -381,15 +384,16 @@ class BardB1Z1DynamicsBackend(WholeBodyDynamicsBackend):
             sl = slice(start, start + self.batch_capacity)
             joint = joints[sl]
             pos, quat = base_pos[sl].detach(), base_quat[sl].detach()
-            q, v = self._pack_state(pos, quat, joint, torch.zeros_like(pos),
+            q, _ = self._pack_state(pos, quat, joint, torch.zeros_like(pos),
                                     torch.zeros_like(pos), torch.zeros_like(joint))
             data = self.bard.create_data(self.model, max_batch_size=len(joint))
-            self.bard.update_kinematics(self.model, data, q, v)
-            _, ee = self.bard.jacobian(self.model, data, self.ee_frame_id,
-                                       reference_frame="local", return_pose=True)
+            self.bard.update_kinematics(self.model, data, q)
+            # These losses need poses only. Populate the identical cached
+            # transforms once and avoid two discarded frame Jacobians.
+            self.model._ensure_t_world(data)
+            ee = self.bard.forward_kinematics(self.model, data, self.ee_frame_id)
             ee = ee[:, :3, 3].clone()
-            _, root = self.bard.jacobian(self.model, data, root_id,
-                                         reference_frame="local", return_pose=True)
+            root = self.bard.forward_kinematics(self.model, data, root_id)
             root = root.detach()
             rotation = root[:, :3, :3].transpose(-1, -2)
             predictions.append((rotation @ (ee-root[:, :3, 3]).unsqueeze(-1)).squeeze(-1))
